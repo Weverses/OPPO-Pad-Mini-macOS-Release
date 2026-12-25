@@ -663,6 +663,36 @@ struct ThermalDomainCap {
 // 6. Stage 7B.2 CPU Dynamic Governor (12 ms tick + UI Floor + 3.80 GHz Boost)
 // ============================================================================
 constexpr uint32_t kCpuGovQuietTicks = 7u; // 7 x 12 ms = 84 ms (>= 80 ms quiet hold before downshift)
+// An 18 ms fast-swap streak alone also matches ordinary 60 Hz video.
+// Count accepted requests over wall time, not governor ticks (input can wake it).
+struct FrameBoostWindow {
+    uint64_t sinceMs;
+    uint32_t firstSwap;
+    bool active;
+
+    bool step(uint64_t nowMs, uint32_t swaps, bool eligible) {
+        if (!eligible || !sinceMs || nowMs - sinceMs > 200u) {
+            sinceMs = eligible ? nowMs : 0u;
+            firstSwap = swaps;
+            active = false;
+        } else if (nowMs - sinceMs >= 100u) {
+            const uint32_t delta = swaps - firstSwap; // wrap-safe
+            active = 1000ull * delta > 72ull * (nowMs - sinceMs);
+            sinceMs = nowMs;
+            firstSwap = swaps;
+        }
+        return active;
+    }
+
+    // An input or manual hold takes precedence. Automatic holds expire
+    // without another governor tick; no idle-mode change needs undoing.
+    uint32_t idleHoldMs(bool off, bool inputActive, bool maskedSwap, bool frameWake) const {
+        if (off) return 0u;
+        if (inputActive) return 30u;
+        return maskedSwap || (active && frameWake) ? 24u : 0u;
+    }
+};
+
 struct CpuGovConfig {
     uint32_t headroomPct;         // default 125 (%) [active/touch 145%]
     uint32_t uiFloorIdx;          // UI touch/swap floor level index
@@ -698,7 +728,8 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
                            const CpuGovConfig &cfg, CpuGovDomainState &st,
                            uint32_t busyPm, int32_t domTempDeciC,
                            uint32_t thermalCeilIdx, uint32_t shellCapIdx,
-                           uint8_t pressure, bool uiActive, bool shutdownLatched) {
+                           uint8_t pressure, bool uiActive, bool shutdownLatched,
+                           bool frameBoost = false) {
     if (numLevels == 0u) return 0u;
     const uint32_t maxIdx = numLevels - 1u;
     uint32_t lim = cfg.topSustainedIdx;
@@ -723,10 +754,11 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
 
     const uint32_t curIdx = (st.curIdx <= maxIdx) ? st.curIdx : 0u;
     const uint64_t curKhz = levels[curIdx].khz;
+    const uint32_t configured = __atomic_load_n(&cfg.headroomPct, __ATOMIC_RELAXED);
     const uint32_t effHeadroom =
         (smooth && cfg.nonTouchHeadroomPct >= 105u && cfg.nonTouchHeadroomPct <= 160u)
             ? cfg.nonTouchHeadroomPct
-            : cfg.headroomPct;
+            : (frameBoost && configured == 145u ? 160u : configured);
     uint64_t wantKhz = (curKhz * static_cast<uint64_t>(busyPm) * static_cast<uint64_t>(effHeadroom)) / 100000ULL;
     // Fast burst ramp: at >=75% busy (cold launch, dyld/cs-lazy, HEIC decode), jump at least 2x
     // instead of creeping 1 OPP step per tick out of 384 MHz idle (suppressed when nonTouchSmooth).
@@ -786,6 +818,33 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
 // ============================================================================
 // 7. Stage 7C.2 Adreno 829 GPU Dynamic DCVS Policy (16 ms tick)
 // ============================================================================
+// Estimate the next scan boundary from a confirmed internal-panel flip, not
+// from the CPU submit time. Discard stale phase after three refresh periods.
+inline uint64_t nextDisplayUs(uint64_t latch, uint32_t hz, uint64_t now) {
+    if (!latch || now < latch || (hz != 60 && hz != 90 && hz != 120 && hz != 144)) return 0;
+    const uint32_t period = (1000000u + hz / 2u) / hz;
+    const uint64_t age = now - latch;
+    if (age >= 3u * period) return 0;
+    return now + period - age % period;
+}
+
+constexpr uint32_t kDeadlineLeadUs = 3000u;
+inline uint32_t deadlineDelayUs(uint64_t due, uint64_t now, bool raised) {
+    const uint32_t lead = raised ? 0u : kDeadlineLeadUs;
+    return due > now && due - now > lead ? static_cast<uint32_t>(due - now - lead) : 0u;
+}
+
+// A one-shot floor, never a replacement for thermal or memory-bound caps.
+// Leave at least 250 us for the vote to reach the GMU.
+inline uint32_t deadlineOpp(uint64_t due, uint64_t now, uint32_t base,
+                            uint32_t thermal, uint32_t memory, bool retired, bool pressure) {
+    if (!base || retired || pressure || due <= now || due - now < 250u ||
+        due - now > kDeadlineLeadUs) return base;
+    const uint32_t cap = memory && memory < thermal ? memory : thermal;
+    if (cap <= base) return base;
+    return cap - base > 2u ? base + 2u : cap;
+}
+
 struct GpuDcvsState {
     uint32_t curOpp;          // 1..maxOpp
     uint32_t maxOpp;          // 17 on Adreno 829
@@ -1150,7 +1209,7 @@ inline uint32_t ddrAutoStep(const DdrAutoConfig &cfg,
 // 12. Wave 1 (docs/34 T1.2) + Wave 4 (T4.2) CPU-Only Decoupled DDR/LLCC Auto-Scaling (12 ms tick)
 //     Addresses docs/33 T-4.2 (+462.9 mW heavy-Metal regression when APPS coupled
 //     DDR voting to uiActive / gpuBusyPct):
-//     - Never upshifts on GPU busy or UI/touch activity (`uiActive`); in fact `uiActive`
+//     - By default never upshifts on GPU busy or UI/touch activity (`uiActive`); in fact `uiActive`
 //       explicitly blocks single-core upshifts so 120 Hz Metal / UI frames stay on GMU DDR.
 //     - When GPU is active (`gpuBusyPct >= gpuDeferPct`), APPS defers DDR control to GMU
 //       unless total CPU demand is genuinely multi-core saturated (`sumBusyPm >= 3200` x 5t).
@@ -1202,7 +1261,8 @@ inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
                                    uint32_t gpuBusyPct,
                                    bool uiActive = false,
                                    bool ufsActive = false,
-                                   bool inputActive = false) {
+                                   bool inputActive = false,
+                                   bool frameBoost = false) {
     const uint32_t maxBusy   = (busiestPerf >= busiestPrime) ? busiestPerf : busiestPrime;
     const bool gpuActive     = (gpuBusyPct >= cfg.gpuDeferPct);
     const bool multiHeavy    = gpuActive
@@ -1217,7 +1277,9 @@ inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
 
     // Wave 4B (P0 Data Integrity): UFS 4.0 Gear 5 DMA reads require LPDDR5X/NoC >= 9.6 GB/s
     // (stock Android `ufshc@1d84000` "ufs-ddr" interconnect vote) regardless of GPU/UI/CPU load.
-    if (ufsActive) {
+    // Opt-in high-cadence UI can need bandwidth below the multi-core threshold.
+    // Still defer GPU-heavy workloads to GMU. Use the ordinary cooldown on exit.
+    if (ufsActive || (frameBoost && gpuBusyPct < 65u)) {
         st.upStreak = streakCap;
         st.downStreak = 0u;
         return (st.state != 1) ? cfg.highKbps : 0u;

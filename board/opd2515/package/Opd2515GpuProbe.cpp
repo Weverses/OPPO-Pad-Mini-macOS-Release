@@ -70,6 +70,7 @@ void     opd2515_gpu_agx_stat(void *line);
 void     opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx);
 void     opd2515_gpu_arm_display_watch(uint32_t r0Target, uint32_t r1Target, uint32_t globalTarget, bool useSurface);
 void     opd2515_gpu_disarm_display_watch(void);
+void     opd2515_gpu_display_latch(uint64_t us, uint32_t hz);
 void     opd2515_agx_usbcon_dump(void);
 void     opd2515_agx_set_rt_nc(uint32_t on);
 uint32_t opd2515_agx_get_rt_nc(void);
@@ -2458,6 +2459,107 @@ struct DisplayWatchState {
 };
 DisplayWatchState gDisplayWatch = {};
 
+// Experimental display deadline overlay. Only the existing DCVS thread
+// sends HFI votes; the display workloop and GPU interrupt only publish/wake.
+struct DisplayDeadline {
+    uint64_t latchUs, dueUs;
+    uint32_t hz, enabled, generation, active;
+    uint32_t armed, raised, restored, failed, busRaised;
+};
+DisplayDeadline gDeadline = {};
+
+static uint64_t deadlineNowUs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000u;
+}
+
+static void deadlineNotify() {
+    __atomic_fetch_add(&gDeadline.generation, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+}
+
+static void deadlineWait(uint32_t us, uint32_t generation) {
+    assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, us, 1000u);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (generation != __atomic_load_n(&gDeadline.generation, __ATOMIC_ACQUIRE)) {
+        (void)clear_wait(current_thread(), THREAD_AWAKENED);
+        return;
+    }
+    (void)thread_block(THREAD_CONTINUE_NULL);
+}
+
+static bool deadlinePending(uint32_t target) {
+    return __atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gDisplayWatch.armed, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gDisplayWatch.target, __ATOMIC_ACQUIRE) == target &&
+           opd2515_gpu_agx_up() && !opd2515_gpu_agx_done(target);
+}
+
+__attribute__((noinline))
+static void deadlineSleep(uint32_t waitMs) {
+    using namespace opd2515_power;
+    const uint64_t tick = deadlineNowUs() + waitMs * 1000u;
+    while (__atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE)) {
+        const uint32_t gen = __atomic_load_n(&gDeadline.generation, __ATOMIC_ACQUIRE);
+        const uint64_t due = __atomic_load_n(&gDeadline.dueUs, __ATOMIC_ACQUIRE);
+        const uint32_t target = __atomic_load_n(&gDisplayWatch.target, __ATOMIC_ACQUIRE);
+        const uint64_t now = deadlineNowUs();
+        if (now >= tick) return;
+        uint32_t delay = static_cast<uint32_t>(tick - now);
+        if (due > now && deadlinePending(target)) {
+            const uint32_t leadDelay = deadlineDelayUs(due, now, false);
+            if (leadDelay && leadDelay < delay) delay = leadDelay;
+            if (!leadDelay) {
+                // Consume once, including a capped or already retired request.
+                uint64_t expected = due;
+                if (!__atomic_compare_exchange_n(&gDeadline.dueUs, &expected, 0ULL, false,
+                                                 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+                const uint32_t base = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
+                const uint32_t bw = __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE);
+                const uint32_t ab = __atomic_load_n(&gLastGpuVotedAb, __ATOMIC_ACQUIRE);
+                const uint32_t opp = deadlineOpp(due, deadlineNowUs(), base, gDcvs.thermalCapOpp,
+                    gBwDcvs.gxCapOpp, !deadlinePending(target), opd2515_thermal_get_pressure() != 0);
+                if (opp <= base || opp >= gNumGpu || !gmuReadable() || opd2515_buttons_is_screen_off() ||
+                    __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE)) continue;
+                const uint32_t floor = gpuDefaultBwIdxForOpp(opp);
+                const uint32_t bus = floor > bw ? floor : bw;
+                __atomic_store_n(&gDeadline.active, 1u, __ATOMIC_RELEASE);
+                if (deadlinePending(target) && deadlineNowUs() < due) {
+                    if (gpuVoteOppBw(opp, bus, ab, true)) {
+                        __atomic_fetch_add(&gDeadline.raised, 1u, __ATOMIC_RELAXED);
+                        if (bus > bw) __atomic_fetch_add(&gDeadline.busRaised, 1u, __ATOMIC_RELAXED);
+                        const uint32_t seq = __atomic_load_n(&gDeadline.generation, __ATOMIC_ACQUIRE);
+                        const uint32_t left = deadlineDelayUs(due < tick ? due : tick, deadlineNowUs(), true);
+                        if (left && deadlinePending(target)) deadlineWait(left, seq);
+                        // Do not overwrite an intervening manual vote or a reset.
+                        if (__atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE) == opp &&
+                            __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE) == bus) {
+                            if (gpuVoteOppBw(base, bw, ab, true)) {
+                                __atomic_fetch_add(&gDeadline.restored, 1u, __ATOMIC_RELAXED);
+                            } else {
+                                __atomic_fetch_add(&gDeadline.failed, 1u, __ATOMIC_RELAXED);
+                                __atomic_store_n(&gDeadline.enabled, 0u, __ATOMIC_RELEASE);
+                                __atomic_store_n(&gGpuDcvsWant, 0u, __ATOMIC_RELEASE);
+                            }
+                        }
+                    } else {
+                        __atomic_fetch_add(&gDeadline.failed, 1u, __ATOMIC_RELAXED);
+                        __atomic_store_n(&gDeadline.enabled, 0u, __ATOMIC_RELEASE);
+                    }
+                }
+                __atomic_store_n(&gDeadline.active, 0u, __ATOMIC_RELEASE);
+                continue;
+            }
+        }
+        deadlineWait(delay, gen);
+        if (gen == __atomic_load_n(&gDeadline.generation, __ATOMIC_ACQUIRE) &&
+            delay == tick - now) return; // ordinary DCVS wakeup
+    }
+}
+
 static void fireDisplayWatchIfClaimed() {
     uint32_t expected = 1u;
     if (!__atomic_compare_exchange_n(&gDisplayWatch.armed, &expected, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
@@ -2466,6 +2568,7 @@ static void fireDisplayWatchIfClaimed() {
     __atomic_fetch_add(&gDisplayWatch.inFlight, 1u, __ATOMIC_SEQ_CST);
     void (*cb)(void *) = __atomic_load_n(&gDisplayWatch.cb, __ATOMIC_SEQ_CST);
     void *ctx = __atomic_load_n(&gDisplayWatch.ctx, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&gDeadline.active, __ATOMIC_ACQUIRE)) deadlineNotify();
     if (cb) {
         __atomic_fetch_add(&gDisplayWatch.fires, 1u, __ATOMIC_RELAXED);
         cb(ctx);
@@ -4118,8 +4221,13 @@ void runGpuProbe(void *arg, wait_result_t) {
                         const uint32_t waitMs = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u ||
                                                  __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u ||
                                                  __atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u) ? 16u : 2000u;
-                        assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, waitMs, NSEC_PER_MSEC);
-                        (void)thread_block(THREAD_CONTINUE_NULL);
+                        if (__atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
+                            __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE)) {
+                            deadlineSleep(waitMs);
+                        } else {
+                            assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, waitMs, NSEC_PER_MSEC);
+                            (void)thread_block(THREAD_CONTINUE_NULL);
+                        }
                         if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) break;
 
                         if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u) {
@@ -4614,20 +4722,39 @@ void opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx) {
     __atomic_store_n(&gDisplayWatch.cb, cb, __ATOMIC_RELEASE);
 }
 
+void opd2515_gpu_display_latch(uint64_t us, uint32_t hz) {
+    if (!__atomic_load_n(&gDeadline.enabled, __ATOMIC_RELAXED)) return;
+    __atomic_store_n(&gDeadline.hz, hz, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDeadline.latchUs, us, __ATOMIC_RELEASE);
+}
+
 void opd2515_gpu_disarm_display_watch(void) {
     __atomic_store_n(&gDisplayWatch.armed, 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gDeadline.active, __ATOMIC_ACQUIRE)) deadlineNotify();
 }
 
 void opd2515_gpu_arm_display_watch(uint32_t r0Target, uint32_t r1Target, uint32_t globalTarget, bool useSurface) {
     (void)r0Target;
     (void)r1Target;
-    (void)useSurface;
     __atomic_store_n(&gDisplayWatch.armed, 0u, __ATOMIC_RELEASE);
+    const bool predict = !useSurface && __atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
+                         __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE);
+    uint64_t due = 0;
+    if (predict) {
+        const uint64_t latch = __atomic_load_n(&gDeadline.latchUs, __ATOMIC_ACQUIRE);
+        due = opd2515_power::nextDisplayUs(latch, __atomic_load_n(&gDeadline.hz, __ATOMIC_RELAXED),
+                                            deadlineNowUs());
+    }
+    __atomic_store_n(&gDeadline.dueUs, due, __ATOMIC_RELEASE);
     __atomic_store_n(&gDisplayWatch.target, globalTarget, __ATOMIC_RELEASE);
     __atomic_store_n(&gDisplayWatch.armed, 1u, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     // Dekker re-check: if GPU already retired before arm completed, fire immediately (zero lost-wakeup).
     checkDisplayWatchRetired();
+    if (due && __atomic_load_n(&gDisplayWatch.armed, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&gDeadline.armed, 1u, __ATOMIC_RELAXED);
+        deadlineNotify();
+    }
 }
 
 bool opd2515_gpu_agx_done(uint32_t fence) {
@@ -4771,6 +4898,25 @@ static int opd2515GpuUsbconCmd(const char *line) {
         __atomic_store_n(&gPendingGpuOpp, opp, __ATOMIC_RELEASE);
         thread_t th = nullptr;
         if (kernel_thread_start(gpuOppWorker, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+        return 1;
+    }
+    if (!strcmp(arg, "deadline") || !strcmp(arg, "deadline on") || !strcmp(arg, "deadline off")) {
+        if (arg[8]) {
+            __atomic_store_n(&gDeadline.enabled, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gDeadline.latchUs, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&gDeadline.dueUs, 0ULL, __ATOMIC_RELEASE);
+            if (!strcmp(arg, "deadline on")) __atomic_store_n(&gDeadline.enabled, 1u, __ATOMIC_RELEASE);
+            deadlineNotify();
+        }
+        sm8845_usbcon_printf("\r\n[gpu] deadline=%u hz=%u armed=%u raised=%u busRaised=%u restored=%u active=%u failed=%u\r\n",
+            __atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gDeadline.hz, __ATOMIC_RELAXED),
+            __atomic_load_n(&gDeadline.armed, __ATOMIC_RELAXED),
+            __atomic_load_n(&gDeadline.raised, __ATOMIC_RELAXED),
+            __atomic_load_n(&gDeadline.busRaised, __ATOMIC_RELAXED),
+            __atomic_load_n(&gDeadline.restored, __ATOMIC_RELAXED),
+            __atomic_load_n(&gDeadline.active, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gDeadline.failed, __ATOMIC_RELAXED));
         return 1;
     }
     if (strcmp(arg, "dcvs on") == 0) {

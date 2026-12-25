@@ -18,6 +18,20 @@
 
 namespace opd2515_disp {
 
+// NativeLegacyDisplay::note records a pointer-derived tag. Correlate it locally,
+// exporting only the distance back to this request's validation event.
+inline int swapValidationDistance(const volatile uint64_t (*ring)[2], uint32_t cap,
+                                  uint32_t seq, uint32_t history) {
+    const uint64_t tag = ring[seq % cap][1] & 0xffffffu;
+    for (uint32_t i = 0; i <= history && i < cap; ++i) {
+        const uint64_t word = ring[(seq - i) % cap][1];
+        if ((word & 0xffffffu) != tag) continue;
+        if ((word >> 56) == 1u) return static_cast<int>(i);
+        if (i && (word >> 56) == 6u) break;
+    }
+    return -1;
+}
+
 // Pace queued lock-screen frames only. Do not synthesize completions, bypass
 // GPU fences or delay the initial blank frame. Timestamps are monotonic us.
 constexpr uint32_t kScreenOffFrameGapUs = 500000;

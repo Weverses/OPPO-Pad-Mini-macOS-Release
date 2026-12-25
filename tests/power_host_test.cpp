@@ -543,6 +543,68 @@ static void testWave1ThermalProfiles() {
                        1u, 100ULL, 85u, prf.gpuPassiveDeciC, prf.gpuCoolDeciC, prf.gpuShellCapMhz) == 11u);
 }
 
+static void testFrameWake() {
+    FrameBoostWindow window{};
+    // Preserve screen-off, touch/HID and manual fast-swap policy, even before sampling.
+    assert(window.idleHoldMs(true, true, true, true) == 0);
+    assert(window.idleHoldMs(false, true, false, false) == 30);
+    assert(window.idleHoldMs(false, false, true, false) == 24);
+    assert(window.idleHoldMs(false, false, false, true) == 0);
+
+    window.step(1000, 0, true);
+    window.step(1100, 6, true); // 60 Hz video
+    assert(window.idleHoldMs(false, false, false, true) == 0);
+    window.step(1200, 18, true); // 120 Hz scrolling
+    assert(window.idleHoldMs(false, false, false, false) == 0);
+    assert(window.idleHoldMs(false, false, false, true) == 24);
+    assert(window.idleHoldMs(false, true, true, true) == 30);
+    assert(window.idleHoldMs(true, false, false, true) == 0);
+    window.step(1212, 19, false); // loss of eligibility (pressure, sleep or policy off)
+    assert(window.idleHoldMs(false, false, false, true) == 0);
+}
+
+static void testFrameBoost() {
+    FrameBoostWindow window{};
+    assert(!window.step(1000, 100, true));
+    assert(!window.step(1100, 106, true)); // 60 Hz
+    assert(!window.step(1225, 115, true)); // exactly 72 Hz
+    assert(!window.step(1310, 124, true)); // too early
+    assert(window.step(1325, 125, true));
+    assert(window.step(1340, 126, true));
+    assert(!window.step(1352, 127, false)); // policy disabled / pressure / sleep
+    assert(!window.step(1364, 128, true));
+    assert(!window.step(1664, 160, true)); // stale after a long pause
+    assert(window.step(1764, 170, true));
+    assert(!window.step(1864, 176, true));
+    assert(!window.step(2300, 0xfffffffcu, true));
+    assert(window.step(2400, 5, true)); // counter wrapped
+
+    // 1651.2 MHz at 68% busy: 145% leaves the current OPP, 160% requires 1804.8.
+    ScmiPerfLevel levels[3] = {};
+    levels[0].khz = 1651200; levels[1].khz = 1804800; levels[2].khz = 1996800;
+    CpuGovConfig cfg{};
+    cfg.headroomPct = 145u;
+    cfg.topSustainedIdx = 2u;
+    CpuGovDomainState cpu{};
+    assert(cpuGovStep(levels, 3, cfg, cpu, 680, 550, 2, 2, 0, true, false) == 0);
+    assert(cpuGovStep(levels, 3, cfg, cpu, 680, 550, 2, 2, 0, true, false, true) == 1);
+    assert(cpuGovStep(levels, 3, cfg, cpu, 680, 550, 0, 2, 0, true, false, true) == 0);
+    cfg.headroomPct = 125u;
+    assert(cpuGovStep(levels, 3, cfg, cpu, 680, 550, 2, 2, 0, true, false, true) == 0);
+
+    DdrCpuAutoConfig mem{};
+    DdrAutoState st{0, 0, 0};
+    assert(ddrAutoStepCpuOnly(mem, st, 680, 420, 1250, 32, true) == 0);
+    assert(ddrAutoStepCpuOnly(mem, st, 680, 420, 1250, 65, true, false, false, true) == 0);
+    assert(ddrAutoStepCpuOnly(mem, st, 680, 420, 1250, 32, true, false, false, true) == 16500000);
+    st.state = 1;
+    for (int i = 0; i < 60; ++i)
+        assert(ddrAutoStepCpuOnly(mem, st, 680, 420, 1250, 32, true, false, false, true) == 0);
+    for (int i = 1; i < mem.downStreakTicks; ++i)
+        assert(ddrAutoStepCpuOnly(mem, st, 0, 0, 0, 0) == 0);
+    assert(ddrAutoStepCpuOnly(mem, st, 0, 0, 0, 0) == 4800000);
+}
+
 static void testWave1CpuOnlyDdrAuto() {
     DdrCpuAutoConfig cfg{};
     DdrAutoState st{};
@@ -1071,7 +1133,33 @@ static void testPoll() {
 }
 } // namespace battery_test
 
+static void testDisplayDeadline() {
+    // 144 Hz, a single refresh is ~6944 us. A delayed swap can target the next period.
+    assert(nextDisplayUs(10000, 144, 10001) == 16944);
+    assert(nextDisplayUs(10000, 144, 16944) == 23888);
+    assert(nextDisplayUs(10000, 120, 10001) == 18333);
+    assert(nextDisplayUs(10000, 90, 10001) == 21111);
+    assert(nextDisplayUs(10000, 60, 10001) == 26667);
+    assert(!nextDisplayUs(0, 144, 10001));
+    assert(!nextDisplayUs(10000, 144, 9999));
+    assert(!nextDisplayUs(10000, 144, 40000));
+    assert(!nextDisplayUs(10000, 0, 10001));
+    assert(deadlineDelayUs(16944, 13000, false) == 944);
+    assert(deadlineDelayUs(16944, 13944, false) == 0);
+    assert(deadlineDelayUs(16944, 13944, true) == 3000);
+    assert(deadlineOpp(16944, 13943, 5, 12, 10, false, false) == 5);
+    assert(deadlineOpp(16944, 13944, 5, 12, 10, false, false) == 7);
+    assert(deadlineOpp(16944, 13944, 5, 6, 10, false, false) == 6);
+    assert(deadlineOpp(16944, 13944, 5, 12, 5, false, false) == 5);
+    assert(deadlineOpp(16944, 13944, 5, 12, 0, false, true) == 5);
+    assert(deadlineOpp(16944, 13944, 5, 12, 0, true, false) == 5);
+    assert(deadlineOpp(16944, 16944, 5, 12, 0, false, false) == 5);
+    assert(deadlineOpp(16944, 16850, 5, 12, 0, false, false) == 5);
+    assert(deadlineOpp(0, 0, 5, 12, 0, false, false) == 5);
+}
+
 int main() {
+    testDisplayDeadline();
     battery_test::testPoll();
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
@@ -1088,6 +1176,8 @@ int main() {
     testChgSuspendGuardrails();
     testAdrenoPhase4HfiAndAbq();
     testWave1ThermalProfiles();
+    testFrameBoost();
+    testFrameWake();
     testWave1CpuOnlyDdrAuto();
     testWave3AThermalNtcRoDecoders();
     testWave3BAdc5Gen3Ntc();

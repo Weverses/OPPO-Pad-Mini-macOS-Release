@@ -448,6 +448,11 @@ struct Stage7GovState {
     volatile uint32_t runRequested;  // 1 = governor thread should run
     volatile uint32_t running;       // 1 = governor thread currently alive
     volatile uint32_t freqGovOn;     // 1 = dynamic CPU frequency scaling active
+    volatile uint32_t frameBoostOn; // opt-in; only affects sustained high-cadence swaps
+    volatile uint32_t frameBoostTicks;
+    volatile uint32_t frameWakeOn;  // opt-in: avoid deep idle between rapid UI submissions
+    volatile uint32_t frameWakeTicks;
+    FrameBoostWindow frameWindow;   // governor thread only
     volatile uint32_t thermGovOn;    // 1 = thermal ceiling + shell gears + shutdown guard active
     volatile uint32_t turboOn;       // 1 = Prime 3.53-3.80 GHz boost allowed
     volatile uint8_t  profile;       // 0=balanced, 1=perf, 2=legacy (Wave 1 T1.1)
@@ -680,7 +685,8 @@ static void applyThermalProfile(uint8_t p) {
 }
 
 __attribute__((noinline))
-static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t sumBusyPm, bool uiActive, bool inputActive) {
+static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t sumBusyPm,
+                           bool uiActive, bool inputActive, bool frameBoost) {
     static constexpr DdrCpuAutoConfig kDdrCpuCfg = {};
     if (opd2515_lpm_is_sleeping()) return;
     const uint32_t swaps = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE);
@@ -717,7 +723,7 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
     opd2515_gpu_get_telemetry(&gt);
     const uint32_t targetKbps = ddrAutoStepCpuOnly(kDdrCpuCfg, gDdr.autoSt,
                                                    busiestPerf, busiestPrime, sumBusyPm, gt.busyPct,
-                                                   uiActive, ufsActive, inputActive);
+                                                   uiActive, ufsActive, inputActive, frameBoost);
     if (targetKbps != 0u) {
         if (targetKbps >= kDdrCpuCfg.highKbps) {
             if (ddrVoteKbps(targetKbps, true, true) == 0) {
@@ -1078,15 +1084,27 @@ static void govTickOnce() {
     const bool pacedOff        = opd2515_buttons_is_sleep_paced() != 0;
     const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
     const bool uiActive        = !off && (inputActive || (fastSwapActive && swapBoostOn));
+    const bool freqOn = __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u;
+    const uint8_t p = __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
+    const bool eligible = __atomic_load_n(&gGov.frameBoostOn, __ATOMIC_ACQUIRE) &&
+        freqOn && thermOn && !p && !gGov.shutdown.latchedReason && !off && !pacedOff &&
+        swapBoostOn && fastSwapActive && !opd2515_lpm_is_sleeping();
+    const bool frameBoost = gGov.frameWindow.step(ms,
+        __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE), eligible);
+    if (frameBoost) __atomic_fetch_add(&gGov.frameBoostTicks, 1u, __ATOMIC_RELAXED);
 
-    if (__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u) {
+    if (freqOn) {
         const bool swapMaskOn      = (__atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE) != 0u);
-        if (!off && (inputActive || (fastSwapActive && swapMaskOn))) {
+        const bool maskedSwap = fastSwapActive && swapMaskOn;
+        const bool wakeOn = __atomic_load_n(&gGov.frameWakeOn, __ATOMIC_ACQUIRE) != 0u;
+        const uint32_t holdMs = gGov.frameWindow.idleHoldMs(off, inputActive, maskedSwap, wakeOn);
+        if (holdMs) {
             uint64_t uiHold = 0ULL;
-            nanoseconds_to_absolutetime((inputActive ? 30ULL : 24ULL) * NSEC_PER_MSEC, &uiHold);
+            nanoseconds_to_absolutetime(holdMs * NSEC_PER_MSEC, &uiHold);
             opd2515_psci_idle_set_ui_until(nowAbs + uiHold);
+            if (!inputActive && !maskedSwap)
+                __atomic_fetch_add(&gGov.frameWakeTicks, 1u, __ATOMIC_RELAXED);
         }
-        const uint8_t p = __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
         const bool turbo = (__atomic_load_n(&gGov.turboOn, __ATOMIC_ACQUIRE) != 0u);
 
         const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
@@ -1112,7 +1130,7 @@ static void govTickOnce() {
             const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                               gGov.cfg[d], gGov.dom[d],
                                               busiest[d], domTemp[d], tceil, effShellCap,
-                                              p, uiActive, gGov.shutdown.latchedReason != 0u);
+                                              p, uiActive, gGov.shutdown.latchedReason != 0u, frameBoost);
             if (next != prev) {
                 if (scmiFastSet(d, next)) {
                     __atomic_store_n(&gGov.curMhz[d], (gScmi.dom[d].levels[next].khz + 500u) / 1000u, __ATOMIC_RELEASE);
@@ -1124,7 +1142,7 @@ static void govTickOnce() {
     // 3b. Wave 1/4 (docs/34 T1.2 + T4.2) CPU-only decoupled DDR/LLCC bandwidth auto-scaling.
     // Decoupled from gGov.freqGovOn so `freq gov off` never silently freezes DDR at 4.8 GB/s.
     // K4.2: pass `inputActive` (real touch/HID only, never fastSwap) to hold 16.5 GB/s during active bursts.
-    govTickDdrAuto(busiest[0], busiest[1], sumBusyPm, uiActive, inputActive);
+    govTickDdrAuto(busiest[0], busiest[1], sumBusyPm, uiActive, inputActive, frameBoost);
 }
 
 static uint32_t gGovWakeEvt = 0u;
@@ -2081,6 +2099,28 @@ static int parseStage7Cmd(const char *line) {
         }
         sm8845_usbcon_printf("\r\n[pm] ui_swap_boost=%u\r\n",
                              __atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE));
+        return 1;
+    }
+    if (strcmp(line, "pm frame_boost") == 0 || strcmp(line, "pm frame_boost on") == 0 ||
+        strcmp(line, "pm frame_boost off") == 0) {
+        if (strcmp(line, "pm frame_boost") != 0) {
+            const bool on = strcmp(line, "pm frame_boost on") == 0;
+            __atomic_store_n(&gGov.frameBoostOn, on ? 1u : 0u, __ATOMIC_RELEASE);
+        }
+        sm8845_usbcon_printf("\r\n[pm] frame_boost=%u ticks=%u\r\n",
+                             __atomic_load_n(&gGov.frameBoostOn, __ATOMIC_ACQUIRE),
+                             __atomic_load_n(&gGov.frameBoostTicks, __ATOMIC_RELAXED));
+        return 1;
+    }
+    if (strcmp(line, "pm frame_wake") == 0 || strcmp(line, "pm frame_wake on") == 0 ||
+        strcmp(line, "pm frame_wake off") == 0) {
+        if (strcmp(line, "pm frame_wake") != 0) {
+            const bool on = strcmp(line, "pm frame_wake on") == 0;
+            __atomic_store_n(&gGov.frameWakeOn, on ? 1u : 0u, __ATOMIC_RELEASE);
+        }
+        sm8845_usbcon_printf("\r\n[pm] frame_wake=%u ticks=%u\r\n",
+                             __atomic_load_n(&gGov.frameWakeOn, __ATOMIC_ACQUIRE),
+                             __atomic_load_n(&gGov.frameWakeTicks, __ATOMIC_RELAXED));
         return 1;
     }
     if (strncmp(line, "freq cap", 8) == 0 && (line[8] == '\0' || line[8] == ' ')) {

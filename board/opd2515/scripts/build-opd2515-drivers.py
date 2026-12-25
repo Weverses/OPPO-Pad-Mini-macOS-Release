@@ -393,6 +393,7 @@ nld_patches = [
         'extern volatile uint32_t opd2515_fb_fence_waits;\n'
         'extern volatile uint32_t opd2515_fb_fence_timeouts;\n'
         'extern volatile uint32_t opd2515_fb_blank_suppressed;\n'
+        'extern void opd2515_gpu_display_latch(uint64_t us, uint32_t hz);\n'
         'extern volatile uint32_t opd2515_fb_perf_active;\n'
         'extern void opd2515_fb_perf_on_latch(uint64_t latchUs, uint32_t fenceWaitUs, uint32_t latchUsDur, uint64_t contentHash, bool pendingTimeout, bool readErr);\n'
         'extern void opd2515_fb_notify_blank_suppressed(void);\n'
@@ -929,6 +930,7 @@ nld_patches = [
         '        const uint32_t us=uint32_t(ns/1000);\n'
         '        if(us>native_legacy_direct[4])native_legacy_direct[4]=us;',
         '        const uint32_t us=uint32_t(ns/1000);\n'
+        '        if(!dpout)opd2515_gpu_display_latch(pending ? 0 : nowUs(), opd2515_dpu_get_fps());\n'
         '        if(!dpout && __atomic_load_n(&opd2515_fb_perf_active,__ATOMIC_ACQUIRE)) {\n'
         '            opd2515_fb_perf_on_latch(nowUs(), pendingFenceWaitUs, us, pendingContentHash, pending, (pendingDigestFlags & (1u << 4)) != 0);\n'
         '        }\n'
