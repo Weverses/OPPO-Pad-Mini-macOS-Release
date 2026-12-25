@@ -38,6 +38,7 @@
 
 #include "Opd2515Rproc.h"
 #include "Opd2515BtProto.h"
+#include "Opd2515Quiet.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void IOSleep(unsigned int milliseconds);
@@ -53,6 +54,9 @@ extern int opd2515_fw_read_slot_file(const char *part_base, const char *path,
 extern void opd2515_fw_free_buf(uint8_t *buf, uint32_t size);
 extern void opd2515_bt_publish_service(const uint8_t mac[6], uint32_t speed);
 extern void opd2515_bt_default_mac(uint8_t out[6]);
+
+extern int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                             uint32_t *readback, uint64_t *router);
 
 extern struct sysctl_oid_list sysctl__kern_children;
 
@@ -1591,6 +1595,85 @@ static struct sysctl_oid gOidQbtFirmware = {
     .oid_version = SYSCTL_OID_VERSION,
 };
 
+/* ---- Receive interrupt (OPD_QUIET_BT): QUP2 SE6, SPI 310, level ----
+ * The engine's secondary (receive) sequencer raises "watermark" and "last" (a pause after the final byte). SE_IRQ_EN is the gate
+ * in front of the line: the handler closes it and wakes the worker, which empties the FIFO and opens it again before it sleeps. */
+#define BT_SE_INTID       342u
+#define BT_S_IRQ_EN       0x644u
+#define BT_S_IRQ_CLEAR    0x648u
+#define BT_S_IRQ_RX       ((1u << 26) | (1u << 27))
+#define BT_SE_IRQ_EN      0xe1cu
+#define BT_SE_IRQ_EN_S    (1u << 3)
+#define BT_RX_FIFO_COUNT  0x804u
+#define BT_RX_FIFO_WORDS  0x1ffffffu
+
+static volatile uint64_t gRxIrqs = 0u;
+static OpdSleepWatch gRxWatch;
+static int gRxIrqState = 0; /* 0 not tried, 1 attached, -1 none */
+
+static void bt_rx_irq(void *ctx) {
+#pragma unused(ctx)
+    if (gSe) bt_wr32(gSe, BT_SE_IRQ_EN, 0u);
+    gRxIrqs++;
+    (void)thread_wakeup((event_t)&gWorkerWake);
+}
+
+static bool bt_rx_pending(void) {
+    return (bt_rd32(gSe, BT_RX_FIFO_COUNT) & BT_RX_FIFO_WORDS) != 0u;
+}
+
+static bool bt_rx_irq_live(void) {
+    if (gRxIrqState == 0 && gSe) {
+        uint32_t rb = 0u;
+        uint64_t router = 0u;
+        bt_wr32(gSe, BT_SE_IRQ_EN, 0u);
+        const int kr = armcpu_spi_attach(BT_SE_INTID, false, bt_rx_irq, NULL, &rb, &router);
+        gRxIrqState = kr == 0 ? 1 : -1;
+        opd2515_quiet_count[3].armed = kr == 0 ? 1u : 0u;
+        sm8845_usbcon_printf("[bt] receive interrupt INTID %u: %s (kr=0x%x rb=0x%x)\r\n", BT_SE_INTID,
+                             kr == 0 ? "attached" : "not attached, polling", (unsigned)kr, rb);
+    }
+    return gRxIrqState > 0;
+}
+
+void opd2515_bt_kick(void) {
+    (void)thread_wakeup((event_t)&gWorkerWake);
+}
+
+/* Nothing left to do for `ms`. rx: received bytes may end the sleep (not while the host does not take them). */
+static void bt_worker_sleep_quiet(uint32_t ms, bool hostTxPaused, bool rx) {
+    const bool live = rx && bt_rx_irq_live();
+    const uint64_t before = gRxIrqs;
+    if (rx) ms = opd_sleep_limit(&gRxWatch, ms, live);
+    lck_mtx_lock(gBtLock);
+    /* The wait comes first: a request or a byte from here on ends it. */
+    (void)assert_wait_timeout_with_leeway((event_t)&gWorkerWake, THREAD_UNINT, TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY,
+                                          ms, ms >= 20u ? ms / 8u : 0u, NSEC_PER_MSEC);
+    /* Only what the next pass will take: a request it leaves standing must not keep the worker awake. */
+    const bool up = gCtrlUp && gHwReady;
+    bool work = gResetReq || gNvmDumpReq || gFreshClient || (gTxGuard.recover_pending && !gStopReq) ||
+                (gCtrlUp ? (gStopReq || gScanReq) : gBootReq) || (up && gLeTestReq) ||
+                (up && !opd_bt_txguard_should_skip_tx(&gTxGuard) && (gScoFcReq >= 0 || (gTxLen != 0u && !hostTxPaused)));
+    if (live) {
+        bt_wr32(gSe, BT_S_IRQ_EN, bt_rd32(gSe, BT_S_IRQ_EN) | BT_S_IRQ_RX);
+        bt_wr32(gSe, BT_S_IRQ_CLEAR, 0xffffffffu);
+        if (bt_rx_pending()) work = true; /* came before the clear, so it raises nothing */
+        else bt_wr32(gSe, BT_SE_IRQ_EN, BT_SE_IRQ_EN_S);
+    }
+    lck_mtx_unlock(gBtLock);
+    if (work) {
+        (void)clear_wait(current_thread(), THREAD_AWAKENED);
+        return;
+    }
+    const wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
+    if (!rx) return;
+    if (live) bt_wr32(gSe, BT_SE_IRQ_EN, 0u);
+    OpdQuietCount *c = &opd2515_quiet_count[3];
+    opd_quiet_count(c, opd_sleep_judge(&gRxWatch, gRxIrqs, wr == THREAD_AWAKENED && gRxIrqs == before, ms,
+                                       wr != THREAD_AWAKENED && bt_rx_pending()));
+    c->irqs = gRxIrqs;
+}
+
 /* ---- Background worker & H4 pump thread ---- */
 static void bt_worker_sleep_ms(uint32_t ms, bool hostTxPaused) {
     struct timespec ts;
@@ -1642,6 +1725,7 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
 
     uint8_t tmp[256];
     for (;;) {
+        opd2515_quiet_count[3].loops++;
         if (gNvmDumpReq) {
             gNvmDumpReq = false;
             bt_dump_orne_nvm();
@@ -1823,7 +1907,13 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
             }
 
             deferHostCmd = (gEngine.intern_inflight_op != 0u || gEngine.madv_scan_paused != 0u);
-            if (!busy) {
+            if (!busy && opd_quiet(OPD_QUIET_BT)) {
+                /* rfrHeld: the FIFO stays full until the host reads, and its read wakes the worker. */
+                uint32_t waitMs = opd_bt_pump_wait_ms(&gEngine, &gIbs, now, OPD_SLEEP_MAX_MS);
+                if (hostTxPaused && waitMs > 10u) waitMs = 10u;
+                if (rfrHeld && waitMs > 2u) waitMs = 2u;
+                bt_worker_sleep_quiet(waitMs, hostTxPaused, !rfrHeld);
+            } else if (!busy) {
                 uint32_t waitMs = 5u;
                 if (hostTxPaused || deferHostCmd) waitMs = 1u;
                 else if (rfrHeld) waitMs = 2u;
@@ -1836,6 +1926,8 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                 }
                 bt_worker_sleep_ms(waitMs, hostTxPaused);
             }
+        } else if (opd_quiet(OPD_QUIET_BT)) {
+            bt_worker_sleep_quiet(OPD_SLEEP_MAX_MS, false, false);
         } else {
             bt_worker_sleep_ms(100u, false);
         }

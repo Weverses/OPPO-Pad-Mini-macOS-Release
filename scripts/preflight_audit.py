@@ -49,6 +49,7 @@ HOST_TEST_CPP = ROOT / "tests/wifi_host_test.cpp"
 BT_HOST_TEST_CPP = ROOT / "tests/bt_host_test.cpp"
 FBSNAP_HOST_TEST_CPP = ROOT / "tests/fbsnap_host_test.cpp"
 POWER_HOST_TEST_CPP = ROOT / "tests/power_host_test.cpp"
+QUIET_HOST_TEST_CPP = ROOT / "tests/quiet_host_test.cpp"
 VIDEO_HOST_TEST_CPP = ROOT / "tests/video_host_test.cpp"
 TOUCH_HOST_TEST_CPP = ROOT / "tests/touch_host_test.cpp"
 TOUCH_EVAL_BENCH_CPP = ROOT / "tests/touch_eval_bench.cpp"
@@ -698,6 +699,7 @@ def gate_c_host_unit_test(
         ("bt_host_test", BT_HOST_TEST_CPP),
         ("fbsnap_host_test", FBSNAP_HOST_TEST_CPP),
         ("power_host_test", POWER_HOST_TEST_CPP),
+        ("quiet_host_test", QUIET_HOST_TEST_CPP),
         ("video_host_test", VIDEO_HOST_TEST_CPP),
         ("touch_host_test", TOUCH_HOST_TEST_CPP),
         ("touch_eval_bench", TOUCH_EVAL_BENCH_CPP),
@@ -1235,6 +1237,11 @@ def gate_c_host_unit_test(
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
         ("test_hil_queue", "tests/test_hil_queue.py", ["scripts/hil_queue.py"]),
         ("test_hot_deploy", "tests/test_hot_deploy.py", ["scripts/hot_deploy.py"]),
+        ("test_bench_quiet", "tests/test_bench_quiet.py", [
+            "scripts/bench_quiet.py", "scripts/bench_quiet_power.py", "scripts/daily_workload_lib.py",
+            "scripts/pad_connect.py",
+            "board/opd2515/package/Opd2515ThermalPower.cpp",
+        ]),
         ("test_sweep_power_matrix", "tests/test_sweep_power_matrix.py", ["scripts/sweep_power_matrix.py"]),
         ("test_vm_sandbox", "tests/test_vm_sandbox.py", ["scripts/vm_sandbox.py"]),
         ("test_xnu_hvf", "tests/test_xnu_hvf.py", ["scripts/test_xnu_hvf.py"]),

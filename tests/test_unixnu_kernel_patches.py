@@ -24,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -71,6 +72,54 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             nums.append(int(m.group(1)))
             self.assertTrue(_is_valid_unified_diff(XNU_DIR / name), f"Invalid unified diff: {name}")
         self.assertEqual(nums, sorted(nums), f"XNU patch series out of numeric order: {nums}")
+
+    def test_quiet_idle_window_edges(self) -> None:
+        # Compile the actual added cpu.c block, with a nanosecond clock and no hardware.
+        patch = (XNU_DIR / "0043-opd2515-quiet-idle.patch").read_text()
+        cpu = patch.split("+++ b/osfmk/arm64/cpu.c\n", 1)[1].split("diff --git ", 1)[0]
+        added = "\n".join(line[1:] for line in cpu.splitlines() if line.startswith("+"))
+        block = added[added.index("static const uint32_t opd_gap_cpus"):added.index("void opd2515_psci_idle_wfi(")]
+        shim = """
+#include <stdint.h>
+#include <stdio.h>
+#define OPD_PSCI_CPUS 8
+static uint64_t now_ns;
+#define mach_absolute_time() now_ns
+#define absolutetime_to_nanoseconds(t, p) (*(p) = (t))
+#define nanoseconds_to_absolutetime(t, p) (*(p) = (t))
+"""
+        scenario = """
+int main(void) {
+    // Prime cores idle at 1 and 2 ms. Reset at 20 ms while perf cores still run.
+    opd_gap_entry[6] = 1000000;
+    opd_gap_entry[7] = 2000000;
+    opd_gap_idle = 0xc0;
+    now_ns = 20000000;
+    opd2515_idle_gaps(1, NULL, NULL, NULL, NULL, NULL, NULL);
+    for (int i = 0; i < 3; ++i) {
+        uint64_t ns, exits, total[3], ready[3], longest[3], gaps[3];
+        now_ns = i == 0 ? 29143999 : i == 1 ? 29144000 : 30000000;
+        if (i == 2) opd_gap_leave(6, now_ns);
+        opd2515_idle_gaps(0, &ns, &exits, total, ready, longest, gaps);
+        if (total[0] || total[2] || ready[0] || ready[2]) return 1;
+        printf("%llu %llu %llu %llu %llu %llu\\n", (unsigned long long)ns,
+               (unsigned long long)total[1], (unsigned long long)ready[1],
+               (unsigned long long)longest[1], (unsigned long long)gaps[1],
+               (unsigned long long)exits);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "idle_gaps"
+            subprocess.run(["cc", "-std=c11", "-x", "c", "-", "-o", str(exe)],
+                           input=shim + block + scenario, text=True, check=True)
+            rows = subprocess.check_output([exe], text=True).splitlines()
+        # The 9,144 us threshold is inclusive. Snapshots must not consume an open gap.
+        self.assertEqual(rows, [
+            "9143999 9143999 0 9143999 1 0",
+            "9144000 9144000 9144000 9144000 1 0",
+            "10000000 10000000 10000000 10000000 1 1",
+        ])
 
     def test_no_conflicting_upstream_patches(self) -> None:
         entries = _parse_series(SERIES_FILE)

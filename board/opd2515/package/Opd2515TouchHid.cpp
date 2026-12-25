@@ -2256,6 +2256,11 @@ void opd2515_touch_hid_set_mode(uint32_t mode) {
     }
 }
 
+// 1 while a gesture goes on without frames of its own (scroll inertia).
+int opd2515_touch_hid_needs_tick(void) {
+    return __atomic_load_n(&gGestureNeedsTick, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+}
+
 void opd2515_touch_hid_tick(void) {
     if (__atomic_load_n(&gGestureNeedsTick, __ATOMIC_ACQUIRE) == 0u) return;
     if (!__atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) return;

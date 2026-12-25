@@ -24,6 +24,7 @@
 #include <mach/kmod.h>
 #include <stdint.h>
 #include <string.h>
+#include "Opd2515Quiet.h"
 
 extern "C" {
 boolean_t ml_set_interrupts_enabled(boolean_t enable);
@@ -36,9 +37,15 @@ void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void opd2515_xhci_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515XhciHost.cpp");
 }
 
+extern "C" int  sm8845_usbcon_irq(void);
+extern "C" void sm8845_usbcon_irq_ready(int ready);
+
 extern kmod_info_t g_kernel_kmod_info;
 
 namespace {
+
+OpdStormGuard gLineStrays = {};
+uint64_t gLineStrayTicks = 0u;
 
 constexpr uint64_t kXhciBasePhys = 0x0a600000ULL;
 constexpr uint32_t kXhciWinSize  = 0x00008000u;
@@ -92,6 +99,7 @@ class Opd2515UsbHostNub : public IOService {
     }
 
 public:
+    static bool attachLine();
     void secondary();
     bool hasSecondary() const { return fSrc[1].action != nullptr || fSrc[2].action != nullptr; }
 
@@ -186,7 +194,17 @@ void Opd2515UsbHostNub::secondary() {
     __atomic_store_n(&gServing, 0u, __ATOMIC_RELEASE);
 }
 
+// The core has one interrupt line for both roles: the events of the serial console and en1 while it is a device (OPD_QUIET_USB),
+// the xHCI driver's while it is a host.
 void Opd2515UsbHostNub::primary(void *) {
+    const int device = sm8845_usbcon_irq();
+    if (device >= 0) {
+        if (device == 0 && opd_storm(&gLineStrays, mach_absolute_time(), gLineStrayTicks, 2000u)) {
+            (void)armcpu_spi_mask(kUsbCoreIntid, true);
+            sm8845_usbcon_irq_ready(0); // the console polls again
+        }
+        return;
+    }
     Opd2515UsbHostNub *self = gActiveNub;
     gIrqs = gIrqs + 1u;
     if (self && self->fSrc[0].enabled && self->fSrc[0].action) {
@@ -195,6 +213,15 @@ void Opd2515UsbHostNub::primary(void *) {
     } else {
         (void)armcpu_spi_mask(kUsbCoreIntid, true);
     }
+}
+
+bool Opd2515UsbHostNub::attachLine() {
+    if (gLineAttached) return true;
+    uint32_t rb = 0u;
+    uint64_t rt = 0u;
+    nanoseconds_to_absolutetime(100000000ULL, &gLineStrayTicks);
+    gLineAttached = armcpu_spi_attach(kUsbCoreIntid, false, primary, nullptr, &rb, &rt) == kIOReturnSuccess;
+    return gLineAttached;
 }
 
 IOReturn Opd2515UsbHostNub::registerInterrupt(int source, OSObject *owner, IOInterruptAction handler, void *context) {
@@ -211,14 +238,9 @@ IOReturn Opd2515UsbHostNub::registerInterrupt(int source, OSObject *owner, IOInt
         armPollMs(4u);
         return kIOReturnSuccess;
     }
-    if (!gLineAttached) {
-        uint32_t rb = 0u;
-        uint64_t rt = 0u;
-        if (armcpu_spi_attach(kUsbCoreIntid, false, primary, nullptr, &rb, &rt) != kIOReturnSuccess) {
-            src.action = nullptr;
-            return kIOReturnNoResources;
-        }
-        gLineAttached = true;
+    if (!attachLine()) {
+        src.action = nullptr;
+        return kIOReturnNoResources;
     }
     applyMask();
     return kIOReturnSuccess;
@@ -314,6 +336,17 @@ int ensureClasses() {
 }
 
 } // namespace
+
+extern "C" void opd2515_usb_line_init(void) {
+    const bool ok = Opd2515UsbHostNub::attachLine();
+    sm8845_usbcon_irq_ready(ok ? 1 : 0);
+    if (!ok) sm8845_usbcon_printf("[usb] INTID %u not attached: the console polls\r\n", kUsbCoreIntid);
+}
+
+// The console has the controller again; the host driver left the line masked.
+extern "C" void opd2515_usb_line_device(void) {
+    if (gLineAttached) (void)armcpu_spi_mask(kUsbCoreIntid, false);
+}
 
 extern "C" int opd2515_xhci_enter(void) {
     if (ensureClasses() < 0) return -1;

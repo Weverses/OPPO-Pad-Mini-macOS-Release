@@ -1,0 +1,743 @@
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+index 3bd590c..97cd06d 100644
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -180,6 +180,20 @@ static uint32_t run_head;       /* total bytes ever written to run_ring */
+ static uint64_t run_total;      /* monotonic 64-bit stream offset for klog readers */
+ static uint32_t run_sent;       /* next byte offset to transmit over bulk IN */
+ static uint32_t ring_lock;      /* SMP/IRQ-safe atomic line write guard (bounded for panic) */
++
++/*
++ * Event-driven USB thread (OPD_QUIET_USB in opd2515_quiet_mask, once the board driver has attached the core's interrupt).
++ * The interrupt handler masks the event interrupt and moves usb_wake; so does everyone who leaves work for the thread.
++ * The thread takes the events, unmasks and sleeps. The mask bit is only ever clear while it sleeps.
++ */
++#define OPD_QUIET_USB   (1u << 4)
++extern volatile uint32_t opd2515_quiet_mask;
++extern int get_preemption_level(void);
++static uint32_t usb_wake;       /* generation; its address is the wait event */
++static uint32_t usb_irq_ready;
++static uint32_t usb_sleeping;
++static uint32_t ecm_rx_wake;    /* moved when a received frame is in the ring or the link state changed */
++static uint64_t usb_n_irq, usb_n_stray, usb_n_wait, usb_n_timeout;
+ static uint32_t in_op;
+ static void (*volatile fb_status_hook)(void);
+ #define MAX_RESET_HOOKS 8u
+@@ -306,6 +320,30 @@ ring_lock_release(boolean_t istate, bool locked)
+ 	ml_set_interrupts_enabled(istate);
+ }
+ 
++static void
++usb_kick(void)
++{
++	os_atomic_inc(&usb_wake, seq_cst);
++	if (os_atomic_load(&usb_sleeping, seq_cst) != 0) {
++		thread_wakeup((event_t)&usb_wake);
++	}
++}
++
++/*
++ * Console output is ready. Only while the host has the port open and no transfer is under way (its completion goes on with the ring).
++ * A caller that may hold a scheduler lock must not wake a thread: its line goes out with the next one, or within a second.
++ */
++static void
++usb_kick_output(void)
++{
++	if (os_atomic_load(&usb_sleeping, acquire) == 0 || (!(u.line_state & 1) && u.level != 2) || u.ep[P_IN].busy) {
++		return;
++	}
++	if (ml_at_interrupt_context() || (get_preemption_level() == 0 && ml_get_interrupts_enabled())) {
++		usb_kick();
++	}
++}
++
+ void sm8845_usbcon_write_atomic(const char *buf, uint32_t len);
+ void
+ sm8845_usbcon_write_atomic(const char *buf, uint32_t len)
+@@ -332,6 +370,9 @@ sm8845_usbcon_write_atomic(const char *buf, uint32_t len)
+ 		os_atomic_store(&early_head, eh + len, release);
+ 	}
+ 	ring_lock_release(istate, locked);
++	if (len > 1u || buf[0] == '\n') {
++		usb_kick_output();
++	}
+ }
+ 
+ void
+@@ -558,6 +599,7 @@ dma_sync(uint32_t off, uint32_t len)
+ 
+ static uint32_t poll_events(void);
+ static uint32_t pump(void);
++int sm8845_usbnet_active(void);
+ 
+ static int64_t
+ psci_smc(uint64_t fn, uint64_t a, uint64_t b, uint64_t c)
+@@ -1359,6 +1401,8 @@ bulk_complete(uint32_t phys)
+ 				os_atomic_store(&ecm_rx_head, head + 1u, release);
+ 				ecm_rx_ok++;
+ 				ecm_rx_bytes += got;
++				os_atomic_inc(&ecm_rx_wake, release);
++				thread_wakeup((event_t)&ecm_rx_wake);
+ 			} else {
+ 				ecm_rx_drop++;
+ 			}
+@@ -1985,6 +2029,7 @@ sm8845_usbcon_resume_from_host(void)
+ 	dma_sync(0, DMA_BYTES);
+ 	bool ok = device_core_init((u.snpsid >> 16) != 0x5533);
+ 	os_atomic_store(&u.state, ok ? S_RUN : S_FAIL, release);
++	usb_kick();
+ 	return ok ? 0 : -5;
+ }
+ 
+@@ -2068,6 +2113,7 @@ sysctl_opd2515_reboot_gbl SYSCTL_HANDLER_ARGS
+ 	if (st == S_RUN || st == S_HOST) {
+ 		os_atomic_store(&usbcon_quiet_until, 0ull, release);
+ 		os_atomic_store(&usbcon_sysctl_req, mapped, release);
++		usb_kick();
+ 		return 0;
+ 	}
+ 	delay_for_interval(80, NSEC_PER_MSEC);
+@@ -2105,6 +2151,7 @@ sysctl_opd2515_usbcon_reconnect SYSCTL_HANDLER_ARGS
+ 	}
+ 	os_atomic_store(&usbcon_quiet_until, 0ull, release);
+ 	os_atomic_store(&usbcon_sysctl_req, 3u, release);
++	usb_kick();
+ 	return 0;
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, opd2515_usbcon_reconnect,
+@@ -2112,6 +2159,103 @@ SYSCTL_PROC(_kern, OID_AUTO, opd2515_usbcon_reconnect,
+     0, 0, sysctl_opd2515_usbcon_reconnect, "I",
+     "OPD2515 DWC3 USB console soft-reconnect trigger (1=reconnect)");
+ 
++int sm8845_usbcon_host_mode(void);
++int
++sm8845_usbcon_host_mode(void)
++{
++	return os_atomic_load(&u.state, acquire) == S_HOST ? 1 : 0;
++}
++
++/*
++ * DWC3 "dwc_usb3" interrupt (SPI 133, level), shared with the xHCI host driver. Primary interrupt context.
++ * 1: taken, 0: the controller is a device but has nothing for us, -1: not a device now.
++ */
++int sm8845_usbcon_irq(void);
++int
++sm8845_usbcon_irq(void)
++{
++	if (os_atomic_load(&u.state, acquire) != S_RUN || u.dwc == 0) {
++		return -1;
++	}
++	if ((rd(DWC(GEVNTSIZ)) & (1u << 31)) != 0 || (rd(DWC(GEVNTCOUNT)) & 0xfffc) == 0) {
++		usb_n_stray++;
++		return 0;
++	}
++	wr(DWC(GEVNTSIZ), (1u << 31) | EV_BYTES);
++	dsb();
++	usb_n_irq++;
++	usb_kick();
++	return 1;
++}
++
++void sm8845_usbcon_irq_ready(int ready);
++void
++sm8845_usbcon_irq_ready(int ready)
++{
++	os_atomic_store(&usb_irq_ready, ready ? 1u : 0u, release);
++	usb_kick();
++}
++
++void sm8845_usbcon_irq_stats(uint64_t out[4], uint32_t *ready);
++void
++sm8845_usbcon_irq_stats(uint64_t out[4], uint32_t *ready)
++{
++	out[0] = usb_n_irq;
++	out[1] = usb_n_stray;
++	out[2] = usb_n_wait;
++	out[3] = usb_n_timeout;
++	*ready = os_atomic_load(&usb_irq_ready, acquire);
++}
++
++/* The event interrupt's mask, unless the controller was handed to the host driver meanwhile (it waits for in_op). */
++static void
++usb_mask_events(bool masked)
++{
++	os_atomic_store(&in_op, 1u, seq_cst);
++	if (os_atomic_load(&u.state, seq_cst) == S_RUN) {
++		wr(DWC(GEVNTSIZ), (masked ? 1u << 31 : 0u) | EV_BYTES);
++		dsb();
++	}
++	os_atomic_store(&in_op, 0u, release);
++}
++
++/* Sleep until an event, a kick after `seen`, or `ms`. */
++static void
++usb_sleep(uint32_t seen, uint32_t ms)
++{
++	usb_n_wait++;
++	os_atomic_store(&usb_sleeping, 1u, seq_cst);
++	assert_wait_timeout_with_leeway((event_t)&usb_wake, THREAD_UNINT,
++	    ms >= 100u ? (TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY) : TIMEOUT_URGENCY_SYS_NORMAL,
++	    ms, ms >= 100u ? ms / 8u : 0u, NSEC_PER_MSEC);
++	usb_mask_events(false);                 /* level interrupt: events that are already there fire it now */
++	if (os_atomic_load(&usb_wake, seq_cst) != seen) {
++		(void)clear_wait(current_thread(), THREAD_AWAKENED);
++	} else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
++		usb_n_timeout++;
++	}
++	os_atomic_store(&usb_sleeping, 0u, release);
++	usb_mask_events(true);
++}
++
++/*
++ * How long the thread may sleep: everything it does without an event is a timeout of its own. Endpoint 0 stalls after
++ * 100 ms or 1 s, a frame the host does not take after 500 ms, and the link is looked at once a second, because with the
++ * VBUS override set an unplugged cable raises no event.
++ */
++static uint32_t
++usb_sleep_ms(void)
++{
++	if (u.phase == PH_DATA || u.phase == PH_WAIT_STATUS || u.phase == PH_STATUS ||
++	    (u.phase == PH_SETUP && !u.ep[0].busy)) {
++		return 100u;
++	}
++	if (u.ep[P_ECM_IN].busy) {
++		return 500u;
++	}
++	return 1000u;
++}
++
+ static void
+ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ {
+@@ -2123,6 +2267,7 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ 	while (os_atomic_load(&u.state, acquire) == S_RUN ||
+ 	    os_atomic_load(&u.state, acquire) == S_HOST) {
+ 		if (os_atomic_load(&u.state, acquire) == S_HOST) {
++			const uint32_t seen = os_atomic_load(&usb_wake, seq_cst);
+ 			uint32_t sreq = os_atomic_xchg(&usbcon_sysctl_req, 0u, acq_rel);
+ 			if (sreq == 1u) {
+ 				delay_for_interval(80, NSEC_PER_MSEC);
+@@ -2139,15 +2284,32 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ 			}
+ 			uncfg_since = 0;
+ 			susp_since = 0;
+-			delay_for_interval(20, NSEC_PER_MSEC);
++			if ((opd2515_quiet_mask & OPD_QUIET_USB) != 0) {
++				os_atomic_store(&usb_sleeping, 1u, seq_cst);
++				assert_wait_timeout((event_t)&usb_wake, THREAD_UNINT, 1000, NSEC_PER_MSEC);
++				if (os_atomic_load(&usb_wake, seq_cst) != seen) {
++					(void)clear_wait(current_thread(), THREAD_AWAKENED);
++				} else {
++					(void)thread_block(THREAD_CONTINUE_NULL);
++				}
++				os_atomic_store(&usb_sleeping, 0u, release);
++			} else {
++				delay_for_interval(20, NSEC_PER_MSEC);
++			}
+ 			continue;
+ 		}
++		const uint32_t seen = os_atomic_load(&usb_wake, seq_cst);
++		const uint8_t net_before = (uint8_t)sm8845_usbnet_active();
+ 		os_atomic_store(&in_op, 1, release);
+ 		uint32_t n = poll_events();
+ 		ep0_watchdog();
+ 		uint32_t moved = pump();
+ 		os_atomic_store(&in_op, 0, release);
+ 		run_monitor_cmd();
++		if (net_before != (uint8_t)sm8845_usbnet_active()) {
++			os_atomic_inc(&ecm_rx_wake, release);
++			thread_wakeup((event_t)&ecm_rx_wake);
++		}
+ 
+ 		uint32_t sreq = os_atomic_xchg(&usbcon_sysctl_req, 0u, acq_rel);
+ 		if (sreq == 1u) {
+@@ -2226,6 +2388,13 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ 				}
+ 			}
+ 		}
++		if ((opd2515_quiet_mask & OPD_QUIET_USB) != 0 && os_atomic_load(&usb_irq_ready, acquire) != 0) {
++			/* What was just taken or sent may have made room for more: look again before sleeping. */
++			if (n == 0 && moved == 0) {
++				usb_sleep(seen, usb_sleep_ms());
++			}
++			continue;
++		}
+ 		delay_for_interval(ms, NSEC_PER_MSEC);
+ 	}
+ 	thread_terminate(current_thread());
+@@ -2323,9 +2492,28 @@ sm8845_usbnet_tx(const void *buf, uint32_t len)
+ 	sl->len = len;
+ 	memcpy(sl->data, buf, len);
+ 	os_atomic_store(&ecm_tx_head, head + 1u, release);
++	usb_kick();
+ 	return 1;
+ }
+ 
++/* Until a received frame is in the ring, the interface state changed, or `ms` are over. */
++void sm8845_usbnet_rx_wait(uint32_t ms);
++void
++sm8845_usbnet_rx_wait(uint32_t ms)
++{
++	const uint32_t seen = os_atomic_load(&ecm_rx_wake, acquire);
++	if (os_atomic_load(&ecm_rx_head, acquire) != os_atomic_load(&ecm_rx_tail, relaxed)) {
++		return;
++	}
++	assert_wait_timeout((event_t)&ecm_rx_wake, THREAD_UNINT, ms, NSEC_PER_MSEC);
++	if (os_atomic_load(&ecm_rx_wake, acquire) != seen ||
++	    os_atomic_load(&ecm_rx_head, acquire) != os_atomic_load(&ecm_rx_tail, relaxed)) {
++		(void)clear_wait(current_thread(), THREAD_AWAKENED);
++		return;
++	}
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
+ uint32_t sm8845_usbnet_rx(void *buf, uint32_t cap);
+ uint32_t
+ sm8845_usbnet_rx(void *buf, uint32_t cap)
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index db89960..facf137 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1505,9 +1505,8 @@ opd2515_psci_idle_get_ext(uint64_t *cl5_denied, uint64_t *ss3_denied, uint64_t *
+ 	if (cl1_mask)    *cl1_mask    = __atomic_load_n(&opd_psci_cl_mask[1], __ATOMIC_RELAXED);
+ }
+ 
+-void opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop);
+-void
+-opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop)
++static void
++opd_psci_idle_enter(unsigned cpu, uint64_t pop)
+ {
+ 	const uint32_t mode = __atomic_load_n(&opd_psci_mode, __ATOMIC_ACQUIRE);
+ 	const uint64_t now = mach_absolute_time();
+@@ -1578,3 +1577,125 @@ opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop)
+ 		opd_psci_wfi_time[cpu] += mach_absolute_time() - now;
+ 	}
+ }
++
++/*
++ * OPD2515 quiet idle.
++ *   - opd2515_quiet_mask: one switch per polled subsystem (OPD_QUIET_*, Opd2515Quiet.h). 0 keeps the polling behaviour.
++ *   - Idle gaps: how long the 6-core cluster, the 2-core cluster and all 8 cores are idle at the same time, and how much
++ *     of that lies in gaps long enough for the PSCI state of that domain. Counted for WFI as well, so the figures say what
++ *     CL5 / SS3 could use before they are switched on, and need no trace.
++ *   - opd2515_running_timer_hook: called on a core that has run threads for opd2515_running_timer_ticks without going idle
++ *     (thread_dispatch arms the timer as the core leaves idle). It never wakes a core. 0 ticks: not armed.
++ */
++volatile uint32_t opd2515_quiet_mask;
++void (*volatile opd2515_running_timer_hook)(uint64_t now, int cpu, uint64_t *timeout_ticks);
++volatile uint64_t opd2515_running_timer_ticks;
++
++static const uint32_t opd_gap_cpus[3] = { 0x3fu, 0xc0u, 0xffu };
++static uint32_t opd_gap_idle;                    /* cores idle now */
++static uint64_t opd_gap_entry[OPD_PSCI_CPUS];    /* when each core last went idle */
++static uint64_t opd_gap_total[3], opd_gap_long[3], opd_gap_max[3], opd_gap_count[3];
++static uint64_t opd_gap_need[3], opd_gap_start;
++static uint64_t opd_gap_exits[OPD_PSCI_CPUS];
++
++/* Only count the overlap with this window, even if the cluster was
++ * already asleep at reset. The last core to enter starts the gap. */
++static uint64_t
++opd_gap_span(unsigned g, uint64_t now)
++{
++	uint64_t since = __atomic_load_n(&opd_gap_start, __ATOMIC_ACQUIRE);
++	for (unsigned c = 0; c < OPD_PSCI_CPUS; ++c) {
++		if ((opd_gap_cpus[g] & (1u << c)) == 0u) continue;
++		const uint64_t at = __atomic_load_n(&opd_gap_entry[c], __ATOMIC_RELAXED);
++		if (at > since) since = at;
++	}
++	return now > since ? now - since : 0;
++}
++
++static void
++opd_gap_leave(unsigned cpu, uint64_t now)
++{
++	const uint32_t bit = 1u << cpu;
++	const uint32_t before = __atomic_fetch_and(&opd_gap_idle, ~bit, __ATOMIC_ACQ_REL);
++	__atomic_fetch_add(&opd_gap_exits[cpu], 1u, __ATOMIC_RELAXED);
++	for (unsigned g = 0; g < 3u; ++g) {
++		const uint32_t all = opd_gap_cpus[g];
++		if ((all & bit) == 0u || (before & all) != all) {
++			continue;
++		}
++		const uint64_t gap = opd_gap_span(g, now);
++		if (gap == 0) continue;
++		__atomic_fetch_add(&opd_gap_total[g], gap, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&opd_gap_count[g], 1u, __ATOMIC_RELAXED);
++		const uint64_t need = __atomic_load_n(&opd_gap_need[g], __ATOMIC_RELAXED);
++		if (need != 0u && gap >= need) {
++			__atomic_fetch_add(&opd_gap_long[g], gap, __ATOMIC_RELAXED);
++		}
++		uint64_t peak = __atomic_load_n(&opd_gap_max[g], __ATOMIC_RELAXED);
++		while (gap > peak && !__atomic_compare_exchange_n(&opd_gap_max[g], &peak, gap, 0,
++		    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
++	}
++}
++
++/* Group 0: 6 cores, 1: 2 cores, 2: all. Times in ns since the last reset; exits: idle exits of all cores. */
++void opd2515_idle_gaps(int reset, uint64_t *window, uint64_t *exits, uint64_t total[3], uint64_t eligible[3],
++    uint64_t longest[3], uint64_t count[3]);
++void
++opd2515_idle_gaps(int reset, uint64_t *window, uint64_t *exits, uint64_t total[3], uint64_t eligible[3],
++    uint64_t longest[3], uint64_t count[3])
++{
++	const uint64_t now = mach_absolute_time();
++	if (reset) {
++		uint64_t cl5, ss3;
++		nanoseconds_to_absolutetime(9144ULL * 1000ULL, &cl5);
++		nanoseconds_to_absolutetime(10150ULL * 1000ULL, &ss3);
++		__atomic_store_n(&opd_gap_start, now, __ATOMIC_RELEASE);
++		for (unsigned g = 0; g < 3u; ++g) {
++			__atomic_store_n(&opd_gap_need[g], g == 2 ? ss3 : cl5, __ATOMIC_RELAXED);
++			__atomic_store_n(&opd_gap_total[g], 0, __ATOMIC_RELAXED);
++			__atomic_store_n(&opd_gap_long[g], 0, __ATOMIC_RELAXED);
++			__atomic_store_n(&opd_gap_max[g], 0, __ATOMIC_RELAXED);
++			__atomic_store_n(&opd_gap_count[g], 0, __ATOMIC_RELAXED);
++		}
++		for (unsigned c = 0; c < OPD_PSCI_CPUS; ++c) __atomic_store_n(&opd_gap_exits[c], 0, __ATOMIC_RELAXED);
++		return;
++	}
++	uint64_t e = 0;
++	for (unsigned c = 0; c < OPD_PSCI_CPUS; ++c) e += __atomic_load_n(&opd_gap_exits[c], __ATOMIC_RELAXED);
++	if (window) absolutetime_to_nanoseconds(now - __atomic_load_n(&opd_gap_start, __ATOMIC_ACQUIRE), window);
++	if (exits) *exits = e;
++	for (unsigned g = 0; g < 3u; ++g) {
++		/* Sample closed gaps first. An in-progress gap contributes only to
++		 * this read, never to the running totals until its first exit. */
++		uint64_t sum = __atomic_load_n(&opd_gap_total[g], __ATOMIC_RELAXED);
++		uint64_t ready = __atomic_load_n(&opd_gap_long[g], __ATOMIC_RELAXED);
++		uint64_t peak = __atomic_load_n(&opd_gap_max[g], __ATOMIC_RELAXED);
++		uint64_t n = __atomic_load_n(&opd_gap_count[g], __ATOMIC_RELAXED);
++		const uint32_t all = opd_gap_cpus[g];
++		if ((__atomic_load_n(&opd_gap_idle, __ATOMIC_ACQUIRE) & all) == all) {
++			const uint64_t gap = opd_gap_span(g, now);
++			sum += gap;
++			if (gap >= __atomic_load_n(&opd_gap_need[g], __ATOMIC_RELAXED)) ready += gap;
++			if (gap > peak) peak = gap;
++			if (gap) n++;
++		}
++		if (total)    absolutetime_to_nanoseconds(sum, &total[g]);
++		if (eligible) absolutetime_to_nanoseconds(ready, &eligible[g]);
++		if (longest)  absolutetime_to_nanoseconds(peak, &longest[g]);
++		if (count)    count[g] = n;
++	}
++}
++
++void opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop);
++void
++opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop)
++{
++	if (cpu >= OPD_PSCI_CPUS) {
++		__builtin_arm_wfi();
++		return;
++	}
++	__atomic_store_n(&opd_gap_entry[cpu], mach_absolute_time(), __ATOMIC_RELAXED);
++	__atomic_fetch_or(&opd_gap_idle, 1u << cpu, __ATOMIC_ACQ_REL);
++	opd_psci_idle_enter(cpu, pop);
++	opd_gap_leave(cpu, mach_absolute_time());
++}
+diff --git a/osfmk/kern/mk_timer.c b/osfmk/kern/mk_timer.c
+index fc9d9a7..24d311b 100644
+--- a/osfmk/kern/mk_timer.c
++++ b/osfmk/kern/mk_timer.c
+@@ -46,6 +46,11 @@
+ 
+ #include <kern/lock_group.h>
+ #include <kern/thread_call.h>
++#include <kern/simple_lock.h>
++#include <kern/spl.h>
++#include <kern/task.h>
++#include <kern/thread.h>
++#include <kern/timer_call.h>
+ 
+ struct mk_timer {
+ 	decl_simple_lock_data(, lock);
+@@ -62,6 +67,209 @@ static ZONE_DEFINE_TYPE(mk_timer_zone, "mk_timer",
+ 
+ static void mk_timer_expire(void *p0, void *p1);
+ 
++/*
++ * OPD2515: WindowServer's display timers on a static screen.
++ *
++ * CoreAnimation has no vsync from this display (it takes the machine for a virtual one), so its display and its cursor
++ * thread each re-arm an mk_timer every refresh, for as long as any layer has an update due at some later time. A desktop
++ * widget is enough. At 144 Hz that is 288 expirations a second with nothing to draw, never more than 3.5 ms apart.
++ *
++ * While no frame has been accepted for a while, an arming by one of these two threads is moved later, by at most 1/8 of the time since
++ * the last frame and 200 ms, and both onto one grid so that they expire together. As soon as any other WindowServer
++ * thread becomes runnable (a client's commit, input) the deferred timers fire at once, so a new frame does not wait.
++ * Off unless OPD_QUIET_WSTICK (bit 12) is set in opd2515_quiet_mask.
++ */
++#define OPD_QUIET_WSTICK        (1u << 12)
++#define OPD_WS_TIMERS           2u
++#define OPD_WS_MAX_NS           (200ull * NSEC_PER_MSEC)
++#define OPD_WS_GRID_NS          (12500ull * NSEC_PER_USEC)
++#define OPD_WS_GRACE_NS         (30ull * NSEC_PER_MSEC)
++
++extern volatile uint32_t opd2515_quiet_mask;
++extern void proc_selfname(char *buf, int size);
++extern void bsd_getthreadname(void *uth, char *buffer);
++
++volatile uint32_t *volatile opd2515_ws_frames;  /* count of accepted frames, set by the display driver */
++volatile uint32_t opd2515_ws_deferred;          /* timers deferred now, one bit each; read without the lock */
++uint64_t opd2515_ws_defers, opd2515_ws_kicks, opd2515_ws_retries;
++void opd2515_ws_unblocked(thread_t thread);
++
++SIMPLE_LOCK_DECLARE(opd_ws_lock, 0);            /* taken with interrupts off; inside a timer's lock */
++static struct {
++	task_t           task;                  /* only compared */
++	uint64_t         tid[OPD_WS_TIMERS];    /* 0: display thread, 1: cursor thread */
++	struct mk_timer *timer[OPD_WS_TIMERS];  /* deferred and not fired */
++	uint32_t         frames;
++	uint64_t         frame_time, kick_time;
++	uint64_t         max, grid, grace;
++} opd_ws;
++static timer_call_data_t opd_ws_call;
++static uint32_t opd_ws_call_state;              /* 0 not set up, 1 idle, 2 entered */
++
++/* Which of the two threads this is, or -1. */
++static int
++opd_ws_current(void)
++{
++	const task_t task = current_task();
++	const uint64_t tid = thread_tid(current_thread());
++	if (task == opd_ws.task) {
++		for (int i = 0; i < (int)OPD_WS_TIMERS; ++i) {
++			if (opd_ws.tid[i] == tid) {
++				return i;
++			}
++		}
++	}
++	char name[64] = {};
++	proc_selfname(name, sizeof(name));
++	if (strncmp(name, "WindowServer", sizeof(name)) != 0) {
++		return -1;
++	}
++	bzero(name, sizeof(name));
++	void *uth = get_bsdthread_info(current_thread());
++	if (uth == NULL) {
++		return -1;
++	}
++	bsd_getthreadname(uth, name);
++	name[sizeof(name) - 1] = 0;
++	const int i = strcmp(name, "com.apple.coreanimation.display.primary") == 0 ? 0 :
++	    strcmp(name, "com.apple.coreanimation.cursor.primary") == 0 ? 1 : -1;
++	if (i >= 0) {
++		const spl_t spl = splsched();
++		simple_lock(&opd_ws_lock, LCK_GRP_NULL);
++		opd_ws.task = task;
++		opd_ws.tid[i] = tid;
++		simple_unlock(&opd_ws_lock);
++		splx(spl);
++	}
++	return i;
++}
++
++/* The timer fired, was cancelled or dies. Caller holds the timer's lock. */
++static void
++opd_ws_forget(struct mk_timer *timer)
++{
++	if (__probable(opd2515_ws_deferred == 0)) {
++		return;
++	}
++	const spl_t spl = splsched();
++	simple_lock(&opd_ws_lock, LCK_GRP_NULL);
++	for (unsigned i = 0; i < OPD_WS_TIMERS; ++i) {
++		if (opd_ws.timer[i] == timer) {
++			opd_ws.timer[i] = NULL;
++			os_atomic_andnot(&opd2515_ws_deferred, 1u << i, relaxed);
++		}
++	}
++	simple_unlock(&opd_ws_lock);
++	splx(spl);
++}
++
++/* Timer interrupt: fire what is deferred. A timer whose lock is held is tried again a little later. */
++static void
++opd_ws_fire(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
++{
++	bool again = false;
++	simple_lock(&opd_ws_lock, LCK_GRP_NULL);
++	opd_ws.kick_time = mach_absolute_time();
++	for (unsigned i = 0; i < OPD_WS_TIMERS; ++i) {
++		struct mk_timer *timer = opd_ws.timer[i];
++		if (timer == NULL) {
++			continue;
++		}
++		if (!simple_lock_try(&timer->lock, LCK_GRP_NULL)) {
++			again = true;
++			continue;
++		}
++		if (timer->is_armed && !timer->is_dead) {
++			if (!thread_call_enter1(&timer->mkt_thread_call, NULL)) {
++				timer->active++;
++			}
++		}
++		simple_unlock(&timer->lock);
++		opd_ws.timer[i] = NULL;
++		os_atomic_andnot(&opd2515_ws_deferred, 1u << i, relaxed);
++	}
++	simple_unlock(&opd_ws_lock);
++	if (again) {
++		uint64_t soon = 0;
++		nanoseconds_to_absolutetime(20ull * NSEC_PER_USEC, &soon);
++		opd2515_ws_retries++;
++		timer_call_enter(&opd_ws_call, mach_absolute_time() + soon, TIMER_CALL_SYS_CRITICAL | TIMER_CALL_LOCAL);
++	} else {
++		os_atomic_store(&opd_ws_call_state, 1u, release);
++	}
++}
++
++/* Scheduler, thread lock held, interrupts off: `thread` became runnable while a display timer is deferred. */
++void
++opd2515_ws_unblocked(thread_t thread)
++{
++	if (get_threadtask(thread) != opd_ws.task) {
++		return;
++	}
++	const uint64_t tid = thread_tid(thread);
++	if (tid == opd_ws.tid[0] || tid == opd_ws.tid[1]) {
++		return;
++	}
++	if (!os_atomic_cmpxchg(&opd_ws_call_state, 1u, 2u, acq_rel)) {
++		return;
++	}
++	opd2515_ws_kicks++;
++	timer_call_enter(&opd_ws_call, mach_absolute_time(), TIMER_CALL_SYS_CRITICAL | TIMER_CALL_LOCAL);
++}
++
++/* The deadline to arm instead of `expire`. Caller holds the timer's lock. */
++static uint64_t
++opd_ws_defer(struct mk_timer *timer, uint64_t expire, uint64_t now)
++{
++	volatile uint32_t *const count = opd2515_ws_frames;
++	if ((opd2515_quiet_mask & OPD_QUIET_WSTICK) == 0 || count == NULL) {
++		return expire;
++	}
++	const int i = opd_ws_current();
++	if (i < 0) {
++		return expire;
++	}
++	uint64_t later = expire;
++	const spl_t spl = splsched();
++	simple_lock(&opd_ws_lock, LCK_GRP_NULL);
++	if (opd_ws_call_state == 0) {
++		timer_call_setup(&opd_ws_call, opd_ws_fire, NULL);
++		nanoseconds_to_absolutetime(OPD_WS_MAX_NS, &opd_ws.max);
++		nanoseconds_to_absolutetime(OPD_WS_GRID_NS, &opd_ws.grid);
++		nanoseconds_to_absolutetime(OPD_WS_GRACE_NS, &opd_ws.grace);
++		opd_ws.frame_time = now;
++		os_atomic_store(&opd_ws_call_state, 1u, release);
++	}
++	const uint32_t frames = *count;
++	if (frames != opd_ws.frames) {
++		opd_ws.frames = frames;
++		opd_ws.frame_time = now;
++	}
++	const uint64_t quiet = now > opd_ws.frame_time ? now - opd_ws.frame_time : 0;
++	const uint64_t limit = quiet / 8 < opd_ws.max ? quiet / 8 : opd_ws.max;
++	if (limit >= opd_ws.grid && now - opd_ws.kick_time >= opd_ws.grace) {
++		uint64_t grid = opd_ws.grid;
++		while (grid * 2 <= limit) {
++			grid *= 2;
++		}
++		later = (expire + grid - 1) / grid * grid;
++	}
++	if (later > expire) {
++		opd_ws.timer[i] = timer;
++		os_atomic_or(&opd2515_ws_deferred, 1u << i, relaxed);
++		opd2515_ws_defers++;
++	} else {
++		later = expire;
++		if (opd_ws.timer[i] == timer) {
++			opd_ws.timer[i] = NULL;
++			os_atomic_andnot(&opd2515_ws_deferred, 1u << i, relaxed);
++		}
++	}
++	simple_unlock(&opd_ws_lock);
++	splx(spl);
++	return later;
++}
++
+ mach_port_name_t
+ mk_timer_create_trap(
+ 	__unused struct mk_timer_create_trap_args *args)
+@@ -128,6 +336,7 @@ mk_timer_port_label_dealloc(
+ 		timer->active--;
+ 	}
+ 	timer->is_armed = false;
++	opd_ws_forget(timer);
+ 
+ 	timer->is_dead = true;
+ 	if (timer->active == 0) {
+@@ -155,6 +364,7 @@ mk_timer_expire(
+ 
+ 	while (timer->is_armed && timer->active == 1) {
+ 		timer->is_armed = false;
++		opd_ws_forget(timer);
+ 		simple_unlock(&timer->lock);
+ 
+ 		if (ipc_kmsg_keep_alive_try_reusing(kmsg)) {
+@@ -281,6 +491,10 @@ mk_timer_arm_trap_internal(mach_port_name_t name, uint64_t expire_time, uint64_t
+ 				now = mach_absolute_time();
+ 			}
+ 
++			if (expire_time > now && (mk_timer_flags & MK_TIMER_CONTINUOUS) == 0) {
++				expire_time = opd_ws_defer(timer, expire_time, now);
++			}
++
+ 			if (expire_time > now) {
+ 				uint32_t tcflags = THREAD_CALL_DELAY_USER_NORMAL;
+ 
+@@ -379,6 +593,7 @@ mk_timer_cancel_trap(
+ 				timer->active--;
+ 			}
+ 			timer->is_armed = false;
++			opd_ws_forget(timer);
+ 		}
+ 
+ 		simple_unlock(&timer->lock);
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index b2aae03..c119a79 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -924,6 +924,13 @@ thread_unblock(
+ 		new_run_count = os_atomic_load(&sched_run_buckets[TH_BUCKET_RUN], relaxed);
+ 	}
+ 
++	/* OPD2515: WindowServer has work, so its display timers must not stay deferred (mk_timer.c). */
++	extern volatile uint32_t opd2515_ws_deferred;
++	extern void opd2515_ws_unblocked(thread_t thread);
++	if (__improbable(opd2515_ws_deferred != 0) && ready_for_runq) {
++		opd2515_ws_unblocked(thread);
++	}
++
+ 	/*
+ 	 * Calculate deadline for real-time threads.
+ 	 */
+@@ -3820,6 +3827,13 @@ thread_dispatch(
+ 			 * CPU is not running.
+ 			 */
+ 			kperf_running_setup(processor, processor->last_dispatch);
++			/* OPD2515: a core that stays busy wakes the parked frequency governor (osfmk/arm64/cpu.c). */
++			extern volatile uint64_t opd2515_running_timer_ticks;
++			const uint64_t opd_ticks = opd2515_running_timer_ticks;
++			if (__improbable(opd_ticks != 0)) {
++				running_timer_setup(processor, RUNNING_TIMER_PERFCONTROL, NULL,
++				    processor->last_dispatch + opd_ticks, processor->last_dispatch);
++			}
+ 		}
+ 		running_timers_activate(processor);
+ 		processor->first_timeslice = TRUE;
+@@ -5969,6 +5983,11 @@ perfcontrol_timer_expire(
+ 	/* Default behavior is to cancel the timer */
+ 	uint64_t timeout_ticks = EndOfAllTime;
+ 	machine_perfcontrol_running_timer_expire(now, 0, processor->cpu_id, &timeout_ticks);
++	extern void (*volatile opd2515_running_timer_hook)(uint64_t now, int cpu, uint64_t *timeout_ticks);
++	void (*opd_hook)(uint64_t, int, uint64_t *) = __atomic_load_n(&opd2515_running_timer_hook, __ATOMIC_ACQUIRE);
++	if (opd_hook != NULL) {
++		opd_hook(now, processor->cpu_id, &timeout_ticks);
++	}
+ 	if (timeout_ticks == EndOfAllTime) {
+ 		running_timer_clear(processor, RUNNING_TIMER_PERFCONTROL);
+ 	} else {

@@ -545,6 +545,7 @@ int enterHostInternal(uint32_t returnSec, bool enableSs, bool byOtg) {
         IOLockUnlock(gUsb.lock);
         (void)opd2515_psci_idle_set_mode(gUsb.savedIdleMode);
         (void)sm8845_usbcon_resume_from_host();
+        opd2515_usb_line_device();
         __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
         return mrc;
     }
@@ -640,6 +641,7 @@ void leaveHostInternal(const char *reason) {
 
     (void)opd2515_psci_idle_set_mode(gUsb.savedIdleMode);
     const int rrc = sm8845_usbcon_resume_from_host();
+    opd2515_usb_line_device();
     __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("[usb] host: left (%s) dur=%ums PORTSC=[0x%08x 0x%08x] CB%u_FSR=0x%x resume_rc=%d\r\n",
                          reason ? reason : "-", durMs, ps1, ps2, gUsb.smmuBank, fsr, rrc);
@@ -1567,6 +1569,7 @@ extern "C" void opd2515_usb_init(void) {
     }
     sm8845_usbcon_register_reset_hook(usbResetHook);
     sm8845_usbcon_register_cmd(cmdUsb);
+    opd2515_usb_line_init();
 }
 
 extern "C" int opd2515_usb_is_host_active(void) {

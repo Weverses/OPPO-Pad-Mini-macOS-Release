@@ -21,6 +21,12 @@ The following upstream components and derived works are licensed under
   - Used in: `releases/efi/UniXNU.efi`, `board/opd2515/package/qcom/*`,
     `board/opd2515/package/qcom_iris/kernel/{VtHost.cpp,VtParavirt.cpp,VtWire.h}`,
     build/prelink pipeline, and board helpers.
+- **[OnePlus Pad 2 Pro macOS (UniXNU-piano), v0.15.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/v0.15.0)**
+  - `Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.`
+  - The lost-interrupt checks, storm guard and PMIC interrupt sequence in
+    `board/opd2515/package/Opd2515Quiet.h` adapt ideas and helpers from
+    `drivers/soc/wifi/Sm8750Wifi/WifiIrq.h` and
+    `drivers/common/irq/{Sm8750Irq.h,Sm8750PmicIrq.h}`.
 - **NativeMetal** ([UniXNU](https://github.com/UniXNU/NativeMetal), [A829 fork and per-file notices](https://github.com/Weverses/NativeMetal-A829/blob/9f2197324cabb64b8ae1f18028b92e6d210c0b8f/A829.md#source-and-licence))
   - `Copyright (c) 2026, UniXNU contributors. All rights reserved.`
   - Optional local build only. A829 additions carry MIT notices; see the source tree for individual licenses.

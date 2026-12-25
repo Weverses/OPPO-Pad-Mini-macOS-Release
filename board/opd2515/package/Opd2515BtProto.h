@@ -1741,6 +1741,33 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
     if (emit_to_host) emit_to_host(ctx, p, n);
 }
 
+/* Milliseconds until the pump has something to do by the clock, `max_ms` at most. Whatever else it waits for arrives as received
+ * bytes or as a request from the host, and either wakes it. */
+static inline uint32_t opd_bt_pump_wait_ms(const OpdBtEngine *e, const OpdBtIbs *ibs, uint32_t now_ms, uint32_t max_ms) {
+    uint32_t wait = max_ms;
+    if (opd_bt_lerdy_waiting(e) || opd_bt_lesec_waiting(e)) wait = wait < 10u ? wait : 10u;
+    /* A command waits for the one in flight; its trackers expire after 500 ms. */
+    const bool queued = e->chip_q_count != 0u || (e->madv_dirty != 0u && !e->madv_disabled && !e->le_conn_creating);
+    if (e->intern_inflight_op != 0u || e->madv_scan_paused != 0u || queued) wait = wait < 10u ? wait : 10u;
+    if (ibs->on && ibs->tx == 2u) {
+        const uint32_t idle = now_ms - ibs->last_tx_ms;
+        const uint32_t left = idle >= OPD_BT_IBS_IDLE_MS ? 1u : OPD_BT_IBS_IDLE_MS - idle;
+        if (left < wait) wait = left;
+    }
+    if (!e->madv_disabled && !e->le_conn_creating) {
+        uint32_t enabled = 0u;
+        for (uint32_t i = 0; i < OPD_BT_MULTI_ADV_MAX; ++i) {
+            if (e->madv[i].used && e->madv[i].enabled) enabled++;
+        }
+        if (enabled > 1u) {
+            const uint32_t shown = now_ms - e->madv_last_rot_ms;
+            const uint32_t left = shown >= OPD_BT_ADV_ROTATE_MS ? 1u : OPD_BT_ADV_ROTATE_MS - shown;
+            if (left < wait) wait = left;
+        }
+    }
+    return wait;
+}
+
 static inline void opd_bt_engine_tick(OpdBtEngine *e, uint32_t now_ms,
                                       OpdBtEmitFn emit_to_host, void *ctx) {
     opd_bt_lerdy_tick(e, now_ms, emit_to_host, ctx);

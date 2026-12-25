@@ -28,6 +28,7 @@
 #include <IOKit/network/IONetworkMedium.h>
 #include <IOKit/network/IOOutputQueue.h>
 #pragma clang diagnostic pop
+#include "Opd2515Quiet.h"
 
 static_assert(sizeof(IOEthernetController) == OPD2515_ETHERNET_CONTROLLER_SIZE,
               "IOEthernetController size must match 26C5035r collection");
@@ -40,6 +41,7 @@ volatile int opd2515_usbnet_state = 0;
 int      sm8845_usbnet_active(void);
 int      sm8845_usbnet_tx(const void *buf, uint32_t len);
 uint32_t sm8845_usbnet_rx(void *buf, uint32_t cap);
+void     sm8845_usbnet_rx_wait(uint32_t ms);
 void     sm8845_usbnet_get_stats(uint32_t *active, uint32_t *alt, uint32_t *filter,
                                  uint64_t *tx_ok, uint64_t *tx_drop, uint64_t *tx_bytes,
                                  uint64_t *rx_ok, uint64_t *rx_drop, uint64_t *rx_bytes);
@@ -81,8 +83,10 @@ class Opd2515UsbNet : public IOEthernetController {
 
     void rxLoop() {
         while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+            const bool quiet = opd_quiet(OPD_QUIET_USB) != 0;
+            opd2515_quiet_count[4].loops++;
             if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fInterface || !fRxBuf || !sm8845_usbnet_active()) {
-                IOSleep(opd2515_lpm_is_sleeping() ? 250u : 20u);
+                IOSleep(quiet ? 500u : (opd2515_lpm_is_sleeping() ? 250u : 20u));
                 continue;
             }
             uint32_t batch = 0;
@@ -101,6 +105,10 @@ class Opd2515UsbNet : public IOEthernetController {
                 fInterface->inputPacket(m, len);
                 fRxDelivered++;
                 batch++;
+            }
+            if (quiet) {
+                if (batch == 0u) sm8845_usbnet_rx_wait(OPD_SLEEP_MAX_MS); // until the console thread has queued a frame
+                continue;
             }
             IOSleep(batch > 0 ? 1u : (opd2515_lpm_is_sleeping() ? 200u : 4u));
         }

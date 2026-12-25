@@ -242,6 +242,15 @@ constexpr uint32_t kHttRxWordMaskEnable    = 0x00800000u;
 constexpr uint32_t kHalRxMpduStartWmaskBe  = 0x000007b8u;
 constexpr uint32_t kHalRxMsduEndWmaskBe    = 0x000115cau;
 
+// PRODUCER_INT_SETUP (R0 + 0x24) of a destination ring: an interrupt once `entries` have been written or `us` after the
+// first one. Batch counter [14:0] in words, timer [31:16] in units of 8 us (qca-wifi hal_srng_dst_hw_init_generic).
+inline uint32_t encodeDstRingIrq(uint32_t entries, uint32_t entryWords, uint32_t us) {
+    const uint32_t words = entries * entryWords;
+    const uint32_t ticks = us / 8u;
+    return (words > 0x7fffu ? 0x7fffu : words) | ((ticks > 0xffffu ? 0xffffu : ticks) << 16);
+}
+constexpr uint32_t kRingMsiEnable = 1u << 8; // MSI1_BASE_MSB (R0 + 0x4c), above the address's bits 39:32
+
 // ---- HTT H2T Message Builders ----
 inline uint32_t buildHttVersionReq(uint32_t out[1]) {
     out[0] = 0u;

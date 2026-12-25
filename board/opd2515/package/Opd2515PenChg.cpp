@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "Opd2515PenChgProto.h"
+#include "Opd2515Quiet.h"
 
 extern "C" {
 #include "Opd2515PenChg.h"
@@ -349,6 +350,9 @@ struct PenChgCtx {
 };
 
 PenChgCtx gCtx;
+OpdWake gPenWake;      // OPD_QUIET_PEN: the charger's interrupt, or stopPenChg()
+OpdTlmmPin gPenIrq;
+OpdSleepWatch gPenWatch;
 volatile uint32_t gInitializedOnce = 0u;
 
 void applyGpiosLocked() {
@@ -609,6 +613,8 @@ void penChgWorker(void *, wait_result_t) {
     }
 
     while (!gCtx.wantStop && gCtx.st.enabled) {
+        const uint32_t seen = opd_wake_gen(&gPenWake);
+        opd2515_quiet_count[8].loops++;
         const bool latched = gCtx.pInt.consumeFallingLatch();
         const uint32_t lvl = gCtx.pInt.readIn();
         // Trigger on hardware falling-edge latch OR software 1->0 edge OR sustained low
@@ -628,8 +634,23 @@ void penChgWorker(void *, wait_result_t) {
             pollAdcLocked(t);
         }
 
+        // The pen's timers stop the transmitter after 5 s, 10 s and 2 h; the voltages are read once a second.
+        uint32_t quietMs = OPD_SLEEP_MAX_MS;
+        if (gCtx.st.attached && (gCtx.st.macTimerActive || gCtx.st.pingTimerActive)) quietMs = 250u;
+        const bool quiet = opd_quiet(OPD_QUIET_PEN) &&
+                           (gPenIrq.attached || gPenIrq.open(gCtx.pInt.w.va, &gPenWake, &opd2515_quiet_count[8]));
+
         IOLockUnlock(gCtx.lock);
-        IOSleep(gCtx.st.attached ? 5u : 20u);
+        if (quiet) {
+            quietMs = opd_sleep_limit(&gPenWatch, quietMs, gPenIrq.live() ? 1 : 0);
+            gPenIrq.arm(); // an edge since the look above is still latched and fires now
+            const int kicked = opd_wake_wait(&gPenWake, seen, quietMs);
+            gPenIrq.mask();
+            OpdQuietCount &c = opd2515_quiet_count[8];
+            opd_quiet_count(&c, opd_sleep_judge(&gPenWatch, c.irqs, kicked, quietMs, OpdTlmmPin::latched(gPenIrq.page) ? 1 : 0));
+        } else {
+            IOSleep(gCtx.st.attached ? 5u : 20u);
+        }
         IOLockLock(gCtx.lock);
     }
 
@@ -681,6 +702,7 @@ void stopPenChg() {
     gCtx.wantStop = true;
     gCtx.st.enabled = false;
     IOLockUnlock(gCtx.lock);
+    opd_wake_kick(&gPenWake);
 }
 
 __attribute__((noinline))
@@ -880,6 +902,10 @@ int sysctlPenCtrl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
 }
 
 } // namespace
+
+extern "C" void opd2515_penchg_kick(void) {
+    opd_wake_kick(&gPenWake);
+}
 
 extern "C" {
 

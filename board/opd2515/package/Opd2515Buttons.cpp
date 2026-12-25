@@ -11,8 +11,9 @@
 //       * Volume Down: PM8550  SID 1, pinctrl@8800 gpio6 (PPID 0x18d), INT_RT_STS(0x10) bit 0 (active LOW)
 //
 // Read-Only Bus Architecture:
-//   - NEVER touches SPMI write channels (`chnls@0x0c900000`), PDC, or PMIC IRQ config registers.
-//   - Uses ONLY the hardware read-only SPMI Observer channel (`obsrvr@0x0c4c0000`, OP_EXT_READL).
+//   - Key levels come from the hardware read-only SPMI Observer channel (`obsrvr@0x0c4c0000`, OP_EXT_READL) and nothing else.
+//   - While OPD_QUIET_BTN is off, NEVER touches SPMI write channels (`chnls@0x0c900000`), PDC, or PMIC IRQ config registers.
+//     Once it is on, the two key peripherals' own interrupt registers are programmed as the stock kernel does it (KeyIrq below).
 //   - All MMIO accesses use noinline non-writeback ldr/str (Gunyah EL2 ISV=1 compliant).
 //   - Delivers native macOS Volume Up (0x00E9) / Volume Down (0x00EA) / Wake / Brightness combos
 //     via existing Opd2515TouchHid Consumer Control HID Report ID 4.
@@ -29,6 +30,7 @@
 #include "Opd2515Dp.h"
 #include "Opd2515Sensors.h"
 #include "Opd2515Camera.h"
+#include "Opd2515Quiet.h"
 
 extern "C" {
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
@@ -70,7 +72,7 @@ constexpr uint32_t kStatusErrMask  = 0x0eu;
 
 constexpr uint8_t  kRegType        = 0x04u;
 constexpr uint8_t  kRegSubtype     = 0x05u;
-constexpr uint8_t  kRegIntRtSts    = 0x10u;
+constexpr uint8_t  kRegIntRtSts    = OPD_PMIC_REG_RT_STS;
 
 constexpr uint8_t  kBitPower       = 1u << 7; // PON bit 7 (active HIGH)
 constexpr uint8_t  kBitResin       = 1u << 6; // PON bit 6 (active HIGH -> VolUp on OPD2515)
@@ -473,6 +475,118 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
     }
 }
 
+// ---- The keys' interrupt (OPD_QUIET_BTN) ----
+// A key change latches in its PMIC peripheral, which tells the SPMI arbiter once; the arbiter holds its line (PDC pin 1, SPI 746)
+// until IRQ_CLEAR, and the peripheral says nothing more until LATCHED_CLR. The path is proven once with a trigger on the present
+// level. If that does not arrive, or the line is ever held by something else, the keys are polled as before.
+struct KeyIrq {
+    volatile uint8_t *channel[2]; // 0: PON (power, volume up), 1: GPIO6 (volume down)
+    volatile uint32_t taken;      // peripherals that interrupted since the thread last cleared their latches
+    OpdWake wake;
+    OpdSleepWatch watch;
+    OpdStormGuard storm;
+    uint64_t stormTicks;
+    int state;                    // 0 not tried, 1 in use, -1 given up
+};
+static KeyIrq gKeyIrq = {};
+constexpr uint8_t kKeyBits[2] = { kBitPower | kBitResin, kBitGpio };
+
+static uint32_t keyArbRd(void *, unsigned i, uint32_t off) { return mmioRd32(gKeyIrq.channel[i], off); }
+static void keyArbWr(void *, unsigned i, uint32_t off, uint32_t v) { mmioWr32(gKeyIrq.channel[i], off, v); }
+static int keyRegGet(void *, unsigned i, uint8_t reg, uint8_t *v) {
+    return spmiObsRead8(i == 0u ? gBtn.ponApid : gBtn.volDownApid, reg, *v);
+}
+static int keyRegSet(void *, unsigned i, uint8_t reg, uint8_t v) { // EXT_WRITEL of one byte on the peripheral's own channel
+    mmioWr32(gKeyIrq.channel[i], 0x10u, v);
+    mmioWr32(gKeyIrq.channel[i], 0x00u, static_cast<uint32_t>(reg) << 4);
+    for (uint32_t t = 0; t < 500u; ++t) {
+        const uint32_t st = mmioRd32(gKeyIrq.channel[i], kObsStatusOff);
+        if (st & kStatusDone) return (st & kStatusErrMask) ? -3 : 0;
+        IODelay(2);
+    }
+    return -4;
+}
+constexpr OpdPmicBus kKeyBus = { keyArbRd, keyArbWr, keyRegGet, keyRegSet };
+
+static void keyIrq(void *) {
+    uint32_t taken = 0;
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (opd_pmic_take(&kKeyBus, nullptr, i)) taken |= 1u << i;
+    }
+    if (taken) {
+        __atomic_fetch_or(&gKeyIrq.taken, taken, __ATOMIC_RELEASE);
+        opd2515_quiet_count[9].irqs++;
+        opd_wake_kick(&gKeyIrq.wake);
+    } else if (opd_storm(&gKeyIrq.storm, mach_absolute_time(), gKeyIrq.stormTicks, 2000u)) {
+        (void)armcpu_spi_mask(OPD_PMIC_INTID, true);
+        gKeyIrq.state = -1;
+        opd2515_quiet_count[9].armed = 2u;
+    }
+}
+
+__attribute__((noinline))
+static bool keyIrqSetup() {
+    if (gKeyIrq.state != 0) return gKeyIrq.state > 0;
+    gKeyIrq.state = -1;
+    opd2515_quiet_count[9].armed = 2u;
+    const int32_t apid[2] = { gBtn.ponApid, gBtn.volDownApid };
+    if (apid[0] < 0 || apid[1] < 0 || (gBtn.ponOwner & 7u) != 0u || (gBtn.volDownOwner & 7u) != 0u) return false;
+    volatile uint8_t *pdc = nullptr, *level = nullptr;
+    for (unsigned i = 0; i < 2u; ++i) { // kept mapped, as the interrupt handler uses them
+        const uint64_t pa = OPD_PMIC_CHANNEL_PA + static_cast<uint64_t>(apid[i]) * OPD_PMIC_CHANNEL_STRIDE;
+        if (!mapMmio(pa & ~0xfffULL, 0x1000u, &gKeyIrq.channel[i], false)) return false;
+        gKeyIrq.channel[i] += pa & 0xfffULL;
+    }
+    IOMemoryMap *mPdc = mapMmio(OPD_PDC_PA, 0x1000u, &pdc, false);
+    IOMemoryMap *mLevel = mapMmio(OPD_PDC_SPI_LEVEL_PA & ~0xfffULL, 0x1000u, &level, false);
+    if (!mPdc || !mLevel) {
+        OSSafeReleaseNULL(mPdc); OSSafeReleaseNULL(mLevel);
+        return false;
+    }
+    // The arbiter's line on its way to the GIC: PDC pin 1 as level-high and enabled, its SPI as a level.
+    const uint32_t spi = OPD_PMIC_INTID - 32u;
+    const uint32_t levelOff = static_cast<uint32_t>(OPD_PDC_SPI_LEVEL_PA & 0xfffULL) + 4u * (spi / 32u);
+    const uint32_t levelWas = mmioRd32(level, levelOff), pinWas = mmioRd32(pdc, OPD_PDC_PIN_CFG(OPD_PDC_PIN_PMIC));
+    mmioWr32(level, levelOff, levelWas | (1u << (spi % 32u)));
+    mmioWr32(pdc, OPD_PDC_PIN_CFG(OPD_PDC_PIN_PMIC), (pinWas & ~7u) | OPD_PDC_CFG_LEVEL_HIGH | OPD_PDC_CFG_ENABLE);
+    OSSafeReleaseNULL(mPdc); OSSafeReleaseNULL(mLevel);
+
+    nanoseconds_to_absolutetime(100000000ULL, &gKeyIrq.stormTicks);
+    for (unsigned i = 0; i < 2u; ++i) (void)opd_pmic_disable(&kKeyBus, nullptr, i, kKeyBits[i]);
+    const int kr = armcpu_spi_share(OPD_PMIC_INTID, keyIrq, nullptr);
+    uint32_t proven = 0;
+    int rc = 0;
+    for (unsigned i = 0; kr == 0 && i < 2u; ++i) {
+        const uint32_t seen = opd_wake_gen(&gKeyIrq.wake);
+        rc = opd_pmic_enable(&kKeyBus, nullptr, i, kKeyBits[i], 1);
+        if (rc) break;
+        (void)opd_wake_wait(&gKeyIrq.wake, seen, 100u);
+        if (__atomic_exchange_n(&gKeyIrq.taken, 0u, __ATOMIC_ACQ_REL) & (1u << i)) proven |= 1u << i;
+        (void)opd_pmic_disable(&kKeyBus, nullptr, i, kKeyBits[i]);
+    }
+    if (proven == 3u && rc == 0) {
+        for (unsigned i = 0; i < 2u; ++i) rc |= opd_pmic_enable(&kKeyBus, nullptr, i, kKeyBits[i], 0);
+    }
+    const bool ok = kr == 0 && proven == 3u && rc == 0;
+    if (!ok) {
+        for (unsigned i = 0; i < 2u; ++i) (void)opd_pmic_disable(&kKeyBus, nullptr, i, kKeyBits[i]);
+        if (kr == 0) (void)armcpu_spi_mask(OPD_PMIC_INTID, true);
+    }
+    gKeyIrq.state = ok ? 1 : -1;
+    opd2515_quiet_count[9].armed = ok ? 1u : 2u;
+    sm8845_usbcon_printf("\r\n[btn] PMIC interrupt INTID %u: %s (kr=0x%x proven=%u rc=%d pdc=0x%x lvl=0x%x)\r\n", OPD_PMIC_INTID,
+                         ok ? "in use" : "not in use, polling", static_cast<unsigned>(kr), proven, rc, pinWas, levelWas);
+    return ok;
+}
+
+// Before the levels are read: a change after that read is a new interrupt.
+static void keyIrqRearm() {
+    const uint32_t taken = __atomic_exchange_n(&gKeyIrq.taken, 0u, __ATOMIC_ACQ_REL);
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (taken & (1u << i)) (void)opd_pmic_rearm(&kKeyBus, nullptr, i, kKeyBits[i]);
+    }
+}
+
 void buttonPollThread(void *, wait_result_t) {
     discoverButtonsReadOnly();
     uint32_t stableMask = 0, candMask = 0, candCnt = 0;
@@ -482,8 +596,12 @@ void buttonPollThread(void *, wait_result_t) {
     while (!__atomic_load_n(&gBtn.stopReq, __ATOMIC_ACQUIRE)) {
         uint8_t pon = 0, gpio = 0xff;
         int rcP = 0, rcG = 0;
+        const uint32_t seen = opd_wake_gen(&gKeyIrq.wake);
+        const bool quiet = opd_quiet(OPD_QUIET_BTN) && keyIrqSetup();
+        if (gKeyIrq.state > 0) keyIrqRearm();
         uint32_t raw = readLiveMask(pon, gpio, rcP, rcG);
         gBtn.polls++;
+        opd2515_quiet_count[9].loops++;
         gBtn.lastPonSts = pon;
         gBtn.lastGpioSts = gpio;
         if (rcP != 0 || rcG != 0) {
@@ -516,6 +634,19 @@ void buttonPollThread(void *, wait_result_t) {
             pollMs = 150u; // B5 LPM sleep benchmark backoff
         } else if (screenOff) {
             pollMs = 30u; // Responsive enough to catch short ~50-120ms power taps while screen is off
+        }
+        if (quiet && raw == 0u && stableMask == 0u && candMask == 0u && rcP == 0 && rcG == 0) {
+            // Every key is up: the next press interrupts. A key that is down is sampled as before until it is up.
+            const uint32_t ms = opd_sleep_limit(&gKeyIrq.watch, OPD_SLEEP_MAX_MS, 1);
+            const int kicked = opd_wake_wait(&gKeyIrq.wake, seen, ms);
+            uint32_t late = 0u;
+            if (!kicked) {
+                late = readLiveMask(pon, gpio, rcP, rcG);
+                if (late != 0u) IOSleep(1); // its interrupt may still be under way
+            }
+            OpdQuietCount &c = opd2515_quiet_count[9];
+            opd_quiet_count(&c, opd_sleep_judge(&gKeyIrq.watch, c.irqs, kicked, ms, late != 0u ? 1 : 0));
+            continue;
         }
         IOSleep(pollMs);
     }
@@ -736,6 +867,7 @@ int opd2515BtnUsbconCmd(const char *line) {
     if (strcmp(arg, "start") == 0) { startPolling();       return 1; }
     if (strcmp(arg, "stop") == 0)  {
         __atomic_store_n(&gBtn.stopReq, 1u, __ATOMIC_RELEASE);
+        opd_wake_kick(&gKeyIrq.wake);
         sm8845_usbcon_printf("\r\n[btn] stop requested\r\n");
         return 1;
     }
@@ -783,6 +915,10 @@ void btnAutoInitThread(void *, wait_result_t) {
 }
 
 }  // namespace
+
+extern "C" void opd2515_buttons_kick(void) {
+    opd_wake_kick(&gKeyIrq.wake);
+}
 
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
     applyScreenOffState(off != 0, reason);

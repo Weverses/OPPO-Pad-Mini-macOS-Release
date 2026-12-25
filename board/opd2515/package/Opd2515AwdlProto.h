@@ -1069,6 +1069,17 @@ struct AwdlEngineState {
         return static_cast<uint8_t>((awSeq >> 2) & 0x0fu);
     }
 
+    // Microseconds until currentChanSeqSlot() moves on.
+    uint32_t usToNextChanSeqSlot(uint64_t nowLocalTsfUs) const {
+        uint16_t awSeq = 0u;
+        computeSyncFields(nowLocalTsfUs, &awSeq, nullptr, nullptr, nullptr);
+        const int64_t awUs = static_cast<int64_t>(masterAwPeriodTu ? masterAwPeriodTu : kAwdlAwPeriodTu) * kAwdlTuUs;
+        const uint64_t anchor = (!isMaster && hasMasterSyncPhase) ? masterAwAnchorLocalUs : 0u;
+        int64_t into = static_cast<int64_t>(nowLocalTsfUs - anchor) % awUs;
+        if (into < 0) into += awUs;
+        return static_cast<uint32_t>((4 - static_cast<int64_t>(awSeq & 3u)) * awUs - into);
+    }
+
     // Returns true if peerMac is expected to be tuned to `curChan` right now (or unknown/multicast).
     // When false (peer is away on infra Ch 56 / Ch 6), caller defers unicast TX until peer enters `curChan`!
     bool isPeerOnChanNow(const uint8_t peerMac[6], uint64_t nowLocalTsfUs, uint8_t curChan) const {

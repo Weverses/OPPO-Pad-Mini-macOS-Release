@@ -9,6 +9,7 @@
 #include "Opd2515RprocProto.h"
 #include "Opd2515OrientProto.h"
 #include "Opd2515AuxProto.h"
+#include "Opd2515Quiet.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -653,6 +654,12 @@ static void adspIpcrtrRecvCb(void *, const uint8_t *data, uint32_t len) {
 }
 
 // ---- ADSP GLINK "fastrpcglink-apps-dsp" Callbacks ----
+static OpdWake gFrpcWake; // OPD_QUIET_FRPC: a reply came or the tunnel is to stop
+
+extern "C" void opd2515_frpc_kick(void) {
+    opd_wake_kick(&gFrpcWake);
+}
+
 static void frpcStateCb(void *, int up) {
     if (!gSns) return;
     __atomic_store_n(&gSns->frpcUp, up ? 1u : 0u, __ATOMIC_RELEASE);
@@ -666,6 +673,8 @@ static void frpcRecvCb(void *, const uint8_t *data, uint32_t len) {
     gSns->frpcRspCtx = ctx;
     gSns->frpcRspRet = ret;
     __atomic_fetch_add(&gSns->frpcRspSeq, 1u, __ATOMIC_ACQ_REL);
+    opd2515_quiet_count[5].kicks++;
+    opd_wake_kick(&gFrpcWake);
 }
 
 // ---- SMMU compute-cb@1 (CB9+, dma-coherent AttrIndx=1, SID 0x1003/0x80 & 0x1043/0x20) ----
@@ -961,9 +970,18 @@ static int32_t frpcInvoke(uint32_t clientId, uint32_t handle, uint32_t method,
             }
             return gSns->frpcRspRet;
         }
+        const uint32_t wake = opd_wake_gen(&gFrpcWake);
+        if (__atomic_load_n(&gSns->frpcRspSeq, __ATOMIC_ACQUIRE) != seq) continue; // came since the look above
         if (__atomic_load_n(&gSns->frpcStopReq, __ATOMIC_ACQUIRE)) return INT32_MIN;
-        if (!keepWaitingOnStop && (nowMs() - t0) >= waitMs) return INT32_MIN;
-        IOSleep(keepWaitingOnStop ? 5 : 2);
+        const uint64_t waited = nowMs() - t0;
+        if (!keepWaitingOnStop && waited >= waitMs) return INT32_MIN;
+        opd2515_quiet_count[5].loops++;
+        if (opd_quiet(OPD_QUIET_FRPC)) {
+            const uint32_t left = keepWaitingOnStop ? OPD_SLEEP_MAX_MS : static_cast<uint32_t>(waitMs - waited);
+            if (!opd_wake_wait(&gFrpcWake, wake, left < OPD_SLEEP_MAX_MS ? left : OPD_SLEEP_MAX_MS)) opd2515_quiet_count[5].timeouts++;
+        } else {
+            IOSleep(keepWaitingOnStop ? 5 : 2);
+        }
     }
 }
 
@@ -1534,6 +1552,7 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
         launchFrpcAttach();
     } else if (strcmp(sub, "detach") == 0) {
         __atomic_store_n(&gSns->frpcStopReq, 1u, __ATOMIC_RELEASE);
+        opd_wake_kick(&gFrpcWake);
         sm8845_usbcon_printf("[sns] frpc detach requested\r\n");
     } else if (strcmp(sub, "probe") == 0) {
         snsProbeAllSuids();

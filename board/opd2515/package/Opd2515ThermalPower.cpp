@@ -29,6 +29,7 @@
 #include "Opd2515HwMon.h"
 #include "Opd2515Lpm.h"
 #include "Opd2515LpmProto.h"
+#include "Opd2515Quiet.h"
 
 using namespace opd2515_power;
 extern "C" int opd2515_buttons_is_screen_off(void);
@@ -44,6 +45,15 @@ void sm8845_usbcon_write_atomic(const char *buf, uint32_t len);
 void sm8845_usbcon_set_quiet(uint32_t sec);
 
 uint64_t opd2515_cpu_idle_mach(int cpu);
+extern void (*volatile opd2515_running_timer_hook)(uint64_t now, int cpu, uint64_t *timeout_ticks);
+extern volatile uint64_t opd2515_running_timer_ticks;
+void opd2515_idle_gaps(int reset, uint64_t *window, uint64_t *exits, uint64_t total[3], uint64_t eligible[3],
+                       uint64_t longest[3], uint64_t count[3]);
+extern volatile uint32_t *volatile opd2515_ws_frames; // XNU osfmk/kern/mk_timer.c
+extern uint64_t opd2515_ws_defers, opd2515_ws_kicks, opd2515_ws_retries;
+void sm8845_usbcon_irq_stats(uint64_t out[4], uint32_t *ready);
+int  opd2515_gpu_is_parked(void);
+void opd2515_usb_line_init(void);
 uint32_t opd2515_cluster_qos_mask(int cluster_id);
 void     opd2515_sched_get_amp_status(uint32_t *mode, uint32_t *ready, uint32_t *p_pset);
 unsigned int ml_get_cpu_count(void);
@@ -98,6 +108,9 @@ extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
 extern volatile uint32_t native_legacy_swap_accepted_count;
 }
+
+OpdQuietCount opd2515_quiet_count[OPD_QUIET_SUBSYSTEMS]; // Opd2515Quiet.h: what each waiting loop did
+volatile uint32_t opd2515_tlmm_dead;
 
 namespace {
 
@@ -488,6 +501,7 @@ struct Stage7GovState {
     uint64_t               lastIdle[8];
     uint64_t               lastAbs;
     uint32_t               ticks;
+    uint64_t               lastShellMs; // a parked governor ticks too rarely to count 5 s in ticks
 };
 
 static Stage7GovState gGov = {};
@@ -629,6 +643,7 @@ static void ufsPreReadDdrBoost(void) {
         }
         if (raised) {
             __atomic_fetch_add(&gDdr.ufsBoosts, 1u, __ATOMIC_RELAXED);
+            opd2515_gov_unpark(); // it is the governor that lowers the vote again
         }
     }
     IOLockUnlock(gDdr.voteLock);
@@ -935,6 +950,28 @@ static void govHandleEmergencyShutdown(uint8_t reason, int32_t dieDeciC, int32_t
     psciSystemOff();
 }
 
+// ---- Parking (OPD_QUIET_CPU) ----
+// With both clusters at their lowest level, a cool die, nothing moving on the screen and the GPU thread parked, one tick only
+// confirms the one before. The governor then looks twice a second. Input, a GPU submission, a DDR raise for storage, or a core
+// that runs threads for 6 ms without going idle brings it back at once.
+constexpr uint32_t kGovTickMs = 12u, kGovParkedMs = 500u, kGovParkTicks = 8u;
+constexpr uint64_t kGovBusyNs = 6000000ULL;
+constexpr int32_t  kGovParkMaxDeciC = 600;
+static OpdPark gGovPark = {};
+static OpdWake gGovWake = {};
+static volatile uint32_t gGovParked = 0u;
+
+extern "C" void opd2515_gov_unpark(void) {
+    if (__atomic_exchange_n(&gGovParked, 0u, __ATOMIC_SEQ_CST) == 0u) return;
+    opd2515_running_timer_ticks = 0u;
+    opd2515_quiet_count[7].kicks++;
+    opd_wake_kick(&gGovWake);
+}
+
+static void govBusyCore(uint64_t, int, uint64_t *) {
+    opd2515_gov_unpark();
+}
+
 __attribute__((noinline))
 static void govTickOnce() {
     const uint64_t nowAbs = mach_absolute_time();
@@ -981,7 +1018,7 @@ static void govTickOnce() {
         __atomic_store_n(&gGov.diePressure, 0u, __ATOMIC_RELEASE);
     }
     const bool thermOn = (__atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) != 0u);
-    const bool isBase100ms = ((gGov.ticks % 8u) == 0u);
+    const bool isBase100ms = ((gGov.ticks % 8u) == 0u) || gGovPark.parked != 0u;
     const int32_t domTemp[kScmiMaxDomains] = { ts.perfMaxDeciC, ts.primeMaxDeciC };
     uint32_t shellCapIdx[kScmiMaxDomains]  = { gScmi.dom[0].topSustainedIdx, gScmi.dom[1].topSustainedIdx };
 
@@ -997,7 +1034,8 @@ static void govTickOnce() {
             // Wave 3B T3.1: prefers physical board/OLED NTCs via APPS-exclusive adc-sdam0 (PPID=0x090) with
             // automatic fallback to battery + 2.0 C proxy after 3 consecutive errors or under legacy profile.
             const bool ntcRef = (__atomic_exchange_n(&gGov.ntcRefreshReq, 0u, __ATOMIC_ACQ_REL) != 0u);
-            if (profileSwitched || ntcRef || gGov.ticks == 8u || (gGov.ticks % 400u) == 0u) {
+            if (profileSwitched || ntcRef || gGov.ticks == 8u || (gGov.ticks % 400u) == 0u || ms - gGov.lastShellMs >= 5000ULL) {
+                gGov.lastShellMs = ms;
                 Opd2515BatteryTelemetry bt = {};
                 opd2515_battery_get_telemetry(&bt);
                 const bool batOk = bt.valid && bt.tempValid;
@@ -1143,6 +1181,31 @@ static void govTickOnce() {
     // Decoupled from gGov.freqGovOn so `freq gov off` never silently freezes DDR at 4.8 GB/s.
     // K4.2: pass `inputActive` (real touch/HID only, never fastSwap) to hold 16.5 GB/s during active bursts.
     govTickDdrAuto(busiest[0], busiest[1], sumBusyPm, uiActive, inputActive, frameBoost);
+
+    const bool ddrLow = __atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) == 0u || gDdr.autoSt.state == 0;
+    const bool calm = opd_quiet(OPD_QUIET_CPU) && freqOn && thermOn && p == 0u && !gGov.shutdown.latchedReason &&
+        !inputActive && !fastSwapActive && !frameBoost && ddrLow && opd2515_gpu_is_parked() != 0 &&
+        gGov.dom[0].curIdx == 0u && gGov.dom[1].curIdx == 0u && busiest[0] < 300u && busiest[1] < 300u &&
+        ts.overallMaxDeciC > kTsensInvalidDeciC && ts.overallMaxDeciC < kGovParkMaxDeciC;
+    (void)opd_park_step(&gGovPark, calm ? 1 : 0, kGovParkTicks);
+}
+
+// Sleeps until the next look or until something needs the governor.
+static void govParkedWait() {
+    uint64_t busyTicks = 0u;
+    nanoseconds_to_absolutetime(kGovBusyNs, &busyTicks);
+    const uint32_t seen = opd_wake_gen(&gGovWake);
+    __atomic_store_n(&gGovParked, 1u, __ATOMIC_SEQ_CST);
+    opd2515_running_timer_ticks = busyTicks;
+    // Input that came after the last tick read its time stamps found the governor not parked yet.
+    const uint64_t nowAbs = mach_absolute_time();
+    const uint64_t touchAbs = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_SEQ_CST);
+    const uint64_t hidAbs   = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_SEQ_CST);
+    const bool input = (touchAbs != 0ULL && absDeltaMs(nowAbs, touchAbs) < 400ULL) ||
+                       (hidAbs != 0ULL && absDeltaMs(nowAbs, hidAbs) < 400ULL);
+    if (!input && !opd_wake_wait(&gGovWake, seen, kGovParkedMs)) opd2515_quiet_count[7].timeouts++;
+    if (__atomic_exchange_n(&gGovParked, 0u, __ATOMIC_SEQ_CST) == 0u || input) (void)opd_park_step(&gGovPark, 0, kGovParkTicks);
+    opd2515_running_timer_ticks = 0u;
 }
 
 static uint32_t gGovWakeEvt = 0u;
@@ -1150,6 +1213,11 @@ static volatile uint32_t gGovInShortSleep = 0u;
 static volatile uint64_t gGovLastInputWakeAbs = 0ULL;
 
 extern "C" void opd2515_gov_wake_on_input(uint64_t nowAbs) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gGovParked, __ATOMIC_SEQ_CST) != 0u) {
+        opd2515_gov_unpark();
+        return;
+    }
     if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&gGovInShortSleep, __ATOMIC_ACQUIRE) == 0u) {
@@ -1169,11 +1237,14 @@ static void govThreadMain(void *, wait_result_t) {
     sm8845_usbcon_printf("\r\n[s7] gov thread STARTED (freq=%u thermal=%u turbo=%u, 12ms tick)\r\n",
                          gGov.freqGovOn, gGov.thermGovOn, gGov.turboOn);
     while (__atomic_load_n(&gGov.runRequested, __ATOMIC_ACQUIRE) != 0u) {
+        opd2515_quiet_count[7].loops++;
         if (opd2515_lpm_is_sleeping()) {
             IOSleep(250u);
+        } else if (gGovPark.parked != 0u) {
+            govParkedWait();
         } else {
             __atomic_store_n(&gGovInShortSleep, 1u, __ATOMIC_RELEASE);
-            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, 12u, NSEC_PER_MSEC);
+            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, kGovTickMs, NSEC_PER_MSEC);
             thread_block(THREAD_CONTINUE_NULL);
             __atomic_store_n(&gGovInShortSleep, 0u, __ATOMIC_RELEASE);
         }
@@ -1465,6 +1536,82 @@ static void dumpPmIdle(bool doProbe) {
         (unsigned long long)uiSk, (unsigned long long)fails, lastErr);
 }
 
+// `pm quiet`: which subsystems wait instead of polling, what that leaves of their wake-ups, and how long the clusters rest.
+enum : uint32_t { kQuietShow = 0u, kQuietReset = 1u, kQuietSet = 2u };
+static OpdQuietCount gQuietBase[OPD_QUIET_SUBSYSTEMS];
+static uint64_t gQuietUsbBase[4], gQuietWsBase[3];
+
+static void quietReset() {
+    memcpy(gQuietBase, opd2515_quiet_count, sizeof(gQuietBase));
+    uint32_t ready = 0u;
+    sm8845_usbcon_irq_stats(gQuietUsbBase, &ready);
+    gQuietWsBase[0] = opd2515_ws_defers;
+    gQuietWsBase[1] = opd2515_ws_kicks;
+    gQuietWsBase[2] = opd2515_ws_retries;
+    opd2515_idle_gaps(1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+}
+
+static void quietSet(uint32_t mask) {
+    if (mask & OPD_QUIET_USB) opd2515_usb_line_init(); // once more, in case the GIC was not up at boot
+    __atomic_store_n(&opd2515_quiet_mask, mask, __ATOMIC_SEQ_CST);
+    // Threads asleep in one mode notice the other.
+    opd2515_wifi_kick();
+    opd2515_touch_kick();
+    opd2515_audio_pump_kick();
+    opd2515_bt_kick();
+    opd2515_frpc_kick();
+    opd2515_gpu_kick();
+    opd2515_gov_unpark();
+    opd2515_penchg_kick();
+    opd2515_buttons_kick();
+    opd2515_dpaud_kick();
+}
+
+__attribute__((noinline))
+static void runPmQuiet(uint32_t mask, uint32_t what) {
+    static const char *const kNames[OPD_QUIET_SUBSYSTEMS] = {
+        "wifi", "touch", "audio", "bt", "usb", "frpc", "gpu", "cpu", "pen", "btn", "dpaud", "-", "wstick" };
+    if (what == kQuietSet) quietSet(mask);
+    if (what == kQuietSet || what == kQuietReset) {
+        quietReset();
+        sm8845_usbcon_printf("\r\n[pm] quiet mask=0x%x, counters reset\r\n", opd2515_quiet_mask);
+        return;
+    }
+    static uint64_t window, exits, total[3], ready[3], longest[3], count[3]; // one command worker at a time
+    opd2515_idle_gaps(0, &window, &exits, total, ready, longest, count);
+    const uint64_t ms = window / 1000000ULL ? window / 1000000ULL : 1ULL;
+    const uint64_t ns = window ? window : 1ULL;
+    sm8845_usbcon_printf("\r\n[pm] quiet mask=0x%x window=%llums idle_exits=%llu/s\r\n", opd2515_quiet_mask,
+                         (unsigned long long)ms, (unsigned long long)(exits * 1000ULL / ms));
+    static const char *const kGroups[3] = { "perf6", "prime2", "all8" };
+    for (uint32_t g = 0; g < 3u; ++g) {
+        sm8845_usbcon_printf("[pm]   %-6s together idle %llu%% long enough %llu%% longest %llu.%llums gaps %llu/s\r\n", kGroups[g],
+                             (unsigned long long)(total[g] * 100ULL / ns), (unsigned long long)(ready[g] * 100ULL / ns),
+                             (unsigned long long)(longest[g] / 1000000ULL), (unsigned long long)((longest[g] / 100000ULL) % 10ULL),
+                             (unsigned long long)(count[g] * 1000ULL / ms));
+    }
+    for (uint32_t i = 0; i < OPD_QUIET_SUBSYSTEMS; ++i) {
+        const OpdQuietCount &c = opd2515_quiet_count[i], &b = gQuietBase[i];
+        if (c.loops == b.loops && c.irqs == b.irqs && c.kicks == b.kicks) continue;
+        sm8845_usbcon_printf("[pm]   %-6s on=%u armed=%u loops=%llu.%llu/s irq=%llu kick=%llu clock=%llu lost=%llu\r\n", kNames[i],
+                             (opd2515_quiet_mask >> i) & 1u, c.armed,
+                             (unsigned long long)((c.loops - b.loops) * 1000ULL / ms),
+                             (unsigned long long)((c.loops - b.loops) * 10000ULL / ms % 10ULL),
+                             (unsigned long long)(c.irqs - b.irqs), (unsigned long long)(c.kicks - b.kicks),
+                             (unsigned long long)(c.timeouts - b.timeouts), (unsigned long long)(c.lost - b.lost));
+    }
+    uint64_t usb[4] = {};
+    uint32_t usbReady = 0u;
+    sm8845_usbcon_irq_stats(usb, &usbReady);
+    sm8845_usbcon_printf("[pm]   usbcon on=%u armed=%u waits=%llu irq=%llu stray=%llu clock=%llu\r\n",
+                         opd_quiet(OPD_QUIET_USB) ? 1u : 0u, usbReady, (unsigned long long)(usb[2] - gQuietUsbBase[2]),
+                         (unsigned long long)(usb[0] - gQuietUsbBase[0]), (unsigned long long)(usb[1] - gQuietUsbBase[1]),
+                         (unsigned long long)(usb[3] - gQuietUsbBase[3]));
+    sm8845_usbcon_printf("[pm]   wstick on=%u deferred=%llu kicks=%llu retries=%llu\r\n", opd_quiet(OPD_QUIET_WSTICK) ? 1u : 0u,
+                         (unsigned long long)(opd2515_ws_defers - gQuietWsBase[0]),
+                         (unsigned long long)(opd2515_ws_kicks - gQuietWsBase[1]), (unsigned long long)(opd2515_ws_retries - gQuietWsBase[2]));
+}
+
 __attribute__((noinline))
 static void runPmSleep(uint32_t sec, bool useChgSusp) {
     if (sec < 3u) sec = 3u;
@@ -1625,6 +1772,7 @@ enum Stage7Cmd : uint32_t {
     kCmdThermalNtc     = 35,
     kCmdThermalNtcLive = 36,
     kCmdSysId          = 37,
+    kCmdPmQuiet        = 38,
 };
 
 static volatile uint32_t gPendingCmd = kCmdNone;
@@ -1739,6 +1887,9 @@ static void stage7Worker(void *, wait_result_t) {
         break;
     case kCmdPmIdleStatus:
         dumpPmIdle(false);
+        break;
+    case kCmdPmQuiet:
+        runPmQuiet(a0, a1);
         break;
     case kCmdPmSleep:
         runPmSleep(a0 ? a0 : 18u, a1 != 0u);
@@ -2059,6 +2210,19 @@ static int parseStage7Cmd(const char *line) {
         __atomic_store_n(&gDdrSleepMcKbps, pair.mcKbps, __ATOMIC_RELEASE);
         sm8845_usbcon_printf("\r\n[ddr] sleep floor MC0=%u SH0=%u kB/s (0=disabled; active during `pm sleep`)\r\n",
                              pair.mcKbps, pair.shKbps);
+        return 1;
+    }
+    if (strcmp(line, "pm quiet") == 0)       { dispatchStage7(kCmdPmQuiet, 0u, kQuietShow); return 1; }
+    if (strcmp(line, "pm quiet reset") == 0) { dispatchStage7(kCmdPmQuiet, 0u, kQuietReset); return 1; }
+    if (strcmp(line, "pm quiet on") == 0)    { dispatchStage7(kCmdPmQuiet, OPD_QUIET_ALL, kQuietSet); return 1; }
+    if (strcmp(line, "pm quiet off") == 0)   { dispatchStage7(kCmdPmQuiet, 0u, kQuietSet); return 1; }
+    if (strncmp(line, "pm quiet 0x", 11) == 0) {
+        uint32_t mask = 0u;
+        if (!opd_quiet_parse_mask(line + 11, &mask)) {
+            sm8845_usbcon_printf("\r\n[pm] invalid quiet mask (allowed bits 0x%x); unchanged\r\n", OPD_QUIET_ALL);
+            return 1;
+        }
+        dispatchStage7(kCmdPmQuiet, mask, kQuietSet);
         return 1;
     }
     if (strcmp(line, "pm idle probe") == 0)  { dispatchStage7(kCmdPmIdleProbe); return 1; }
@@ -2416,6 +2580,12 @@ extern "C" void opd2515_thermal_power_init(void) {
     gTsens.cachedGpuDeciC = kTsensInvalidDeciC;
     gTsens.cachedOverallDeciC = kTsensInvalidDeciC;
     sm8845_usbcon_register_cmd(parseStage7Cmd);
+
+    opd2515_running_timer_hook = govBusyCore;
+    opd2515_ws_frames = &native_legacy_swap_accepted_count;
+    uint32_t quiet = 0u; // off unless asked for: `opd-quiet=0x17ff` at boot or `pm quiet on` later
+    if (PE_parse_boot_argn("opd-quiet", &quiet, sizeof(quiet))) opd2515_quiet_mask = quiet & OPD_QUIET_ALL;
+    quietReset();
 
     uint32_t s7 = 0u, rel = 0u;
     (void)PE_parse_boot_argn("opd-stage7", &s7, sizeof(s7));

@@ -23,6 +23,7 @@
 
 #include "Opd2515Gen8Regs.h"
 #include "Opd2515PowerProto.h"
+#include "Opd2515Quiet.h"
 
 using namespace opd2515_gen8;
 
@@ -36,6 +37,7 @@ IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
 void opd2515_gpu_probe(void);
 bool opd2515_agx_publish(const char *why);
 void opd2515_agx_withdraw(const char *why);
+int  opd2515_gpu_is_parked(void);
 int  opd2515_dump_ws_crash(int force);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -2447,6 +2449,44 @@ void statPublish() {
     p->seq = s + 1u;  // even = stable
 }
 
+// ---- Parking (OPD_QUIET_GPU) ----
+// At the lowest vote with every fence retired there is nothing to scale, and the GMU collapses GX by itself. The thread then only
+// keeps its 2 s watch. The submission that ends this raises the vote before it writes the ring, as always, and wakes the thread.
+constexpr uint32_t kGpuParkTicks = 8u;
+OpdPark gGpuPark = {};
+volatile uint32_t gGpuParked = 0u;
+
+static bool gpuCalm() {
+    if (!opd_quiet(OPD_QUIET_GPU) || !gFenceView || !gmuReadable()) return false;
+    if (__atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE) == 0u || __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) == 0u || __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&gGpuIfpcFast, __ATOMIC_ACQUIRE) == 0u || gCoreOob) {
+        return false;
+    }
+    if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) == 0u || gDcvs.curOpp > 1u) return false;
+    return __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE) == gFenceView[kFenceOff / 4u] && !gpuIsUiActive(mach_absolute_time());
+}
+
+// The first tick after a park measures from here on, not over the parked time.
+static void gpuDcvsRebase() {
+    if (!gGpu || !gmuReadable() || __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) == 0u) return;
+    gpuGbifReadCounters(gGbifLast);
+    gDcvsLastBusyTicks = gpuReadBusyTicks();
+    gDcvsLastAbs       = mach_absolute_time();
+}
+
+static void gpuParkedWait(uint32_t ms) {
+    __atomic_store_n(&gGpuParked, 1u, __ATOMIC_SEQ_CST);
+    assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, ms, NSEC_PER_MSEC);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!gpuCalm() || __atomic_load_n(&gGpuParked, __ATOMIC_ACQUIRE) == 0u) { // a submission was faster
+        (void)clear_wait(current_thread(), THREAD_AWAKENED);
+    } else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
+        opd2515_quiet_count[6].timeouts++;
+    }
+    __atomic_store_n(&gGpuParked, 0u, __ATOMIC_SEQ_CST);
+}
+
 // Lock-free display fence-watch hook (mirrors Adreno740 M4.8 Component C):
 // wakes NativeLegacyDisplay's IOInterruptEventSource directly from GIC SPI 300 gpuIrqHandler.
 struct DisplayWatchState {
@@ -4221,7 +4261,14 @@ void runGpuProbe(void *arg, wait_result_t) {
                         const uint32_t waitMs = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u ||
                                                  __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u ||
                                                  __atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u) ? 16u : 2000u;
-                        if (__atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
+                        if (opd_park_step(&gGpuPark, gpuCalm() ? 1 : 0, kGpuParkTicks)) {
+                            gpuParkedWait(2000u);
+                            if (!gpuCalm()) { // back to work: the next tick sees one ordinary interval
+                                gpuDcvsRebase();
+                                (void)opd_park_step(&gGpuPark, 0, kGpuParkTicks);
+                                continue;
+                            }
+                        } else if (__atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
                             __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE)) {
                             deadlineSleep(waitMs);
                         } else {
@@ -4230,6 +4277,7 @@ void runGpuProbe(void *arg, wait_result_t) {
                         }
                         if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) break;
 
+                        opd2515_quiet_count[6].loops++;
                         if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u) {
                             gpuDcvsTick();
                         }
@@ -4699,6 +4747,8 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     ringKick();
     statPublish();
     IOLockUnlock(gSubmitLock);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gGpuParked, __ATOMIC_ACQUIRE) != 0u) opd2515_gpu_kick();
     // Only wake DCVS immediately if legacy sub-OPP-5 wakeup mode is explicitly requested.
     if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u &&
         __atomic_load_n(&gGpuDcvsWakeLow, __ATOMIC_ACQUIRE) != 0u &&
@@ -4707,6 +4757,17 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     }
     *fence = f;
     return 0;
+}
+
+void opd2515_gpu_kick(void) {
+    if (__atomic_exchange_n(&gGpuParked, 0u, __ATOMIC_ACQ_REL) == 0u) return;
+    opd2515_quiet_count[6].kicks++;
+    thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+    opd2515_gov_unpark(); // a frame is on its way: the CPU will be needed too
+}
+
+int opd2515_gpu_is_parked(void) {
+    return __atomic_load_n(&gGpuParked, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
 }
 
 void opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx) {

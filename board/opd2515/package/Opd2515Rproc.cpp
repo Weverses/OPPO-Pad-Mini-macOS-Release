@@ -67,6 +67,7 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 }
 
 #include "Opd2515RprocProto.h"
+#include "Opd2515Quiet.h"
 
 static int rpmhDirectTcs1(const uint32_t *addrs, const uint32_t *vals, unsigned count, const char *tag);
 
@@ -139,6 +140,7 @@ constexpr uint32_t kEvSend         = 1u << 6;
 constexpr uint32_t kEvCmd          = 1u << 7;
 constexpr uint32_t kEvWpssSmp2p    = 1u << 8;
 constexpr uint32_t kEvWpssGlink    = 1u << 9;
+constexpr uint32_t kEvAudio        = 1u << 10; // samples for a paused pump
 
 constexpr unsigned kMaxClients     = 8u;
 constexpr unsigned kQueueDepth     = 48u;
@@ -1061,6 +1063,7 @@ void serviceEvents(uint32_t bits) {
         serviceEdgeGlink(gEdges[OPD_EDGE_ADSP]);
     }
     if (bits & (kEvWpssSmp2p | kEvWpssGlink)) serviceEdgeSmp2p(gEdges[OPD_EDGE_WPSS]);
+    if (bits & kEvWpssSmp2p) opd2515_wifi_kick(); // its worker looks for a fatal state
     if (bits & (kEvWpssGlink | kEvSend)) {
         applyEdgeClients(gEdges[OPD_EDGE_WPSS]);
         serviceEdgeGlink(gEdges[OPD_EDGE_WPSS]);
@@ -1719,6 +1722,9 @@ struct AudioPipeState {
     uint64_t writeErrs = 0;
     uint64_t nonZeroPeriods = 0;
     volatile uint64_t lastWriteDoneMs = 0;
+    uint64_t fedMs = 0;     // OPD_QUIET_AUDIO: when there was last something to play
+    bool paused = false;    // nothing is sent; the ADSP plays silence by itself
+    uint32_t prime = 0;     // silent periods to queue first, so that sound starts as deep in the queue as it would have
 
     // Beep generator (safe -24 dBFS 440 Hz stereo sine)
     volatile uint32_t beepFramesLeft = 0;
@@ -1814,6 +1820,16 @@ static void cleanDcache(const void *va, size_t len) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+volatile uint32_t gPumpAsleep = 0u;
+
+// From the audio engines, every 5 ms while one runs.
+static inline void wakePump() {
+    if (__atomic_load_n(&gPumpAsleep, __ATOMIC_ACQUIRE) == 0u) return;
+    __atomic_store_n(&gPumpAsleep, 0u, __ATOMIC_RELEASE);
+    opd2515_quiet_count[2].kicks++;
+    wakeWorker(kEvAudio);
+}
+
 // Lock-free SPSC callback invoked every 5 ms by Opd2515AudioDevice
 void opd2515AudioSink(const int16_t *frames, uint32_t count) {
     if (!frames || !count || !gAud.pcmRing) return;
@@ -1832,6 +1848,7 @@ void opd2515AudioSink(const int16_t *frames, uint32_t count) {
         gAud.pcmRing[idx * 2u + 1u] = frames[i * 2u + 1u];
     }
     __atomic_store_n(&gAud.ringWr, wr + count, __ATOMIC_RELEASE);
+    wakePump();
 }
 
 // Lock-free SPSC callback invoked every 5 ms by DisplayPort IOAudio2Device
@@ -1852,6 +1869,7 @@ void opd2515DpAudioSink(const int16_t *frames, uint32_t count) {
         gDpAud.pcmRing[idx * 2u + 1u] = frames[i * 2u + 1u];
     }
     __atomic_store_n(&gDpAud.ringWr, wr + count, __ATOMIC_RELEASE);
+    wakePump();
 }
 
 void gprStateCb(void *, int up) {
@@ -2305,18 +2323,37 @@ void audioSampleI2sClocks() {
                          (sckHi > 0u && sckHi < 200u && wsHi > 0u && wsHi < 200u) ? "CLOCKS TOGGLING!" : "static");
 }
 
+// OPD_QUIET_AUDIO: true once there has been nothing to play for a while. Silence costs 100 writes and answers a second.
+constexpr uint64_t kAudioPauseMs = 2000u;
+bool audioPumpPaused() {
+    const bool fed = __atomic_load_n(&gAud.beepFramesLeft, __ATOMIC_ACQUIRE) > 0u ||
+                     __atomic_load_n(&gAud.ringWr, __ATOMIC_ACQUIRE) != __atomic_load_n(&gAud.ringRd, __ATOMIC_RELAXED);
+    const uint64_t now = rprocNowMs();
+    if (fed || gAud.fedMs == 0ULL || !opd_quiet(OPD_QUIET_AUDIO)) gAud.fedMs = now;
+    const bool pause = now - gAud.fedMs >= kAudioPauseMs;
+    if (gAud.paused && !pause) gAud.prime = kAudioInFlight - 1u;
+    gAud.paused = pause;
+    return pause;
+}
+
 void audioPumpTick() {
     if (!__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) || !gAud.playStarted || !gAud.mapHandle || !gGprChan || !gGprUp) {
         return;
     }
-    while (gAud.inFlight < kAudioInFlight) {
+    opd2515_quiet_count[2].loops++;
+    if (audioPumpPaused()) return;
+    bool primed = false;
+    while (gAud.inFlight < kAudioInFlight && !primed) {
         uint32_t slot = gAud.nextSlot;
         if (gAud.slotBusy[slot]) break;
         int16_t *dst = reinterpret_cast<int16_t *>(gAud.dmaVa + slot * kAudioSlotStride);
         bool anyNonZero = false;
 
         uint32_t beepLeft = __atomic_load_n(&gAud.beepFramesLeft, __ATOMIC_ACQUIRE);
-        if (beepLeft > 0u) {
+        if (gAud.prime > 0u) {
+            bzero(dst, kAudioPeriodB);
+            primed = --gAud.prime == 0u; // the ring has filled a period by the next tick
+        } else if (beepLeft > 0u) {
             uint32_t n = beepLeft < kAudioPeriodFr ? beepLeft : kAudioPeriodFr;
             uint32_t doneBefore = gAud.beepTotalFrames - beepLeft;
             for (uint32_t i = 0; i < n; ++i) {
@@ -2491,6 +2528,9 @@ bool runAudioStart() {
     gAud.inFlight = 0;
     __atomic_store_n(&gAud.lastWriteDoneMs, rprocNowMs(), __ATOMIC_RELEASE);
     __atomic_store_n(&gAud.ringRd, __atomic_load_n(&gAud.ringWr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    gAud.fedMs = 0;
+    gAud.paused = false;
+    gAud.prime = 0;
     __atomic_store_n(&gAud.running, 1u, __ATOMIC_RELEASE);
     opd2515_audio_set_sink(opd2515AudioSink);
     audioPumpTick();
@@ -2504,6 +2544,8 @@ fail:
     return false;
 }
 
+// Keep the diagnostic varargs out of the persistent worker's stack frame.
+__attribute__((noinline))
 void runAudioStatus() {
     uint32_t fsr = (gAud.smmuLive && gAud.smmu.va) ? mmioRd32(gAud.smmu.va, gAud.cbOff + 0x58u) : 0u;
     uint32_t wr = __atomic_load_n(&gAud.ringWr, __ATOMIC_ACQUIRE);
@@ -2511,7 +2553,7 @@ void runAudioStatus() {
     sm8845_usbcon_printf(
         "\r\n[rproc] audio: run=%u sd=%u func=%u smmu=(live=%u cb=%u smr=%u fsr=0x%x) map=0x%x\r\n"
         "[rproc] audio: inFlight=%u sent=%llu done=%llu errs=%llu nonZero=%llu sck=%u/200 ws=%u/200\r\n"
-        "[rproc] audio: sinkCalls=%llu sinkFrames=%llu overruns=%llu ringFill=%u beepLeft=%u\r\n",
+        "[rproc] audio: sinkCalls=%llu sinkFrames=%llu overruns=%llu ringFill=%u beepLeft=%u paused=%u\r\n",
         __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gAudSdLine, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gAudI2sFunc, __ATOMIC_ACQUIRE),
@@ -2522,7 +2564,7 @@ void runAudioStatus() {
         (unsigned long long)__atomic_load_n(&gAud.sinkCalls, __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&gAud.sinkFrames, __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&gAud.sinkOverruns, __ATOMIC_RELAXED),
-        wr - rd, __atomic_load_n(&gAud.beepFramesLeft, __ATOMIC_ACQUIRE));
+        wr - rd, __atomic_load_n(&gAud.beepFramesLeft, __ATOMIC_ACQUIRE), gAud.paused ? 1u : 0u);
 }
 
 // ---- A6.2 DisplayPort Audio (DISPLAY_PORT-RX-0) Graph Lifecycle on ADSP (no PRM clocks!) ----
@@ -3659,9 +3701,11 @@ void rprocThread(void *, wait_result_t) {
         for (unsigned i = 0; i < gClientCount; ++i) pending |= (gClients[i].count != 0);
         const bool dpFast = (__atomic_load_n(&gDpAud.state, __ATOMIC_ACQUIRE) == 2u) ||
                             (__atomic_load_n(&gDpAud.allowed, __ATOMIC_ACQUIRE) && opd2515_audio_dp_is_running());
+        const bool pumping = __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) && !gAud.paused;
         uint32_t waitMs = hasQueuedCmd ? 0u
-                        : ((__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) || dpFast) ? 5u
-                        : (pending ? 200u : 5000u));
+                        : ((pumping || dpFast) ? 5u
+                        : (pending ? 200u : (gAud.paused ? OPD_SLEEP_MAX_MS : 5000u)));
+        __atomic_store_n(&gPumpAsleep, waitMs > 5u ? 1u : 0u, __ATOMIC_RELEASE);
         uint32_t bits = waitEvents(waitMs);
         if (pending) bits |= kEvSend;
         if (bits) serviceEvents(bits);
@@ -4320,6 +4364,10 @@ extern "C" void opd2515_wpss_dump_crash_reason(void) {
         dumpSmemPartitionScan("wpss", wpss.part);
         dumpSmemTextItem("wpss", 611u, &wpss.part);
     }
+}
+
+extern "C" void opd2515_audio_pump_kick(void) {
+    wakeWorker(kEvAudio);
 }
 
 extern "C" int opd2515_wpss_is_fatal(void) {

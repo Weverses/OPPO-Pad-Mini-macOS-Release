@@ -33,6 +33,7 @@
 #include "Opd2515TouchProto.h"
 #include "Opd2515TouchHbp.h"
 #include "Opd2515StylusProto.h"
+#include "Opd2515Quiet.h"
 
 extern "C" {
 #include "GeniSpi.h"
@@ -82,8 +83,14 @@ volatile uint64_t opd2515_touch_capture_abs = 0;
 volatile uint32_t opd2515_touch_max_x = 1680;
 volatile uint32_t opd2515_touch_max_y = 2520;
 static volatile uint32_t gTouchSleeping = 0;
+static OpdWake gTouchWake; // OPD_QUIET_TOUCH: the controller's interrupt, or work for the touch thread
+int opd2515_touch_hid_needs_tick(void);
+void opd2515_touch_kick(void) {
+    opd_wake_kick(&gTouchWake);
+}
 void opd2515_touch_set_sleep(int sleep) {
     __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
+    opd_wake_kick(&gTouchWake);
 }
 static void (*volatile gTouchHidSink)(void *) = nullptr;
 static void *volatile gTouchHidCtx = nullptr;
@@ -1715,6 +1722,89 @@ static bool sendGoodixCmdSync(GoodixSession &s, const uint8_t *bytes, uint32_t n
     return false;
 }
 
+// ---- Idle panel (OPD_QUIET_TOUCH) ----
+// Three seconds after the last contact the controller is told to scan slowly (command 9f 01: 2.8 frames a second instead of 125,
+// on the same baseline) and the thread sleeps until a frame's falling edge on GPIO 55. A contact, the stylus or a command brings
+// the full rate back (9f 00). While the panel is in use, frames are read exactly as without the switch. With the screen off the
+// controller stays at the slow rate and nobody reads it.
+constexpr uint8_t kGoodixCmdScanRate = 0x9fu;
+constexpr uint8_t kGoodixFrameScanIdle = 0x04u; // frame header byte 3
+static OpdTlmmPin    gTouchIrq;
+static OpdSleepWatch gTouchWatch;
+static OpdTouchIdle  gTouchIdle;
+static uint64_t      gTouchActiveMs = 0u; // when the full rate was last asked for
+static bool          gPenScanOn = false;
+
+static bool touchChipIdle(GoodixSession &s) {
+    const uint8_t cmd[2] = { kGoodixCmdScanRate, 1u };
+    return sendGoodixCmdSync(s, cmd, 2u, nullptr);
+}
+
+// The command's answer takes 4 ms and more; the first frames of a contact must not wait for it.
+static void touchChipActive(GoodixSession &s) {
+    const uint8_t pkt[7] = { 0u, 0u, 5u, kGoodixCmdScanRate, 0u, static_cast<uint8_t>(5u + kGoodixCmdScanRate), 0u };
+    if (!goodixSpiWrite(s, s.cmdAddr, pkt, sizeof(pkt))) gTouchSpiErr = gTouchSpiErr + 1;
+    gTouchIdle.chipIdle = 0u;
+    gTouchActiveMs = opd_quiet_ms();
+}
+
+static bool touchIdleAllowed(GoodixSession &s) {
+    if (!opd_quiet(OPD_QUIET_TOUCH) || !s.baseReady || !s.cmdAddr || gPenScanOn || gStylusFilter.active) return false;
+    if (native_legacy_retirement_calls == 0u || opd2515_touch_hid_needs_tick() != 0) return false;
+    if (__atomic_load_n(&gRecalReq, __ATOMIC_ACQUIRE) != 0u || __atomic_load_n(&gRecordFramesLeft, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gPenTrace, __ATOMIC_ACQUIRE) != 0u || __atomic_load_n(&gHeatmapReq, __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+    if (!gTouchIrq.attached &&
+        !gTouchIrq.open(reinterpret_cast<volatile uint8_t *>(s.tlmmIrq.va), &gTouchWake, &opd2515_quiet_count[1])) {
+        return false;
+    }
+    return gTouchIrq.live();
+}
+
+// After each frame. True: the controller scans slowly, and its next frame interrupts.
+__attribute__((noinline))
+static bool touchIdleStep(GoodixSession &s, bool used, uint8_t scanState) {
+    const uint64_t now = opd_quiet_ms();
+    switch (opd_touch_step(&gTouchIdle, now, touchIdleAllowed(s) ? 1 : 0, used ? 1 : 0)) {
+    case OPD_TOUCH_TO_IDLE:
+        if (touchChipIdle(s)) gTouchIdle.chipIdle = 1u;
+        else gTouchIdle.usedMs = now; // try again in three seconds
+        break;
+    case OPD_TOUCH_TO_ACTIVE:
+        touchChipActive(s);
+        break;
+    default:
+        // The command that ended the slow rate was not waited for: repeat it if the frames say so.
+        if (gTouchIdle.chipIdle == 0u && scanState == kGoodixFrameScanIdle && gTouchActiveMs != 0u && now - gTouchActiveMs >= 100u) {
+            touchChipActive(s);
+        }
+        break;
+    }
+    return gTouchIdle.chipIdle != 0u;
+}
+
+// Slow frames come every 350 ms, so a second without an edge means that one was lost.
+__attribute__((noinline))
+static void touchIdleWait(uint32_t seen) {
+    const uint32_t ms = opd_sleep_limit(&gTouchWatch, OPD_SLEEP_MAX_MS, gTouchIrq.live() ? 1 : 0);
+    OpdQuietCount &c = opd2515_quiet_count[1];
+    gTouchIrq.arm();
+    const int kicked = opd_wake_wait(&gTouchWake, seen, ms);
+    gTouchIrq.mask();
+    gTouchIrq.clear(); // before the frame is read and acknowledged: the next edge belongs to the next frame
+    opd_quiet_count(&c, opd_sleep_judge(&gTouchWatch, c.irqs, kicked, ms, ms >= 500u ? 1 : 0));
+}
+
+static void touchAsleep(GoodixSession &s, uint32_t seen) {
+    if (!opd_quiet(OPD_QUIET_TOUCH)) {
+        IOSleep(200);
+        return;
+    }
+    if (gTouchIdle.chipIdle == 0u && s.cmdAddr && touchChipIdle(s)) gTouchIdle.chipIdle = 1u;
+    (void)opd_wake_wait(&gTouchWake, seen, OPD_SLEEP_MAX_MS);
+}
+
 bool goodixChecksumValid(const uint8_t *buf, size_t len);
 
 __attribute__((noinline))
@@ -1906,6 +1996,7 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
           gesAddr, statusBuf[0], statusBuf[1], statusBuf[2], statusBuf[3],
           static_cast<unsigned>(ri.kind), ri.needsRecovery ? 1u : 0u,
           gIcResetCnt, gIcErrResetCnt, gIcWdtResetCnt);
+    gTouchIdle.chipIdle = 0u; // it comes back at the full rate
     if (ri.needsRecovery) {
         const uint64_t resetAbs = mach_absolute_time();
         const bool hadStylus = gStylusFilter.active || gStylusLastInR != 0u || gStylusLastTip != 0u;
@@ -2198,11 +2289,28 @@ void touchBringupThread(void *, wait_result_t) {
     uint32_t prevCount = 0;
     uint32_t moveSeq = 0;
     bool desktopRecalDone = false;
+    bool asleep = false;
+    uint32_t idleLooks = 0;
     for (;;) {
+        const uint32_t seen = opd_wake_gen(&gTouchWake);
+        opd2515_quiet_count[1].loops++;
         if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
-            IOSleep(200);
+            asleep = true;
+            touchAsleep(*s, seen);
             continue;
         }
+        if (gTouchIdle.chipIdle != 0u) {
+            if (asleep || !touchIdleAllowed(*s)) {
+                gTouchIdle.usedMs = opd_quiet_ms();
+                touchChipActive(*s);
+            } else if (idleLooks > 0u) {
+                --idleLooks; // the edge came, the frame was not there yet
+            } else {
+                touchIdleWait(seen);
+                idleLooks = 3u;
+            }
+        }
+        asleep = false;
         gLastIrqIo = s->tlmmIrq.rd32(0x04);
         gLastRstIo = s->tlmmRst.rd32(0x04);
 
@@ -2274,6 +2382,7 @@ void touchBringupThread(void *, wait_result_t) {
                     pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5],
                     ack[0], ack[1], ack[2], ack[3], ack[4], ack[5], ack[6], ack[7]);
             } else if (act == kActReset) {
+                gTouchIdle.chipIdle = 0u;
                 s->tlmmRst.wr32(0x04, 0u);
                 IOSleep(10);
                 s->tlmmRst.wr32(0x04, 2u);
@@ -2306,6 +2415,7 @@ void touchBringupThread(void *, wait_result_t) {
                 }
             } else if (act == kActPenOn || act == kActPenOff) {
                 const bool on = (act == kActPenOn);
+                gPenScanOn = on;
                 uint32_t addr = findCmdDbAddr("C11A_E0");
                 uint32_t st = 0u;
                 bool cok = false;
@@ -2533,6 +2643,7 @@ void touchBringupThread(void *, wait_result_t) {
         }
         s->lastFrameSeq = seq;
         gHbpFrames = gHbpFrames + 1;
+        if (gTouchIdle.chipIdle != 0u) s->lastFrameAbs = 0ULL; // not a frame interval of the full rate
         if (s->lastFrameAbs != 0ULL && captureAbs > s->lastFrameAbs) {
             uint64_t dtNs = 0ULL;
             absolutetime_to_nanoseconds(captureAbs - s->lastFrameAbs, &dtNs);
@@ -2597,6 +2708,7 @@ void touchBringupThread(void *, wait_result_t) {
             if (gHidEnable && native_legacy_retirement_calls > 0) {
                 opd2515_touch_hid_tick();
             }
+            (void)touchIdleStep(*s, true, fbuf[3]);
             continue;
         }
         if (fbuf[9] & 0x10u) {
@@ -2741,6 +2853,8 @@ void touchBringupThread(void *, wait_result_t) {
         gPalmRejects = s->hbp.stats.palmRejects + s->hbp.stats.palmSatRejects;
         const uint32_t valid = s->hbpOut.count;
         const uint32_t cancelMask = s->hbpOut.cancelMask;
+        const bool panelUsed = valid > 0u || prevCount > 0u || cancelMask != 0u ||
+                               maxPos >= (thresh / 2) || maxNeg >= (thresh / 2);
 
         if (valid > 0u || prevCount > 0u || cancelMask != 0u) {
             gTouchEvents = gTouchEvents + 1;
@@ -2794,6 +2908,10 @@ void touchBringupThread(void *, wait_result_t) {
                 opd2515_touch_hid_tick();
             }
         }
+        if (touchIdleStep(*s, panelUsed, fbuf[3])) {
+            idleLooks = 0u;
+            continue;
+        }
         // Wake up ~2 ms before the next 120 Hz (8333 us) frame boundary anchored to spiT0 so
         // the 20 us short-header poll catches the very moment GT9966 raises 0x80!
         uint32_t tgt = gTargetPeriodUs;
@@ -2833,6 +2951,7 @@ extern "C" uint32_t opd2515_touch_get_pen_uplink(uint8_t out[32], uint32_t *outL
 extern "C" int opd2515_touch_pen_set_enable(int on) {
     if (!gTouchReady || __atomic_load_n(&gActKind, __ATOMIC_ACQUIRE) != kActNone) return -1;
     __atomic_store_n(&gActKind, on ? kActPenOn : kActPenOff, __ATOMIC_RELEASE);
+    opd_wake_kick(&gTouchWake);
     return 0;
 }
 
@@ -2844,6 +2963,7 @@ extern "C" int opd2515_touch_pen_send_cmd(const uint8_t *bytes, uint32_t len) {
     gPenCmdQ[tail & 7u].len = static_cast<uint8_t>(len);
     memcpy(gPenCmdQ[tail & 7u].data, bytes, len);
     __atomic_store_n(&gPenCmdTail, tail + 1u, __ATOMIC_RELEASE);
+    opd_wake_kick(&gTouchWake);
     return 0;
 }
 
@@ -2876,7 +2996,11 @@ extern "C" void opd2515_touch_probe(void) {
     IOLog("OPD2515-TOUCH: === Read-Only Survey DONE ===\n");
 
     if (level >= 2) {
-        sm8845_usbcon_register_cmd(opd2515TouchUsbconCmd);
+        sm8845_usbcon_register_cmd([](const char *line) {
+            const int handled = opd2515TouchUsbconCmd(line);
+            if (handled) opd_wake_kick(&gTouchWake); // it may have left work for the touch thread
+            return handled;
+        });
         thread_t th = nullptr;
         if (kernel_thread_start(touchBringupThread, nullptr, &th) == KERN_SUCCESS) {
             thread_deallocate(th);

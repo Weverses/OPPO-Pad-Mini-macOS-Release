@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "Opd2515AudioVolume.h"
+#include "Opd2515Quiet.h"
 
 extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -824,11 +825,18 @@ void unpublishDpAudio(const char *why) {
     if (nub) nub->release();
 }
 
+OpdWake gDpWake; // OPD_QUIET_DPAUD: opd2515_audio_dp_set_present() was called
+
 void dpAudioHotplugWorker(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "opd2515-dpaud");
     uint32_t failedPlug = 0u;
+    uint32_t seen = 0u;
     for (;;) {
-        IOSleep(80);
+        // Until the audio devices are published (gStage 4) there is nothing to tell this thread when to look again.
+        if (opd_quiet(OPD_QUIET_DPAUD) && gStage == 4) (void)opd_wake_wait(&gDpWake, seen, OPD_SLEEP_MAX_MS);
+        else IOSleep(80);
+        seen = opd_wake_gen(&gDpWake);
+        opd2515_quiet_count[10].loops++;
         if (gStage != 4) continue;
         const uint32_t want = __atomic_load_n(&gDpWantPlug, __ATOMIC_ACQUIRE);
         if (gDpDev && want != gDpDev->dpPlug) {
@@ -928,14 +936,20 @@ extern "C" void opd2515_audio_set_dp_sink(void (*fn)(const int16_t *frames, uint
     __atomic_store_n(&gDpAudioSink, fn, __ATOMIC_RELEASE);
 }
 
+extern "C" void opd2515_dpaud_kick(void) {
+    opd_wake_kick(&gDpWake);
+}
+
 extern "C" void opd2515_audio_dp_set_present(int present, const char *name) {
     if (present) {
         strlcpy(gDpWantName, (name && name[0]) ? name : "DisplayPort", sizeof(gDpWantName));
         uint32_t seq = __atomic_add_fetch(&gDpPlugSeq, 1u, __ATOMIC_ACQ_REL);
         if (seq == 0u) seq = __atomic_add_fetch(&gDpPlugSeq, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&gDpWantPlug, seq, __ATOMIC_RELEASE);
+        opd_wake_kick(&gDpWake);
     } else {
         __atomic_store_n(&gDpWantPlug, 0u, __ATOMIC_RELEASE);
+        opd_wake_kick(&gDpWake);
         // Wait synchronously up to 2s so coreaudiod IO stops & device terminates BEFORE DP link off
         for (uint32_t ms = 0u; ms < 2000u && __atomic_load_n(&gDpHasPlug, __ATOMIC_ACQUIRE) != 0u; ms += 20u) {
             IOSleep(20);

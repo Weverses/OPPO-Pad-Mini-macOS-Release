@@ -3217,6 +3217,7 @@ sources = [
     KITS / 'Opd2515TelemetryProto.h',
     KITS / 'Opd2515Backlight.cpp', KITS / 'Opd2515Backlight.h',
     KITS / 'Opd2515PowerProto.h',
+    KITS / 'Opd2515Quiet.h',
     audio_dev_src,
     KITS / 'Opd2515AudioVolume.h',
     KITS / 'Opd2515Rproc.h',
