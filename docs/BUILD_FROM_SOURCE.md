@@ -179,6 +179,8 @@ bash scripts/boot_macos.sh
 
 ### 在已安装的平板上试用 NativeMetal（可选，仅 RAM boot）
 
+[OPD2515 performance controls and results](A829_MOTIONMARK.md) · [TurnipMetal RAM builds and limits](TURNIPMETAL_A829.md)
+
 先按上面的步骤准备普通镜像，确认它能正常启动。默认后端仍是 metal2vulkan + Turnip。试用时保留这套运行时输入，在 Mac 上另打一个镜像：
 
 **执行前请确认信任来源**：此选项会以当前 Mac 用户权限运行 [Weverses 维护的 A829 实验分支构建脚本](https://github.com/Weverses/NativeMetal-A829/blob/d5107da6d98868925295a30f7659a622cb646d9b/tools/build-bundle-a829)。临时目录不是沙箱。请先阅读下方的[供应链与更新规则](#nativemetal-供应链与更新规则)；不接受这些依赖时，继续使用默认的 Turnip 镜像。
@@ -208,7 +210,7 @@ bash scripts/boot_macos.sh --image out/opd2515-stage6b-nativemetal.img
 
 #### NativeMetal 供应链与更新规则
 
-[打包器](../scripts/nativemetal.py) 只在显式选择 `nativemetal` 时下载和执行外部代码。A829 由 Weverses 个人维护，不是 Pad Mini 项目或 UniXNU 的官方发行版。普通 Turnip 打包和 Gate C 的路由单测不运行该构建脚本。审查时请同时检查以下输入：
+[打包器](../scripts/nativemetal.py) 只在显式选择 `nativemetal` 时下载和执行 NativeMetal 的外部构建脚本。A829 由 Weverses 个人维护，不是 Pad Mini 项目或 UniXNU 的官方发行版。普通 Turnip 打包和 Gate C 的路由单测不运行该构建脚本。审查时请同时检查以下输入：
 
 | 输入 | 固定方式与执行范围 |
 |---|---|

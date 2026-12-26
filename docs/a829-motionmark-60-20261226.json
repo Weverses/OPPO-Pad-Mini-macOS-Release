@@ -1,0 +1,209 @@
+{
+ "benchmark": "MotionMark 1.3.1, Safari, 60 Hz, complete run",
+ "device": "OPD2515, macOS 27.3 26C5035r, RAM boot",
+ "driver": "NativeMetal 160b3edda8d0501cb224fecfbf26215f8bd481ab",
+ "date": "2026-12-26",
+ "boots": [
+  {
+   "kernel": "8cf73633-4b6eb38a",
+   "time": "17:08",
+   "runs": [
+    {
+     "setting": "trips+26ms",
+     "score": 2698.876644818805,
+     "low": 2512.8480390743275,
+     "high": 2777.8681593287065,
+     "viewport": [
+      1070,
+      646
+     ],
+     "tests": {
+      "Multiply": 2966.318609737014,
+      "Canvas Arcs": 7796.867348893167,
+      "Leaves": 1930.2969304455191,
+      "Paths": 8129.02937943495,
+      "Canvas Lines": 59269.36407051138,
+      "Images": 348.7962599352704,
+      "Design": 309.4586401035146,
+      "Suits": 1212.436008133551
+     },
+     "appearance": "light"
+    },
+    {
+     "setting": "trips+gpu+ddr+wake+26ms",
+     "score": 3064.084124134435,
+     "low": 2987.989988022059,
+     "high": 3105.5231619771866,
+     "viewport": [
+      1070,
+      646
+     ],
+     "tests": {
+      "Multiply": 2633.038978188923,
+      "Canvas Arcs": 7835.956355371787,
+      "Leaves": 2706.7882721378455,
+      "Paths": 8325.712571685264,
+      "Canvas Lines": 65240.997768022935,
+      "Images": 630.7938229484539,
+      "Design": 309.3744319765328,
+      "Suits": 1312.4659212929766
+     },
+     "appearance": "light"
+    },
+    {
+     "setting": "trips+gpu+ddr+wake+26ms",
+     "score": 3012.081161533079,
+     "low": 2714.1910382529236,
+     "high": 3056.326031590961,
+     "viewport": [
+      1070,
+      646
+     ],
+     "tests": {
+      "Multiply": 2675.1108213531234,
+      "Canvas Arcs": 8036.482301079544,
+      "Leaves": 2726.1428709982106,
+      "Paths": 8253.843526466148,
+      "Canvas Lines": 61109.20883955194,
+      "Images": 613.173653596453,
+      "Design": 311.53560791837265,
+      "Suits": 1199.838806986718
+     },
+     "appearance": "light"
+    },
+    {
+     "setting": "trips+gpu+ddr+wake+26ms",
+     "score": 3050.143171839002,
+     "low": 2795.6221910570453,
+     "high": 3125.204597111933,
+     "viewport": [
+      1070,
+      646
+     ],
+     "tests": {
+      "Multiply": 2639.1690367090814,
+      "Canvas Arcs": 7897.898615889475,
+      "Leaves": 2589.944426425092,
+      "Paths": 8555.124722306673,
+      "Canvas Lines": 65743.24205826479,
+      "Images": 554.7273354892467,
+      "Design": 321.38148472911064,
+      "Suits": 1383.9318779097923
+     },
+     "appearance": "light"
+    }
+   ]
+  },
+  {
+   "kernel": "8cf73633-7e1231e1",
+   "time": "20:01",
+   "runs": [
+    {
+     "setting": "trips+gpu+ddr+wake+26ms",
+     "appearance": "light",
+     "score": 3309.9704552925195,
+     "low": 3177.3747542886067,
+     "high": 3367.466650187316,
+     "viewport": [
+      1070,
+      646
+     ],
+     "tests": {
+      "Multiply": 2902.5777703700064,
+      "Canvas Arcs": 8562.666121306576,
+      "Leaves": 2965.3945811541457,
+      "Paths": 9013.858084836498,
+      "Canvas Lines": 60094.01463818824,
+      "Images": 663.3938299206518,
+      "Design": 351.05173291306187,
+      "Suits": 1549.6481063867916
+     }
+    },
+    {
+     "setting": "trips+gpu+ddr+wake+26ms+top levels by demand+zero_fill_around=16384",
+     "appearance": "light",
+     "score": 3331.392856972703,
+     "low": 3049.4516361291503,
+     "high": 3483.176007873194,
+     "viewport": [
+      1070,
+      646
+     ],
+     "tests": {
+      "Multiply": 2862.8383242287596,
+      "Canvas Arcs": 8586.723795835009,
+      "Leaves": 2353.202899121238,
+      "Paths": 9299.835136433448,
+      "Canvas Lines": 78764.85122154583,
+      "Images": 638.9971936246542,
+      "Design": 349.7001501458956,
+      "Suits": 1602.2144155305018
+     }
+    },
+    {
+     "setting": "trips+gpu+ddr+wake+26ms+top levels by demand+zero_fill_around=16384",
+     "appearance": "light",
+     "score": 3233.2154117670607,
+     "low": 3011.919020543439,
+     "high": 3379.1161887916724,
+     "viewport": [
+      1070,
+      646
+     ],
+     "tests": {
+      "Multiply": 2961.39431064635,
+      "Canvas Arcs": 8566.85176499129,
+      "Leaves": 3026.850598229033,
+      "Paths": 9096.987984927786,
+      "Canvas Lines": 58834.0080430858,
+      "Images": 525.525189730203,
+      "Design": 352.9353437591715,
+      "Suits": 1566.58477325366
+     }
+    },
+    {
+     "setting": "trips+gpu+ddr+wake+26ms+top levels by demand+zero_fill_around=16384",
+     "appearance": "light",
+     "score": 3472.158039143472,
+     "low": 3132.9022799592717,
+     "high": 3520.7850527994638,
+     "viewport": [
+      1070,
+      646
+     ],
+     "tests": {
+      "Multiply": 2947.5120527115478,
+      "Canvas Arcs": 8645.641755738317,
+      "Leaves": 3140.7556676945596,
+      "Paths": 9005.154382552197,
+      "Canvas Lines": 81069.46702218009,
+      "Images": 643.508007004083,
+      "Design": 358.97951994207807,
+      "Suits": 1565.0808912689808
+     }
+    },
+    {
+     "setting": "trips+gpu+ddr+wake+26ms",
+     "appearance": "dark",
+     "score": 3215.4115374733765,
+     "low": 2908.906107167617,
+     "high": 3372.907333090468,
+     "viewport": [
+      1070,
+      646
+     ],
+     "tests": {
+      "Multiply": 2951.0136300117874,
+      "Canvas Arcs": 8747.370547731216,
+      "Leaves": 2911.2411029098807,
+      "Paths": 9203.352454806538,
+      "Canvas Lines": 73675.67503994118,
+      "Images": 647.8289076386792,
+      "Design": 217.74451235171318,
+      "Suits": 1589.6001401271153
+     }
+    }
+   ]
+  }
+ ]
+}
