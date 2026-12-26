@@ -14,7 +14,8 @@
 #include <cstdio>
 #include <cstring>
 
-#include "../board/opd2515/package/Opd2515PowerProto.h"
+#include "../board/opd2515/package/Opd2515BoardPower.h"
+#include "../board/opd2515/package/Opd2515FrameGovernor.h"
 
 using namespace opd2515_power;
 
@@ -112,8 +113,8 @@ SimMetrics runClosedLoopSim(uint8_t profile, const SimWorkload &wl, RcThermalPla
     perfCap.init(kNumPerfOpps - 1u, 3u);
     primeCap.init(kNumPrimeOpps - 1u, 2u);
 
-    CpuGovConfig perfCfg = { 125u, 4u, 7u, kNumPerfOpps - 1u, kNumPerfOpps - 1u, false, pol.boostMaxTempDeciC, true, 125u, 2u };
-    CpuGovConfig primeCfg = { 125u, 3u, 5u, kNumPrimeOpps - 2u, kNumPrimeOpps - 1u, true, pol.boostMaxTempDeciC, true, 125u, 2u };
+    CpuGovConfig perfCfg = { 125u, 4u, 7u, kNumPerfOpps - 1u, kNumPerfOpps - 1u, false, pol.boostMaxTempDeciC, true, 125u, 2u, pol.riseGuardDeciC, 0u };
+    CpuGovConfig primeCfg = { 125u, 3u, 5u, kNumPrimeOpps - 2u, kNumPrimeOpps - 1u, true, pol.boostMaxTempDeciC, true, 125u, 2u, pol.riseGuardDeciC, 0u };
     CpuGovDomainState perfGov = {};
     CpuGovDomainState primeGov = {};
     perfGov.curIdx = 6u;
@@ -332,9 +333,11 @@ void testAllStandardWorkloadsAndShutdownFault() {
         runaway.shutdownReason);
 }
 
+#include "opd2pro_round6_sim.h"
 } // namespace
 
 int main() {
+    round6Simulation();
     testAllStandardWorkloadsAndShutdownFault();
     return 0;
 }

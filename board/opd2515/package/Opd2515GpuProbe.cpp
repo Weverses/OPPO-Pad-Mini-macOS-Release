@@ -22,7 +22,9 @@
 #include <pexpert/pexpert.h>
 
 #include "Opd2515Gen8Regs.h"
-#include "Opd2515PowerProto.h"
+#include "Opd2515BoardPower.h"
+#include "Opd2515FrameGovernor.h"
+#include "Opd2515FrameWatch.h"
 #include "Opd2515Quiet.h"
 
 using namespace opd2515_gen8;
@@ -46,6 +48,7 @@ uint8_t opd2515_thermal_get_pressure(void);
 void    opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassiveDeciC,
                                        int32_t *outCoolDeciC, const uint32_t **outCapTable);
 uint32_t opd2515_thermal_get_profile_gen(void);
+uint32_t opd2515_thermal_get_profile(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern volatile uint64_t opd2515_ui_swap_abs;
@@ -1756,6 +1759,8 @@ static bool gpuIsUiActive(uint64_t nowAbs) {
     return false;
 }
 
+#include "Opd2515GpuDemand.inc"
+
 static uint32_t gpuDefaultBwIdxForOpp(uint32_t opp) {
     uint32_t bwIdx = 0u;
     if (opp < gNumGpu) {
@@ -1781,6 +1786,8 @@ bool gpuVoteOppBw(uint32_t opp, uint32_t bwIdx, uint32_t measuredAbMbps, bool qu
     const bool ok = hfiSend("GX_BW_PERF_VOTE", 30, vote, 4);
     gHfiQuiet = false;
     if (ok) {
+        if (opp != __atomic_load_n(&gCurGpuOpp, __ATOMIC_RELAXED))
+            gDemandGpu.frames.changed(gpuTimeNs());
         __atomic_store_n(&gCurGpuOpp, opp, __ATOMIC_RELEASE);
         __atomic_store_n(&gCurGpuMhz, gGpuMhz[opp], __ATOMIC_RELEASE);
         __atomic_store_n(&gCurGpuBwIdx, effBwIdx, __ATOMIC_RELEASE);
@@ -1903,10 +1910,17 @@ void gpuDcvsTick() {
     opd2515_thermal_get_gpu_policy(&press, &passiveDeci, &coolDeci, &capTable);
     const bool profSwitched = opd2515_power::gpuDcvsSyncProfileGen(gDcvs, gDcvsProfileGen, profGen);
 
-    const bool checkTherm = profSwitched || (++gDcvsThermCnt >= 6u);
+    const bool board = opd2515_thermal_get_profile() == opd2515_power::kThermalProfileBoard;
+    const auto experiments = opd2515_power_experiments();
+    const bool frames = (experiments & opd2515_power::Frames) != 0;
+    const bool safe = opd2515_power_gpu_ready();
+    const bool checkTherm = board || profSwitched || (++gDcvsThermCnt >= 6u);
     if (checkTherm) gDcvsThermCnt = 0u;
     const int32_t gpuDeci = checkTherm ? opd2515_thermal_get_gpu_deci() : opd2515_power::kTsensInvalidDeciC;
 
+    if (profSwitched) gDemandGpu.cooling = {};
+    if (board) gDcvs.thermalCapOpp = 1 + gDemandGpu.cooling.step(gpuDeci, safe, nowNs / 1000000,
+                                                               gDcvs.maxOpp - 1, true);
     const uint32_t prevOpp = gDcvs.curOpp;
     const uint32_t prevBwIdx = __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE);
     const bool prevMinBw = (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u);
@@ -1942,9 +1956,34 @@ void gpuDcvsTick() {
         bwGxCapOpp, bwIdx, bwAbMbps);
 
     const uint32_t utilPct = uiActive ? 50u : __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE);
+    uint32_t limit = gDcvs.maxOpp;
+    if (bwGxCapOpp && bwGxCapOpp < limit) limit = bwGxCapOpp;
+    if ((board || experiments) && !safe) {
+        const auto current = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
+        if (current && current < limit) limit = current;
+        if (prevOpp < limit) limit = prevOpp;
+    }
+    uint32_t request = frameRequest(nowNs, busyNs, spanNs, fenceMoved, prevOpp, frames);
+    if (frames && !opd2515_buttons_is_screen_off()) {
+        const uint64_t touch = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
+        const uint64_t hid = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+        const uint64_t latest = touch > hid ? touch : hid;
+        uint64_t age = 0;
+        if (latest && nowAbs >= latest) {
+            absolutetime_to_nanoseconds(nowAbs - latest, &age);
+            const auto floor = opd2515_power::gpuOppForMhz(gGpuMhz, gDcvs.maxOpp, 734);
+            if (age < 300000000ull && press < 2 && request < floor) request = floor;
+        }
+    }
     const uint32_t nextOpp = opd2515_power::gpuDcvsStep(
-        gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm, press,
-        nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, bwGxCapOpp);
+        gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm && !board && (!experiments || safe || gpuDeci >= passiveDeci), press,
+        nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, limit, request);
+    if (limit > gDcvs.thermalCapOpp) limit = gDcvs.thermalCapOpp;
+    if (press && capTable) {
+        const auto cap = capTable[press < 3 ? press : 3];
+        while (limit > 1 && cap && gGpuMhz[limit] > cap) --limit;
+    }
+    __atomic_store_n(&gDemandGpu.cap, limit, __ATOMIC_RELEASE);
     __atomic_store_n(&gGpuBusyPct, gDcvs.lastBusyPct, __ATOMIC_RELEASE);
 
     const bool wantMinBw = (nextOpp == prevOpp) &&
@@ -1966,7 +2005,8 @@ void gpuDcvsTick() {
     const uint32_t abDiff = (effAb >= lastAb) ? (effAb - lastAb) : (lastAb - effAb);
     const bool bwChanged = bwDcvsOn && !effMinBw && ((effBwIdx != prevBwIdx) || (abqOn && abDiff >= 2000u));
 
-    if (nextOpp != prevOpp || (effMinBw != prevMinBw) || bwChanged) {
+    const bool drifted = (board || experiments) && fenceMoved && !effMinBw && nextOpp != __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
+    if (nextOpp != prevOpp || (effMinBw != prevMinBw) || bwChanged || drifted) {
         if (!gpuVoteOppBw(nextOpp, effBwIdx, effAb, true, effMinBw) && nextOpp != prevOpp) {
             __atomic_store_n(&gGpuDcvsWant, 0u, __ATOMIC_RELEASE);
             gpuDcvsDisable("HFI vote failed");
@@ -2498,7 +2538,7 @@ static void gpuParkedWait(uint32_t ms) {
     __atomic_store_n(&gGpuParked, 1u, __ATOMIC_SEQ_CST);
     assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, ms, NSEC_PER_MSEC);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!gpuCalm() || __atomic_load_n(&gGpuParked, __ATOMIC_ACQUIRE) == 0u) { // a submission was faster
+    if (__atomic_load_n(&gDemandGpu.prepare, __ATOMIC_ACQUIRE) || !gpuCalm() || __atomic_load_n(&gGpuParked, __ATOMIC_ACQUIRE) == 0u) { // a submission was faster
         (void)clear_wait(current_thread(), THREAD_AWAKENED);
     } else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
         opd2515_quiet_count[6].timeouts++;
@@ -2619,6 +2659,12 @@ static void deadlineSleep(uint32_t waitMs) {
     }
 }
 
+// The GPU finished something: for the frames its clock is chosen by.
+static void noteRetired() {
+    const volatile uint32_t *fv = gFenceView;
+    if (framesOn() && fv) gDemandGpu.frames.retired(fv[kFenceOff / 4u], gpuTimeNs());
+}
+
 static void fireDisplayWatchIfClaimed() {
     uint32_t expected = 1u;
     if (!__atomic_compare_exchange_n(&gDisplayWatch.armed, &expected, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
@@ -2680,6 +2726,7 @@ void gpuIrqHandler(void *) {
         // GX already collapsed after firing IRQ: still publish & wake fence/display waiters (zero lost wakeup).
         statPublish();
         thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
+        noteRetired();
         checkDisplayWatchRetired();
         return;
     }
@@ -2691,6 +2738,7 @@ void gpuIrqHandler(void *) {
         __atomic_add_fetch(&gIrqCount, 1u, __ATOMIC_RELEASE);
         statPublish();
         thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
+        noteRetired();
         checkDisplayWatchRetired();
     } else {
         const uint32_t streak = __atomic_add_fetch(&gSpuriousIrqStreak, 1u, __ATOMIC_RELAXED);
@@ -2897,6 +2945,47 @@ bool coreOobGet() {
     return true;
 }
 
+// Only the existing worker and the mandatory first-submit fallback can
+// restore a parked bus. Serialize both with idle collapse and ring writes.
+static uint32_t restoreOpp() {
+    uint32_t saved = __atomic_load_n(&gIfpcSavedOpp, __ATOMIC_ACQUIRE);
+    if (saved < 1) saved = 1;
+    if (saved >= gNumGpu) saved = gFixedGpuOpp;
+    const auto flags = opd2515_power_experiments();
+    // Without the DCVS nobody would raise it again, and its cap below is not kept.
+    if (!__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) ||
+        (!flags && opd2515_thermal_get_profile() != opd2515_power::kThermalProfileBoard)) return saved;
+    if (flags & opd2515_power::Frames) {
+        const auto resume = opd2515_power::gpuOppForMhz(gGpuMhz, gNumGpu - 1, 700);
+        if (saved < resume) saved = resume;
+    }
+    const auto cap = __atomic_load_n(&gDemandGpu.cap, __ATOMIC_ACQUIRE);
+    int32_t passive = 0;
+    opd2515_thermal_get_gpu_policy(nullptr, &passive, nullptr, nullptr);
+    const auto temp = opd2515_thermal_get_gpu_deci();
+    return opd2515_power::wakeLevel(saved, __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE), cap,
+        opd2515_power_gpu_ready() && temp > opd2515_power::kTsensInvalidDeciC && temp < passive &&
+        !opd2515_thermal_get_pressure() && !opd2515_buttons_is_screen_off());
+}
+
+static void prepareWorker() {
+    if (!__atomic_exchange_n(&gDemandGpu.prepare, 0u, __ATOMIC_ACQ_REL) ||
+        !(opd2515_power_experiments() & opd2515_power::Wake) || !gSubmitLock ||
+        !opd2515_power_gpu_ready() || opd2515_buttons_is_screen_off()) return;
+    IOLockLock(gSubmitLock);
+    if (gGpuMinbwActive && gGpuIfpcOn && gGpuIfpcFast && gGpuDcvsOn && gGpuDcvsWant) {
+        const auto opp = restoreOpp();
+        if (gpuVoteOpp(opp, true)) {
+            gDcvs.curOpp = opp;
+            gDcvs.idleMs = 0;
+            gDcvs.downStreak = 0;
+            gIfpcIdleSinceNs = 0;
+            __atomic_fetch_add(&gDemandGpu.prepared, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    IOLockUnlock(gSubmitLock);
+}
+
 __attribute__((noinline))
 bool coreEnsureOobLocked() {
     if (gCoreOob) return true;
@@ -2907,9 +2996,9 @@ bool coreEnsureOobLocked() {
     if (ok) {
         __atomic_fetch_add(&gIfpcWakeups, 1u, __ATOMIC_RELAXED);
         if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u) {
-            uint32_t opp = __atomic_load_n(&gIfpcSavedOpp, __ATOMIC_ACQUIRE);
-            if (opp < 1u) opp = 1u;
-            if (opp >= gNumGpu) opp = gFixedGpuOpp;
+            const uint32_t opp = restoreOpp();
+            if (opd2515_power_experiments() & opd2515_power::Wake)
+                __atomic_fetch_add(&gDemandGpu.fallback, 1u, __ATOMIC_RELAXED);
             if (gpuVoteOpp(opp, true, false)) {
                 gDcvs.curOpp = opp;
                 gDcvs.idleMs = 0ULL;
@@ -4277,6 +4366,7 @@ void runGpuProbe(void *arg, wait_result_t) {
                         if (wantDcvs && !isDcvs) gpuDcvsEnable();
                         else if (!wantDcvs && isDcvs) gpuDcvsDisable("cmd");
 
+                        prepareWorker();
                         const uint32_t waitMs = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u ||
                                                  __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u ||
                                                  __atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u) ? 16u : 2000u;
@@ -4296,6 +4386,7 @@ void runGpuProbe(void *arg, wait_result_t) {
                         }
                         if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) break;
 
+                        prepareWorker();
                         opd2515_quiet_count[6].loops++;
                         if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u) {
                             gpuDcvsTick();
@@ -4698,9 +4789,9 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
             return -1;
         }
     } else if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u) {
-        uint32_t opp = __atomic_load_n(&gIfpcSavedOpp, __ATOMIC_ACQUIRE);
-        if (opp < 1u) opp = 1u;
-        if (opp >= gNumGpu) opp = gFixedGpuOpp;
+        const uint32_t opp = restoreOpp();
+        if (opd2515_power_experiments() & opd2515_power::Wake)
+            __atomic_fetch_add(&gDemandGpu.fallback, 1u, __ATOMIC_RELAXED);
         if (gpuVoteOpp(opp, true, false)) {
             gDcvs.curOpp = opp;
             gDcvs.idleMs = 0ULL;
@@ -4763,6 +4854,7 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     ringPkt7(kCpSetMarker, 1);
     ringPush(0x100u);  // IFPC on
 
+    noteKick(f);
     ringKick();
     statPublish();
     IOLockUnlock(gSubmitLock);
@@ -4776,6 +4868,29 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     }
     *fence = f;
     return 0;
+}
+
+void opd2515_gpu_prepare_submit(void) {
+    if (!(opd2515_power_experiments() & opd2515_power::Wake) ||
+        !__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) ||
+        __atomic_exchange_n(&gDemandGpu.prepare, 1u, __ATOMIC_ACQ_REL)) return;
+    opd2515_gpu_kick();
+    thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+}
+
+// A job of the process that composes the display, right after its submission.
+void opd2515_gpu_frame_submitted(uint32_t fence) {
+    if (!framesOn()) return;
+    gDemandGpu.frames.frame(fence, __atomic_load_n(&gDeadline.latchUs, __ATOMIC_ACQUIRE), __atomic_load_n(&gDeadline.hz, __ATOMIC_RELAXED));
+    noteRetired(); // its interrupt may have come first
+}
+
+void opd2515_gpu_experiment_status(void) {
+    sm8845_usbcon_printf("\r\n[opd2pro] dcvs=%u frame_samples=%u skipped=%u ask_khz=%u cap_opp=%u prewarmed=%u inline=%u\r\n",
+        gGpuDcvsOn, __atomic_load_n(&gDemandGpu.sampled, __ATOMIC_RELAXED),
+        __atomic_load_n(&gDemandGpu.frames.skipped, __ATOMIC_RELAXED), __atomic_load_n(&gDemandGpu.asks, __ATOMIC_RELAXED),
+        __atomic_load_n(&gDemandGpu.cap, __ATOMIC_RELAXED), __atomic_load_n(&gDemandGpu.prepared, __ATOMIC_RELAXED),
+        __atomic_load_n(&gDemandGpu.fallback, __ATOMIC_RELAXED));
 }
 
 void opd2515_gpu_kick(void) {
@@ -4803,7 +4918,8 @@ void opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx) {
 }
 
 void opd2515_gpu_display_latch(uint64_t us, uint32_t hz) {
-    if (!__atomic_load_n(&gDeadline.enabled, __ATOMIC_RELAXED)) return;
+    if (!__atomic_load_n(&gDeadline.enabled, __ATOMIC_RELAXED) &&
+        !framesOn()) return;
     __atomic_store_n(&gDeadline.hz, hz, __ATOMIC_RELAXED);
     __atomic_store_n(&gDeadline.latchUs, us, __ATOMIC_RELEASE);
 }
@@ -4817,7 +4933,7 @@ void opd2515_gpu_arm_display_watch(uint32_t r0Target, uint32_t r1Target, uint32_
     (void)r0Target;
     (void)r1Target;
     __atomic_store_n(&gDisplayWatch.armed, 0u, __ATOMIC_RELEASE);
-    const bool predict = !useSurface && __atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
+    const bool predict = !opd2515_power_experiments() && opd2515_thermal_get_profile() != opd2515_power::kThermalProfileBoard && !useSurface && __atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
                          __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE);
     uint64_t due = 0;
     if (predict) {

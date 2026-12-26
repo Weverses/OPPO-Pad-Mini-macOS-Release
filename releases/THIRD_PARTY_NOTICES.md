@@ -29,6 +29,9 @@ The following upstream components and derived works are licensed under
     `drivers/common/irq/{Sm8750Irq.h,Sm8750PmicIrq.h}`.
   - `board/opd2515/patches/xnu/0087-*` to `0097-*` port kernel changes of revision [`03aee499`](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/03aee4990260644e69be3176de9745f4fc33c84d)
     under `APSL-2.0`. Each patch names the commits and authors it comes from (yzddmr6, EnglandLobster, sqlsec, lenzhang).
+  - `board/opd2515/package/Opd2515BoardPower.h` follows the thermal and bandwidth rules of
+    `ThermalEnvelope.h` and `Sm8750BandwidthVotes.h` at the same revision. `Opd2515FrameWatch.h`
+    follows the frame timing of its GPU driver.
 - **NativeMetal** ([UniXNU](https://github.com/UniXNU/NativeMetal), [A829 fork and per-file notices](https://github.com/Weverses/NativeMetal-A829/blob/d5107da6d98868925295a30f7659a622cb646d9b/A829.md#source-and-licence))
   - `Copyright (c) 2026, UniXNU contributors. All rights reserved.`
   - Optional local build only. A829 additions carry MIT notices; see the source tree for individual licenses.
@@ -119,6 +122,7 @@ licensed under the **MIT License**:
   - `Copyright (c) 2026 NativeMetal contributors`
 - **Adreno740** (`https://github.com/UniXNU/Adreno740`)
   - `Copyright (c) 2026 NativeAdreno contributors`
+  - `board/opd2515/package/Opd2515FrameGovernor.h` adapts `A830Governor.h` of OnePlus Pad 2 Pro macOS `03aee499`.
 - **ArmSmmu4K** (`https://github.com/UniXNU/ArmSmmu4K`, fork `https://github.com/GuangYiDing/ArmSmmu4K`)
   - `Copyright (c) 2026 ArmSmmu4K contributors`
 - **AdrenoPM4** (`https://github.com/UniXNU/AdrenoPM4`)

@@ -1194,7 +1194,12 @@ static void testGpuWork() {
     assert(w.cycles == 6000000 && w.busyNs == 16000000);
 }
 
+#include "opd2pro_power_cases.h"
+#include "opd2pro_frame_cases.h"
+
 int main() {
+    testOpd2Policies();
+    testFrameWatch();
     testGpuWork();
     testDisplayDeadline();
     battery_test::testPoll();

@@ -474,7 +474,12 @@ enum ThermalProfile : uint8_t {
     kThermalProfileBalanced = 0u,
     kThermalProfilePerf     = 1u,
     kThermalProfileLegacy   = 2u,
+    kThermalProfileBoard    = 4u,   // 3 is reserved for upstream Free
 };
+
+constexpr bool validThermalProfile(uint32_t profile) {
+    return profile <= kThermalProfileLegacy || profile == kThermalProfileBoard;
+}
 
 struct ThermalPolicyParams {
     int32_t  dieSoftDeciC;        // CPU predictive ceiling start (deci-C)
@@ -488,6 +493,7 @@ struct ThermalPolicyParams {
     int32_t  gpuPassiveDeciC;     // GPU 1-OPP step-down threshold (deci-C)
     int32_t  gpuCoolDeciC;        // GPU +1-OPP/s recovery threshold (deci-C)
     uint32_t gpuShellCapMhz[4];   // GPU MHz ceiling for pressure 0..3 (0 = uncapped)
+    int32_t  riseGuardDeciC;      // above it a CPU clock rises at most two levels per tick
 };
 
 inline const ThermalPolicyParams &thermalPolicyParams(uint8_t profile) {
@@ -503,7 +509,7 @@ inline const ThermalPolicyParams &thermalPolicyParams(uint8_t profile) {
         { 2800000u, 2500000u },
         0,
         true, 860, 810,
-        { 0u, 826u, 646u, 403u },
+        { 0u, 826u, 646u, 403u }, kThermalRiseGuardDeciC,
     };
     static constexpr ThermalPolicyParams kPerf = {
         840, 890, 950,
@@ -512,7 +518,7 @@ inline const ThermalPolicyParams &thermalPolicyParams(uint8_t profile) {
         { 0u, 0u },
         -20,
         true, 980, 930,
-        { 0u, 891u, 732u, 403u },
+        { 0u, 891u, 732u, 403u }, kThermalRiseGuardDeciC,
     };
     static constexpr ThermalPolicyParams kLegacy = {
         kThermalSoftDeciC, kThermalCoolDeciC, kThermalHotDeciC,
@@ -521,8 +527,16 @@ inline const ThermalPolicyParams &thermalPolicyParams(uint8_t profile) {
         { 2500000u, 2400000u },
         0,
         false, 1050, 1000,
-        { 0u, 795u, 646u, 403u },
+        { 0u, 795u, 646u, 403u }, kThermalRiseGuardDeciC,
     };
+    // Same shell gears, offset and GPU shell caps as Balanced. No predictive
+    // die or multicore derating below the board's passive trips; the slew
+    // guard moves up with them and still starts 10 C before the first.
+    static constexpr ThermalPolicyParams kBoard = {
+        1050, 1000, 1050, {1050, 1120, 1140}, 1050, {0u, 0u}, 0,
+        true, 1050, 1000, {0u, 826u, 646u, 403u}, 950,
+    };
+    if (profile == kThermalProfileBoard) return kBoard;
     if (profile == kThermalProfilePerf)   return kPerf;
     if (profile == kThermalProfileLegacy) return kLegacy;
     return kBalanced;
@@ -742,6 +756,10 @@ struct CpuGovConfig {
     bool     nonTouchSmooth;      // Phase 4 T-4.3: gentle non-touch ramp (default false; touch uiActive unchanged)
     uint32_t nonTouchHeadroomPct; // non-touch headroom when nonTouchSmooth=true (default 125%)
     uint32_t nonTouchMaxUpStep;   // max non-touch upward OPP step/tick when nonTouchSmooth=true (default 2)
+    int32_t  riseGuardDeciC;      // slew guard (0 = kThermalRiseGuardDeciC)
+    uint32_t boostBusyPm;         // the boost levels open above this load (0 = 820; upstream has no such step: every level goes by demand)
+
+    int32_t riseGuard() const { return riseGuardDeciC ? riseGuardDeciC : kThermalRiseGuardDeciC; }
 };
 
 // A locked display must not boost for compositor swaps. Keep enough headroom
@@ -784,7 +802,7 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
     bool inBoost = false;
     if (cfg.allowBoost && !smooth && !shutdownLatched && pressure == 0u &&
         lim == cfg.topSustainedIdx && cfg.maxBoostIdx > lim &&
-        busyPm > 820u && domTempDeciC > kTsensInvalidDeciC && domTempDeciC < cfg.boostMaxTempDeciC) {
+        busyPm > (cfg.boostBusyPm ? cfg.boostBusyPm : 820u) && domTempDeciC > kTsensInvalidDeciC && domTempDeciC < cfg.boostMaxTempDeciC) {
         lim = (cfg.maxBoostIdx <= maxIdx) ? cfg.maxBoostIdx : maxIdx;
         inBoost = true;
     }
@@ -830,8 +848,8 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
         next = curIdx + cfg.nonTouchMaxUpStep;
     }
 
-    // Slew-rate guard above 80 C: never jump more than +2 levels in a single 12 ms tick
-    if (domTempDeciC > kThermalRiseGuardDeciC && next > curIdx + kThermalRiseMaxStep) {
+    // Slew-rate guard (80 C, board profile 95 C): never jump more than +2 levels in a single 12 ms tick
+    if (domTempDeciC > cfg.riseGuard() && next > curIdx + kThermalRiseMaxStep) {
         next = curIdx + kThermalRiseMaxStep;
     }
 
@@ -934,7 +952,7 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
                             uint8_t pressure, uint64_t nowMs, uint32_t targetUtilPct = 50u,
                             int32_t gpuPassiveDeciC = 1050, int32_t gpuCoolDeciC = 1000,
                             const uint32_t *pressureCapMhz = nullptr,
-                            uint32_t externalCapOpp = 0u) {
+                            uint32_t externalCapOpp = 0u, uint32_t demandOpp = 0u) {
     if (spanNs == 0u || st.maxOpp < 1u) return st.curOpp;
     if (busyNs > spanNs) busyNs = spanNs;
     const uint64_t spanMs = (spanNs + 500000ULL) / 1000000ULL;
@@ -954,7 +972,9 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
     const uint64_t needMhz = (busyNs * curMhz * 100ULL) / (spanNs * util); // MHz for ~util% utilization
 
     uint32_t want = st.curOpp;
-    if (st.fullRunMs >= 50ULL || (uiActive && busyPct > 85u)) {
+    if (demandOpp) {
+        want = demandOpp > st.maxOpp ? st.maxOpp : demandOpp;
+    } else if (st.fullRunMs >= 50ULL || (uiActive && busyPct > 85u)) {
         want = st.maxOpp;
     } else if (gpuOppForMhz(oppMhz, st.maxOpp, (needMhz * 11ULL) / 10ULL) > st.curOpp) {
         uint32_t up = gpuOppForMhz(oppMhz, st.maxOpp, (needMhz * 11ULL) / 10ULL);
@@ -979,7 +999,7 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
     }
 
     // UI Floor Boost during touch/fast-swap (yields at pressure >= 2)
-    if (uiActive && pressure < 2u && want < st.uiFloorOpp) {
+    if (!demandOpp && uiActive && pressure < 2u && want < st.uiFloorOpp) {
         want = st.uiFloorOpp;
     }
 

@@ -384,6 +384,8 @@ struct AGXGpu {
 
 extern "C" {
 bool opd2515_gpu_agx_up(void);
+void opd2515_gpu_prepare_submit(void);
+void opd2515_gpu_frame_submitted(uint32_t fence);
 int opd2515_gpu_space_create(uint32_t * space);
 void opd2515_gpu_space_destroy(uint32_t space);
 int opd2515_gpu_agx_map(uint32_t id, uint64_t va, const uint64_t * pa, uint32_t pages, bool read_only);
@@ -3348,6 +3350,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			break;
 		}
 		{
+			if (gpu_ == &agx_a840) opd2515_gpu_prepare_submit();
 			/* every owned buffer in the space write-combined again where a view took the attribute away (c0e3199
 			 * NativeAdrenoSubmit.cpp:127-131 over NativeAdrenoVm.cpp:374-381) */
 			static volatile SInt32 told;
@@ -3487,6 +3490,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			break;
 		}
 		last_ = fence;
+		if (gpu_ == &agx_a840 && agx_is_render_server(name_, sizeof(name_))) {
+			opd2515_gpu_frame_submitted(fence);
+		}
 		if (impinval_ && invN_ != 0) {
 			/* KINV: its completion walks the list (the ring full: the oldest goes, a later fence's walk covers it) */
 			if (ipN_ == kInvPend) {

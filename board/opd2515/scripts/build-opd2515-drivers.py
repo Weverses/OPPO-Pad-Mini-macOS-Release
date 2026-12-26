@@ -3259,6 +3259,10 @@ sources = [
     ETH_ABI_PATH,
     KITS / 'Opd2515AgxSurfaceSync.h',
     KITS / 'Opd2515AgxHandleIndex.h',
+    KITS / 'Opd2515BoardPower.h',
+    KITS / 'Opd2515FrameGovernor.h',
+    KITS / 'Opd2515FrameWatch.h',
+    KITS / 'Opd2515GpuDemand.inc',
     SURF_ABI_PATH,
 ]
 

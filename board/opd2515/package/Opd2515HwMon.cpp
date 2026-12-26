@@ -660,7 +660,6 @@ static int sysctlThermalProfile(struct sysctl_oid *, void *, int, struct sysctl_
     int32_t val = static_cast<int32_t>(opd2515_thermal_get_profile());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
-        if (val < 0 || val > 2) return EINVAL;
         if (opd2515_thermal_set_profile(static_cast<uint32_t>(val)) != 0) return EINVAL;
     }
     return err;
@@ -1092,7 +1091,7 @@ static void registerSysctls() {
     regChild(&gOidChargeLimit, "charge_limit", kRwInt,    sysctlChargeLimit, "I", "Battery charge limit (0=off, 60..95)");
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
-    regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
+    regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy, 4=board)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
