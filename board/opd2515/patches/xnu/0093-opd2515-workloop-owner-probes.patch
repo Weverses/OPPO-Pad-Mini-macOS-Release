@@ -4,6 +4,8 @@
 # Upstream traced early dispatch_sync returns and daemon crashes to bit 9;
 # no separate timing. Use its tentative-owner handling without changing
 # OPD2515 workloop limits or the layout of struct kqworkloop.
+# Unlike opd2pro 03aee499, resolve tentative ownership under kqlock
+# before the no-op return, including a same-owner SYNC_WAIT.
 diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
 --- a/bsd/kern/kern_event.c
 +++ b/bsd/kern/kern_event.c
@@ -43,7 +45,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  			kn->kn_sfflags |= kev->fflags;
  			if (kev->fflags & NOTE_WL_SYNC_WAKE) {
  				needs_wake = (kn->kn_thread != THREAD_NULL);
-@@ -2183,6 +2196,14 @@
+@@ -2183,25 +2196,57 @@
  		}
  	}
  
@@ -58,14 +60,40 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  	/*
  	 * Phase 2:
  	 *
-@@ -2199,9 +2220,18 @@
+ 	 * Commit ownership and QoS changes if any, possibly wake up waiters
+ 	 */
+ 
++	/* The filter lock serializes setting the tentative bit. A bind can
++	 * clear it under kqlock, so check it again after taking that lock. */
++	if (cur_owner == new_owner && action == KQWL_UTQ_NONE && !needs_wake &&
++	    !(os_atomic_load(&kqwl->kqwl_state, relaxed) & KQ_WL_OWNER_TENTATIVE)) {
++		goto out;
++	}
++
++	kqlock(kqwl);
++
++	/* Rediscovery can confirm the same owner without any QoS or wake work. */
++	if (error == 0 && (kqwl->kqwl_state & KQ_WL_OWNER_TENTATIVE)) {
++		if ((kev->fflags & (NOTE_WL_THREAD_REQUEST | NOTE_WL_DISCOVER_OWNER)) ==
++		    NOTE_WL_THREAD_REQUEST) {
++			new_owner = THREAD_NULL;
++		} else if ((kev->fflags & (NOTE_WL_DISCOVER_ONLY | NOTE_WL_DISCOVER_OWNER)) ==
++		    NOTE_WL_DISCOVER_OWNER && extra_thread_ref == cur_owner && cur_owner == new_owner) {
++			kqwl->kqwl_state &= ~KQ_WL_OWNER_TENTATIVE;
++		}
++	}
++
+ 	if (cur_owner == new_owner && action == KQWL_UTQ_NONE && !needs_wake) {
++		kqunlock(kqwl);
+ 		goto out;
+ 	}
+ 
+-	kqlock(kqwl);
+-
+ 	/* If already tracked as servicer, don't track as owner */
  	if (new_owner == kqr_thread(kqr)) {
  		new_owner = THREAD_NULL;
  	}
-+	if ((kev->fflags & (NOTE_WL_THREAD_REQUEST | NOTE_WL_DISCOVER_OWNER)) ==
-+	    NOTE_WL_THREAD_REQUEST && (kqwl->kqwl_state & KQ_WL_OWNER_TENTATIVE)) {
-+		new_owner = THREAD_NULL;
-+	}
  
  	if (cur_owner != new_owner) {
  		kqwl->kqwl_owner = new_owner;
@@ -77,17 +105,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  		if (new_owner == extra_thread_ref) {
  			/* we just transfered this ref to kqwl_owner */
  			extra_thread_ref = THREAD_NULL;
-@@ -2223,6 +2253,9 @@
- 		    kqwl->kqwl_wakeup_qos) {
- 			action = KQWL_UTQ_REDRIVE_EVENTS;
- 		}
-+	} else if ((kev->fflags & (NOTE_WL_DISCOVER_ONLY | NOTE_WL_DISCOVER_OWNER)) ==
-+	    NOTE_WL_DISCOVER_OWNER && (kqwl->kqwl_state & KQ_WL_OWNER_TENTATIVE)) {
-+		kqwl->kqwl_state &= ~KQ_WL_OWNER_TENTATIVE;
- 	}
- 
- 	if (action != KQWL_UTQ_NONE) {
-@@ -2317,6 +2350,9 @@
+@@ -2317,6 +2362,9 @@
  	if (extra_thread_ref) {
  		thread_deallocate_safe(extra_thread_ref);
  	}
@@ -97,7 +115,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  	return error;
  }
  
-@@ -2429,6 +2465,10 @@
+@@ -2429,6 +2477,10 @@
  	uint32_t command = (kn->kn_sfflags & NOTE_WL_COMMANDS_MASK);
  	switch (command) {
  	case NOTE_WL_THREAD_REQUEST:
@@ -108,7 +126,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  		if (kn->kn_id != kqwl->kqwl_dynamicid) {
  			error = EINVAL;
  			goto out;
-@@ -2461,6 +2501,15 @@
+@@ -2461,6 +2513,15 @@
  			error = EINVAL;
  			goto out;
  		}
@@ -124,7 +142,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  		break;
  
  	case NOTE_WL_SYNC_IPC:
-@@ -2468,7 +2517,8 @@
+@@ -2468,7 +2529,8 @@
  			error = EINVAL;
  			goto out;
  		}
@@ -134,7 +152,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  			error = EINVAL;
  			goto out;
  		}
-@@ -2491,7 +2541,8 @@
+@@ -2491,7 +2553,8 @@
  out:
  	if (error) {
  		/* If userland wants ESTALE to be hidden, fail the attach anyway */
@@ -144,7 +162,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  			error = 0;
  		}
  		knote_set_error(kn, error);
-@@ -2653,7 +2704,8 @@
+@@ -2653,7 +2716,8 @@
  	uint32_t new_commands = kev->fflags & NOTE_WL_COMMANDS_MASK;
  	uint32_t sav_commands = kn->kn_sfflags & NOTE_WL_COMMANDS_MASK;
  
@@ -154,7 +172,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  		return EINVAL;
  	}
  	if (kev->fflags & NOTE_WL_UPDATE_QOS) {
-@@ -2733,6 +2785,9 @@
+@@ -2733,6 +2797,9 @@
  
  out:
  	if (error) {
@@ -164,7 +182,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  		if (error == ESTALE && (kev->fflags & NOTE_WL_IGNORE_ESTALE)) {
  			/* If userland wants ESTALE to be hidden, do not activate */
  			return result;
-@@ -2771,7 +2826,7 @@
+@@ -2771,7 +2838,7 @@
  		error = filt_wlupdate(kqwl, kn, kev, 0, FILT_WLDROP);
  		filt_wlremember_last_update(kn, kev, error);
  	}
@@ -173,7 +191,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  
  out:
  	if (error) {
-@@ -3401,6 +3456,7 @@
+@@ -3401,6 +3468,7 @@
  		}
  		thread_deallocate(cur_owner);
  		kqwl->kqwl_owner = THREAD_NULL;
@@ -181,7 +199,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  	}
  
  	if (kqwl->kqwl_state & KQ_HAS_TURNSTILE) {
-@@ -5645,6 +5701,7 @@
+@@ -5645,6 +5713,7 @@
  			 * owners and everything would basically go downhill from here.
  			 */
  			kqu.kqwl->kqwl_owner = THREAD_NULL;

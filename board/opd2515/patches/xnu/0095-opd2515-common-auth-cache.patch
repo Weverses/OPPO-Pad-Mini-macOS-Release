@@ -64,7 +64,62 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  
  /*
   * the following codes are used in the  subclass
-@@ -1287,6 +1303,13 @@
+@@ -950,6 +966,27 @@
+ 	return shared_region;
+ }
+ 
++#if __has_feature(ptrauth_calls)
++/* Called at destruction or while we still own an unsuccessful map attempt.
++ * The common pager owns a separate copy; these are the region's originals. */
++static void
++vm_shared_region_free_auth_sections(vm_shared_region_t shared_region)
++{
++	for (uint_t i = 0; i < shared_region->sr_next_auth_section; ++i) {
++		vm_shared_region_slide_info_t si = shared_region->sr_auth_section[i];
++		vm_object_deallocate(si->si_slide_object);
++		kfree_data(si->si_slide_info_entry, si->si_slide_info_size);
++		kfree_type(struct vm_shared_region_slide_info, si);
++	}
++	if (shared_region->sr_auth_section != NULL) {
++		kfree_type(vm_shared_region_slide_info_t, shared_region->sr_num_auth_section, shared_region->sr_auth_section);
++		shared_region->sr_auth_section = NULL;
++	}
++	shared_region->sr_num_auth_section = 0;
++	shared_region->sr_next_auth_section = 0;
++}
++#endif /* __has_feature(ptrauth_calls) */
++
+ /*
+  * Destroy a now-unused shared region.
+  * The shared region is no longer in the queue and can not be looked up.
+@@ -1015,25 +1052,7 @@
+ 	}
+ 
+ #if __has_feature(ptrauth_calls)
+-	/*
+-	 * Free the cached copies of slide_info for the AUTH regions.
+-	 */
+-	for (uint_t i = 0; i < shared_region->sr_num_auth_section; ++i) {
+-		vm_shared_region_slide_info_t si = shared_region->sr_auth_section[i];
+-		if (si != NULL) {
+-			vm_object_deallocate(si->si_slide_object);
+-			kfree_data(si->si_slide_info_entry,
+-			    si->si_slide_info_size);
+-			kfree_type(struct vm_shared_region_slide_info, si);
+-			shared_region->sr_auth_section[i] = NULL;
+-		}
+-	}
+-	if (shared_region->sr_auth_section != NULL) {
+-		assert(shared_region->sr_num_auth_section > 0);
+-		kfree_type(vm_shared_region_slide_info_t, shared_region->sr_num_auth_section, shared_region->sr_auth_section);
+-		shared_region->sr_auth_section = NULL;
+-		shared_region->sr_num_auth_section = 0;
+-	}
++	vm_shared_region_free_auth_sections(shared_region);
+ #endif /* __has_feature(ptrauth_calls) */
+ 
+ 	/* release the shared region structure... */
+@@ -1287,6 +1306,13 @@
  		return KERN_SUCCESS;
  	}
  
@@ -78,7 +133,7 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  	/*
  	 * Remap any sections with pointer authentications into the private map.
  	 */
-@@ -1348,6 +1371,7 @@
+@@ -1348,6 +1374,7 @@
  		    tmp_entry->used_for_tpro &&
  		    task_has_tpro(task));
  
@@ -86,7 +141,96 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  		map_addr = si->si_slid_address;
  		kr = mach_vm_map_kernel(task->map,
  		    vm_sanitize_wrap_addr_ref(&map_addr),
-@@ -2697,12 +2721,12 @@
+@@ -1415,6 +1442,7 @@
+ 	struct shared_file_mapping_slide_np *mappings;
+ 
+ 	shared_region->sr_first_mapping = (mach_vm_offset_t) -1;
++	shared_region->sr_slide = 0;
+ 
+ 	if (sr_map == NULL) {
+ 		ipc_port_t              sr_handle;
+@@ -1550,16 +1578,17 @@
+ 		 * value of the slide amount. So if a file has a non-zero slide, it has to
+ 		 * match any previous value. A zero slide value is ok for things that are
+ 		 * just directly mapped.
++		 * Rollback clears the saved slide so a retry can choose another.
+ 		 */
+ 		if (shared_region->sr_slide == 0 && srfmp->slide != 0) {
+ 			shared_region->sr_slide = srfmp->slide;
+ 		} else if (shared_region->sr_slide != 0 &&
+ 		    srfmp->slide != 0 &&
+ 		    shared_region->sr_slide != srfmp->slide) {
+ 			SHARED_REGION_TRACE_ERROR(
+ 				("shared_region: more than 1 non-zero slide value amount "
+ 				"slide 1:0x%x slide 2:0x%x\n ",
+ 				shared_region->sr_slide, srfmp->slide));
+ 			kr = KERN_INVALID_ARGUMENT;
+ 			break;
+ 		}
+@@ -2040,41 +2069,40 @@
+ 	for (i = 0; i < mappings_to_slide_cnt; ++i) {
+ 		if (shared_region->sr_cpu_type == CPU_TYPE_ARM64 &&
+ 		    shared_region->sr_cpu_subtype == CPU_SUBTYPE_ARM64E &&
+ 		    !(mappings_to_slide[i]->sms_max_prot & VM_PROT_NOAUTH)) {
+ 			++shared_region->sr_num_auth_section;
+ 		}
+ 	}
+ 	if (shared_region->sr_num_auth_section > 0) {
+ 		shared_region->sr_auth_section =
+ 		    kalloc_type(vm_shared_region_slide_info_t, shared_region->sr_num_auth_section,
+ 		    Z_WAITOK | Z_ZERO);
++		if (shared_region->sr_auth_section == NULL) {
++			kr = KERN_RESOURCE_SHORTAGE;
++			goto done;
++		}
+ 	}
+ #endif /* __has_feature(ptrauth_calls) */
+ 	for (i = 0; i < mappings_to_slide_cnt; ++i) {
+ 		kr = vm_shared_region_slide(shared_region->sr_slide,
+ 		    mappings_to_slide[i]->sms_file_offset,
+ 		    mappings_to_slide[i]->sms_size,
+ 		    mappings_to_slide[i]->sms_slide_start,
+ 		    mappings_to_slide[i]->sms_slide_size,
+ 		    slid_mappings[i],
+ 		    slid_file_controls[i],
+ 		    mappings_to_slide[i]->sms_max_prot);
+ 		if (kr != KERN_SUCCESS) {
+ 			SHARED_REGION_TRACE_ERROR(
+ 				("shared_region: region_slide("
+ 				"slide:0x%x start:0x%016llx "
+ 				"size:0x%016llx) failed 0x%x\n",
+ 				shared_region->sr_slide,
+ 				(long long)mappings_to_slide[i]->sms_slide_start,
+ 				(long long)mappings_to_slide[i]->sms_slide_size,
+ 				kr));
+-			vm_shared_region_undo_mappings(shared_region,
+-			    sr_map, shared_region->sr_base_address,
+-			    &sr_file_mappings[0],
+-			    &sr_file_mappings[sr_file_mappings_count - 1],
+-			    sr_file_mappings_count);
+ 			goto done;
+ 		}
+ 	}
+ 
+ 	assert(kr == KERN_SUCCESS);
+@@ -2108,6 +2136,16 @@
+ 	}
+ #endif
+ 	if (map_switched) {
++		if (kr != KERN_SUCCESS) {
++			/* Setup installed every file before the slide pass began. */
++			srfmp = &sr_file_mappings[sr_file_mappings_count - 1];
++			vm_shared_region_undo_mappings(shared_region, sr_map,
++			    shared_region->sr_base_address, sr_file_mappings,
++			    srfmp, srfmp->mappings_count);
++#if __has_feature(ptrauth_calls)
++			vm_shared_region_free_auth_sections(shared_region);
++#endif
++		}
+ 		vm_map_switch_back(switch_ctx);
+ 	}
+ 
+@@ -2697,12 +2735,12 @@
  	if (sr->sr_cpu_type == CPU_TYPE_ARM64 &&
  	    sr->sr_cpu_subtype == CPU_SUBTYPE_ARM64E &&
  	    !(prot & VM_PROT_NOAUTH)) {
@@ -100,7 +244,7 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  		sr->sr_auth_section[sr->sr_next_auth_section++] = si;
  		/*
  		 * Remember the shared region, since that's where we'll
-@@ -2710,11 +2734,48 @@
+@@ -2710,11 +2748,48 @@
  		 * will need to take a reference to it.
  		 */
  		si->si_shared_region = sr;
@@ -152,7 +296,7 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  #endif /* __has_feature(ptrauth_calls) */
  
  	/*
-@@ -2739,7 +2800,11 @@
+@@ -2739,7 +2814,11 @@
  	 */
  
  	/* create a "shared_region" sliding pager */
@@ -165,10 +309,10 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  	if (sr_pager == MEMORY_OBJECT_NULL) {
  		kr = KERN_RESOURCE_SHORTAGE;
  		goto done;
-@@ -2783,6 +2848,17 @@
- 	    (uint64_t) tmp_entry->vme_start,
- 	    tmp_entry);
- 
+@@ -2776,6 +2855,17 @@
+ 	    tmp_entry->protection,
+ 	    tmp_entry->max_protection,
+ 	    tmp_entry->inheritance);
 +#if SHARED_REGION_COMMON_AUTH && __has_feature(ptrauth_calls)
 +	if (si->si_ptrauth) {
 +		if (kr != KERN_SUCCESS) {
@@ -180,6 +324,6 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 +		__atomic_fetch_add(&shared_region_common_auth_mappings, 1, __ATOMIC_RELAXED);
 +	}
 +#endif
- 	/* success! */
- 	kr = KERN_SUCCESS;
- 
+ 	assertf(kr == KERN_SUCCESS, "kr = 0x%x\n", kr);
+ 	assertf(map_addr == tmp_entry->vme_start,
+ 	    "map_addr=0x%llx vme_start=0x%llx tmp_entry=%p\n",

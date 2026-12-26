@@ -226,6 +226,164 @@ int main(void) {
         self.assertIn("vm_object_reference(shared_si->si_slide_object);", vm)
         self.assertIn("si->si_ptrauth ? ml_default_jop_pid() : 0", vm)
 
+    def test_shared_cache_auth_rollback_and_retry(self) -> None:
+        vm = _patch_lines("0095", "osfmk/vm/vm_shared_region.c")
+        # Run the AUTH branches on the host. Stub the VM and count the two
+        # distinct owners: the region's original and the common pager's copy.
+        vm = vm.replace("__has_feature(ptrauth_calls)", "1")
+
+        def block(start: str, end: str) -> str:
+            pos = vm.index(start)
+            return vm[pos:vm.index(end, pos)]
+
+        cleanup = block("static void\nvm_shared_region_free_auth_sections", "\n#endif")
+        reset = block("shared_region->sr_first_mapping =", "if (sr_map == NULL)")
+        select = block("if (shared_region->sr_slide == 0", "\n\t\t}\n") + "\n\t\t}"
+        slides = block("for (i = 0; i < mappings_to_slide_cnt;", "assert(kr == KERN_SUCCESS);")
+        slides = slides.replace("#endif /* 1 */", "")
+        rollback = block("if (map_switched) {", "\n\t}") + "\n\t}"
+        record = block("if (sr->sr_cpu_type == CPU_TYPE_ARM64", "\n#endif /* 1 */")
+        mapped = block("#if SHARED_REGION_COMMON_AUTH && 1\n\tif (si->si_ptrauth)", "\n\tassertf(")
+        shim = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef unsigned uint_t;
+typedef size_t vm_size_t;
+typedef uint64_t mach_vm_offset_t;
+typedef void *vm_shared_region_slide_info_entry_t;
+typedef struct vm_shared_region_slide_info {
+    int *si_slide_object;
+    size_t si_slide_info_size;
+    void *si_slide_info_entry, *si_shared_region;
+    bool si_ptrauth;
+} *vm_shared_region_slide_info_t;
+typedef struct {
+    unsigned sr_num_auth_section, sr_next_auth_section;
+    vm_shared_region_slide_info_t *sr_auth_section;
+    int sr_cpu_type, sr_cpu_subtype;
+    mach_vm_offset_t sr_first_mapping;
+    uint32_t sr_slide;
+} *vm_shared_region_t;
+struct _sr_file_mappings { unsigned mappings_count; uint32_t slide; };
+enum { KERN_SUCCESS, KERN_RESOURCE_SHORTAGE, KERN_INVALID_ARGUMENT };
+enum { CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E, VM_PROT_NOAUTH };
+#define TRUE true
+#define FALSE false
+#define SHARED_REGION_COMMON_AUTH 1
+#define vm_shared_auth true
+static int refs, live, calls, fail_at, fail_map, fail_array, removed;
+static unsigned long shared_region_common_auth_mappings;
+static void *alloc(size_t n) { ++live; return calloc(1, n); }
+static void release(void *p) { assert(p && live > 0); --live; free(p); }
+#define vm_object_reference(p) (++*(p))
+#define vm_object_deallocate(p) assert(--*(p) >= 0)
+#define kalloc_data(n, flags) (++calls == fail_at ? NULL : alloc(n))
+#define kfree_data(p, n) release(p)
+#define alloc_one(type, flags) alloc(sizeof(type))
+#define alloc_array(type, n, flags) (fail_array ? NULL : alloc(sizeof(type) * (n)))
+#define select_alloc(a, b, c, fn, ...) fn
+#define kalloc_type(...) select_alloc(__VA_ARGS__, alloc_array, alloc_one)(__VA_ARGS__)
+#define free_one(type, p) release(p)
+#define free_array(type, n, p) release(p)
+#define kfree_type(...) select_alloc(__VA_ARGS__, free_array, free_one)(__VA_ARGS__)
+"""
+        install = r"""
+static int install(vm_shared_region_t sr) {
+    vm_shared_region_slide_info_t copy = NULL;
+    unsigned prot = 0, slide_info_size = 16;
+    int kr = KERN_SUCCESS;
+    void *slide_info_entry = kalloc_data(slide_info_size, 0);
+    if (!slide_info_entry) return KERN_RESOURCE_SHORTAGE;
+    vm_shared_region_slide_info_t si = alloc(sizeof(*si));
+    si->si_slide_object = &refs;
+    vm_object_reference(si->si_slide_object);
+    si->si_slide_info_entry = slide_info_entry;
+    si->si_slide_info_size = slide_info_size;
+"""
+        pager = r"""
+    copy = si;
+    assert(!copy->si_shared_region && copy != sr->sr_auth_section[sr->sr_next_auth_section - 1]);
+    kr = fail_map ? KERN_RESOURCE_SHORTAGE : KERN_SUCCESS;
+"""
+        attempt = r"""
+done:
+    if (kr) assert(!si && !slide_info_entry);
+    if (copy) {
+        vm_object_deallocate(copy->si_slide_object);
+        release(copy->si_slide_info_entry);
+        release(copy);
+    }
+    return kr;
+}
+#define vm_shared_region_slide(amount, ...) (assert((amount) == slide), install(shared_region))
+#define SHARED_REGION_TRACE_ERROR(msg) ((void)0)
+#define vm_map_switch_back(ctx) ((void)0)
+#define vm_shared_region_undo_mappings(sr, map, base, first, last, count) undo(sr, first, last, count)
+static void undo(vm_shared_region_t shared_region, struct _sr_file_mappings *first,
+                 struct _sr_file_mappings *last, unsigned count) {
+""" + reset + r"""
+    assert(count == last->mappings_count);
+    for (; first < last; ++first) removed += first->mappings_count;
+    removed += count;
+}
+static int attempt(vm_shared_region_t shared_region, struct _sr_file_mappings *sr_file_mappings,
+                   int sr_file_mappings_count, unsigned mappings_to_slide_cnt, uint32_t slide) {
+    struct _sr_file_mappings *srfmp;
+    struct entry { unsigned sms_max_prot; } auth = {0}, *mappings_to_slide[] = {&auth, &auth};
+    unsigned i;
+    int kr = KERN_SUCCESS;
+    bool map_switched = true;
+    assert(shared_region->sr_first_mapping == -1);
+    for (srfmp = sr_file_mappings; srfmp < sr_file_mappings + sr_file_mappings_count; ++srfmp) {
+        srfmp->slide = slide;
+""" + select + r"""
+    }
+    if (kr != KERN_SUCCESS) return kr;
+    shared_region->sr_first_mapping = 0;
+    calls = removed = 0;
+"""
+        scenario = r"""
+    return kr;
+}
+static void retry(uint32_t slide) {
+    for (int files = 1; files <= 2; ++files) {
+        struct _sr_file_mappings parts[] = {{files == 1 ? 2u : 1u}, {1}};
+        enum { FIRST_COPY, SECOND_COPY, MAP, ARRAY };
+        for (int mode = FIRST_COPY; mode <= ARRAY; ++mode) {
+            vm_shared_region_t sr = calloc(1, sizeof(*sr));
+            sr->sr_first_mapping = -1;
+            sr->sr_cpu_type = CPU_TYPE_ARM64;
+            sr->sr_cpu_subtype = CPU_SUBTYPE_ARM64E;
+            unsigned n = mode == FIRST_COPY ? 1 : 2;
+            fail_at = mode == FIRST_COPY ? 2 : mode == SECOND_COPY ? 4 : 0;
+            fail_map = mode == MAP;
+            fail_array = mode == ARRAY;
+            assert(attempt(sr, parts, files, n, 0x4000) == KERN_RESOURCE_SHORTAGE);
+            assert(removed == 2 && sr->sr_first_mapping == -1);
+            assert(!live && !refs && !sr->sr_auth_section && !sr->sr_num_auth_section && !sr->sr_next_auth_section);
+            fail_at = fail_map = fail_array = 0;
+            assert(!attempt(sr, parts, files, n, slide) && !removed);
+            assert(sr->sr_num_auth_section == n && sr->sr_next_auth_section == n && refs == n);
+            for (unsigned i = 0; i < n; ++i) assert(sr->sr_auth_section[i]->si_shared_region == sr);
+            vm_shared_region_free_auth_sections(sr);
+            assert(!live && !refs);
+            free(sr);
+        }
+    }
+}
+int main(void) {
+    retry(0x8000);
+    retry(0x4000);
+    retry(0);
+}
+"""
+        self._run_kernel_c(shim + cleanup + install + record + pager + mapped + attempt +
+                           slides + "\ndone:\n" + rollback + scenario)
+
     def test_zero_fill_around(self) -> None:
         # The routine itself on an object of 64 pages: which neighbours get a page, whatever the entry, the pager and the free list say.
         vm = _patch_lines("0098", "osfmk/vm/vm_fault.c")
@@ -350,6 +508,74 @@ int main(void) {
 }
 """
         self._run_kernel_c(shim + helper + scenario)
+
+    def test_workloop_same_owner_confirmation(self) -> None:
+        event = _patch_lines("0093", "bsd/kern/kern_event.c")
+        # Phase 1 has already translated the debounce word to a thread ref.
+        start = event.index("if (kev->fflags & NOTE_WL_DISCOVER_ONLY) {")
+        commit = event[start:event.index("if (new_owner == extra_thread_ref)", start)]
+        defines = event[event.index("#define NOTE_WL_DISCOVER_ONLY"):event.index("static inline void")]
+        shim = r"""
+#include <assert.h>
+#include <stdbool.h>
+typedef unsigned kq_state_t;
+#define NOTE_WL_THREAD_REQUEST 1
+#define NOTE_WL_SYNC_WAIT 4
+#define NOTE_WL_SYNC_WAKE 8
+#define NOTE_WL_UPDATE_QOS 16
+#define NOTE_WL_DISCOVER_OWNER 128
+#define KQWL_UTQ_NONE 0
+#define THREAD_NULL 0
+#define kqr_thread(q) THREAD_NULL
+static int locked, locks, bind;
+#define os_atomic_load(p, order) __atomic_load_n(p, __ATOMIC_RELAXED)
+#define kqlock(q) do { ++locks; assert(!locked++); if (bind) *(q) = (struct queue){0}; } while (0)
+#define kqunlock(q) assert(locked-- == 1)
+static struct queue { int kqwl_owner; kq_state_t kqwl_state; } queue;
+static void update(unsigned flags, int extra_thread_ref, int action, int error) {
+    struct queue *kqwl = &queue;
+    struct event { unsigned fflags; } input = {flags}, *kev = &input;
+    int cur_owner = queue.kqwl_owner;
+    int new_owner = extra_thread_ref ? extra_thread_ref : cur_owner;
+    bool needs_wake = false;
+"""
+        scenario = r"""
+    }
+    kqunlock(kqwl);
+out:
+    assert(!locked);
+    if (bind) assert(cur_owner == new_owner); // binding already removed the owner
+}
+int main(void) {
+    unsigned probe = NOTE_WL_SYNC_WAKE | NOTE_WL_DISCOVER_OWNER | NOTE_WL_DISCOVER_ONLY;
+    unsigned wait = NOTE_WL_SYNC_WAIT | NOTE_WL_DISCOVER_OWNER;
+    unsigned qos = NOTE_WL_THREAD_REQUEST | NOTE_WL_UPDATE_QOS;
+    update(wait, 0, 0, 0);
+    assert(!locks);
+    update(probe, 7, 0, 0);
+    update(qos, 0, 0, 0); // no QoS delta, but still remove a tentative owner
+    assert(!queue.kqwl_owner && !queue.kqwl_state);
+    update(probe, 7, 0, 0);
+    assert(queue.kqwl_owner == 7 && (queue.kqwl_state & KQ_WL_OWNER_TENTATIVE));
+    update(wait, 0, 0, 1); // failed debounce does not confirm
+    assert(queue.kqwl_state & KQ_WL_OWNER_TENTATIVE);
+    update(qos, 0, 1, 0);
+    assert(!queue.kqwl_owner && !queue.kqwl_state);
+    update(probe, 7, 0, 0);
+    update(wait, 7, 0, 0); // same owner, no wake or QoS change
+    update(qos, 0, 1, 0);
+    assert(queue.kqwl_owner == 7 && !(queue.kqwl_state & KQ_WL_OWNER_TENTATIVE));
+    int before = locks;
+    update(wait, 7, 0, 0);
+    update(qos, 0, 0, 0);
+    assert(locks == before && queue.kqwl_owner == 7);
+    queue.kqwl_state = KQ_WL_OWNER_TENTATIVE;
+    bind = 1; // another path clears the bit between the relaxed load and kqlock
+    update(qos, 0, 0, 0);
+    assert(locks == before + 1 && !queue.kqwl_owner && !queue.kqwl_state);
+}
+"""
+        self._run_kernel_c(shim + defines + commit + scenario)
 
     def test_quiet_timer_rearm(self) -> None:
         timer = _patch_lines("0083", "osfmk/kern/mk_timer.c")
