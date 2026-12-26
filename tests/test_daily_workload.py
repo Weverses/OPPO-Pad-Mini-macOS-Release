@@ -124,6 +124,14 @@ class DailyWorkloadTests(unittest.TestCase):
         self.assertAlmostEqual(tg_w3b["peak_die_c"], 81.4)
         self.assertEqual(tg_w3b["sd_latch"], 0)
 
+        # The governor reports -1 when no shell gear has been selected.
+        no_gear = parse_thermal_gov(
+            "[thermal] gov=1 running=1 pressure=0(die=0,shell=0) shell_gear=-1 shell=26.7C peak_die=89.2C "
+            "ceil=d0:23/23 d1:20/20 sd_latch=0 profile=bal ntc=1(src=ntc,b=26.7,o=24.6,err=0)"
+        )
+        self.assertEqual(no_gear["shell_gear"], -1)
+        self.assertEqual(no_gear["gov"], 1)
+
         gs = parse_gpu_status(
             "[gpu] up=1 chip=0x44030a20 gpu_mhz=589 opp=5 gx=1 busy=1 busy_pct=42% dcvs=1 ifpc=1(54%) bw=0K issued=17592 retired=17592 irqs=17577 lost=0\n"
             "[gpu] dwake=9394 cc=7"

@@ -27,7 +27,7 @@ _PM_IDLE_RE = re.compile(
 )
 _THERMAL_GOV_RE = re.compile(
     r"\[thermal\]\s+gov=(\d+)\s+running=(\d+)\s+pressure=(\d+)\(die=(\d+),shell=(\d+)\)"
-    r"\s+shell_gear=(\d+)\s+shell=([0-9.\-]+)C\s+peak_die=([0-9.\-]+)C"
+    r"\s+shell_gear=(-?\d+)\s+shell=([0-9.\-]+)C\s+peak_die=([0-9.\-]+)C"
     r"\s+ceil=d0:(\d+)/(\d+)\s+d1:(\d+)/(\d+)\s+sd_latch=(\d+)"
 )
 _GPU_STATUS_RE = re.compile(
