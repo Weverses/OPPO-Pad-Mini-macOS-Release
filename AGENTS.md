@@ -78,6 +78,8 @@
 - **Bug 修复强制 `Red → Green`**：先补修复前稳定复现失败的用例，再改码变绿。
 
 ### 7. 真机自动化测试与共享租约纪律
+- 已部署支持 `0x3d` 的 GBL 时，获准重启的测试**优先免按键进入 GBL Fastboot**。平板 macOS 用串口 `reboot gbl` 或 SSH 执行 `sysctl -w kern.opd2515_reboot_gbl=1`。已在 GBL 时直接核验 `product=canoe`，无需再次重启。
+- **Root Android 先用 `adb devices -l` 核对目标**。只有平板在线时，已有镜像可用 `bash scripts/boot_and_probe.sh --reboot-from-adb out/opd2515-stage6b.img out/boot-test.log --probe usb_a1_ro`。多设备时脚本会选首台在线设备，须改用 `boot_and_probe.sh` 中的 `trigger_adb_gbl_oneshot "$serial"` 指定平板，进入 GBL 后再用 `dev_cycle.sh --no-reboot` 或不带重启参数的 `boot_and_probe.sh`。
 - 具备真机验证条件时，优先用 `bash scripts/dev_cycle.sh --probe <name>` / `bash scripts/boot_and_probe.sh` 与 `scripts/probes/*.steps` 输出 `*-summary.md`，或通过 `python3 scripts/collect_logs.py` 导出脱敏 `SUMMARY.md` 附入 PR；
 - 多线程/多 Worktree 共享同一台实机时，必须通过 `scripts/device_lease.py` 串行排队（编译/离线分析期间严禁持锁）。
 
@@ -122,7 +124,7 @@
 ### 模式 A：日常零写盘纯内存启动（零风险）
 
 1. 运行 `bash scripts/check_prereqs.sh` 只读体检（确认 `zstd`、`fastboot`、`out/opd2515-stage6b.img` 及 GBL Fastboot `product=canoe`）。
-   - 指导用户进入 GBL Fastboot 4 步：① 关机；② **先按住「音量上键（Vol+）」不放，再按「电源键」开机**，看到 `Entering Boot Menu` 松手等 3 秒；③ 音量键选 `Enter Fastboot` 电源键确认；④ 看到 `FASTBOOT MODE` 后插 USB-C 线（严禁使用 `adb reboot bootloader`）。
+   - 优先按第二部分 §7 免按键进入 GBL Fastboot。仅在不支持或自动进入失败时指导用户手动操作：① 关机；② **先按住「音量上键（Vol+）」不放，再按「电源键」开机**，看到 `Entering Boot Menu` 松手等 3 秒；③ 音量键选 `Enter Fastboot` 电源键确认；④ 看到 `FASTBOOT MODE` 后插 USB-C 线（严禁使用 `adb reboot bootloader`）。
 2. 确认 `FAIL: 0` 后纯内存启动：`bash scripts/boot_macos.sh`。
 3. 可选：`python3 scripts/usb_console.py` 观察串口日志，控制台就绪后发送只读 `sys snap` 核验 `smmu_err=0`。
 4. 初始账户名与密码均为 `macos`（建议进桌面后修改），引导按 [docs/BOOT_GUIDE.md](docs/BOOT_GUIDE.md) 部署开源随行套件。
