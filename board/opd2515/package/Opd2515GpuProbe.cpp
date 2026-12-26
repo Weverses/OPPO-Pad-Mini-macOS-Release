@@ -5316,6 +5316,17 @@ static int opd2515GpuUsbconCmd(const char *line) {
 void opd2515_gpu_probe(void) {
     unsigned level = 0;
     if (!PE_parse_boot_argn("gpuprobe", &level, sizeof(level)) || level == 0) return;
+    // Start values of two console switches, so that a boot entry can carry them (absent: 85 and off, as before):
+    //   gpu-idle-util=50..90   `gpu idle_util`, the load the clock governor aims for without touch
+    //   ui-swap-boost=0|1      `pm ui_swap_boost`, sustained fast screen updates count as activity for both governors
+    // NativeMetal gives the GPU less to do than metal2vulkan + Turnip, which leaves the clock too low for 144 Hz animations.
+    uint32_t idleUtil = 0u, swapBoost = 0u;
+    if (PE_parse_boot_argn("gpu-idle-util", &idleUtil, sizeof(idleUtil)) && idleUtil >= 50u && idleUtil <= 90u) {
+        __atomic_store_n(&gGpuIdleUtilPct, idleUtil, __ATOMIC_RELEASE);
+    }
+    if (PE_parse_boot_argn("ui-swap-boost", &swapBoost, sizeof(swapBoost))) {
+        __atomic_store_n(&opd2515_ui_swap_boost, swapBoost != 0u ? 1u : 0u, __ATOMIC_RELEASE);
+    }
     sm8845_usbcon_register_cmd(opd2515GpuUsbconCmd);
     thread_t thread = nullptr;
     if (kernel_thread_start(runGpuProbe, reinterpret_cast<void *>(static_cast<uintptr_t>(level)), &thread) == KERN_SUCCESS) {
