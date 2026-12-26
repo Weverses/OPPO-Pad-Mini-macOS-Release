@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: APSL-2.0
+# SPDX-FileCopyrightText: 2026 yzddmr6
+# opd2pro 642ba9e8, f8b058b5: remove the remaining DEVELOPMENT diagnostics.
+# Upstream fork 3.19 -> 2.61 ms, exec 5.94 -> 5.00 ms (medians of seven
+# samples, one boot per build); no isolated proc-ref or hygiene timing.
+# Keep DEBUG intact. Match ipc_port size and panic-test registration to what
+# is compiled. The OS profile already limits minimal UBSan to DEBUG.
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -5673,5 +5673,5 @@
+ }
+ 
+-#if __arm64__ && (DEVELOPMENT || DEBUG)
++#if __arm64__ && CONFIG_XNUPOST
+ #if CONFIG_SPTM
+ extern void __attribute__((noreturn)) sptm_vs_xnu_panic_test(void);
+@@ -5717,5 +5717,5 @@
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, panic_test, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_MASKED, 0, 0, sysctl_panic_test, "I", "panic test");
+-#endif /* __arm64__ && (DEVELOPMENT || DEBUG) */
++#endif /* __arm64__ && CONFIG_XNUPOST */
+ 
+ extern unsigned int panic_test_failure_mode;
+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -23,5 +23,5 @@
+ 
+ CFLAGS_RELEASE += -DIOASSERT=0
+-CFLAGS_DEVELOPMENT += -DIOASSERT=1
++CFLAGS_DEVELOPMENT += -DIOASSERT=0
+ CFLAGS_DEBUG += -DIOASSERT=1
+ 
+diff --git a/osfmk/ipc/ipc_port.h b/osfmk/ipc/ipc_port.h
+--- a/osfmk/ipc/ipc_port.h
++++ b/osfmk/ipc/ipc_port.h
+@@ -201,9 +201,9 @@
+ #endif  /* MACH_ASSERT */
+ };
+-#if DEVELOPMENT || DEBUG
++#if MACH_ASSERT
+ xnu_static_assert_struct_size(struct ipc_port, 160);
+-#else /* DEVELOPMENT || DEBUG */
++#else /* MACH_ASSERT */
+ xnu_static_assert_struct_size(struct ipc_port, 144);
+-#endif /* DEVELOPMENT || DEBUG */
++#endif /* MACH_ASSERT */
+ 
+ 
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -20,5 +20,5 @@
+ #  KERNEL_BASE =    [ arm64 xsmall msgb_small config_embedded config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+-#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
++#  KERNEL_DEV =     [ KERNEL_BASE development config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+ #  BSD_EXTRAS_BASE = [ ]
+@@ -62,5 +62,5 @@
+ #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf PERF_EXTRAS_BASE ]
+ #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
+-#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection PERF_EXTRAS_DEV ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks alternate_debugger config_debug_syscall_rejection PERF_EXTRAS_DEV ]
+ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
+ #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: APSL-2.0
+# SPDX-FileCopyrightText: 2026 yzddmr6
+# opd2pro 411d5021 (arm64-size-native-kernel-resources-for-the-macOS-desktop).
+# Raise the vnode ceiling, IPC capacity and I/O concurrency to the Mac class.
+# No isolated timing upstream. Keep embedded, freezer and 0028 VM policy;
+# msgb_large leaves the DEVELOPMENT log at 128 KiB.
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -19,3 +19,3 @@
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl nos_arm_asm nos_arm_pmap ]
+-#  KERNEL_BASE =    [ arm64 xsmall msgb_small config_embedded config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 medium msgb_large config_embedded config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+@@ -117,3 +117,3 @@
+ 
+-options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall>
++options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall,medium>
+ 

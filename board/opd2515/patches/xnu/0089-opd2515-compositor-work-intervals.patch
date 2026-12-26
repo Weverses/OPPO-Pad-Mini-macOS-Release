@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: APSL-2.0
+# SPDX-FileCopyrightText: 2026 yzddmr6, EnglandLobster and sqlsec
+# opd2pro 5c809820, 669f568c, ad435941 (also sqlsec/Snapdragon-Hackintosh
+# 7ad4c767, patch 0024). Upstream observed an AppKit scroll abort with a
+# blanket privilege check; no isolated frame-time result.
+# Use macOS CREATE2 admission and mark the home group by the privileged
+# interval types. Keep 0025 isolation, 0033 placement, local counters, and
+# the existing clutch floor, ageout fixes and load cap.
+# Two differences from upstream until a boot has shown them unnecessary: a
+# denied privilege is only counted (kern.work_interval_denied; enforce it
+# with wi_priv_strict=1), and the compositor's name still marks its group.
+# Both boots of 2026-12-26 counted no denial, and WindowServer made its
+# CA_RENDER_SERVER interval, so neither seems to be needed.
+diff --git a/bsd/kern/kern_priv.c b/bsd/kern/kern_priv.c
+index 05e7679..88adf2d 100644
+--- a/bsd/kern/kern_priv.c
++++ b/bsd/kern/kern_priv.c
+@@ -82,16 +82,6 @@ priv_check_cred(kauth_cred_t cred, int priv, int flags)
+ #endif
+ 	int error;
+ 
+-	/*
+-	 * CoreAnimation creates its render-server work interval as an ordinary user, and
+-	 * UIKit processes (SpringBoard, apps) abort with "Failed to create work interval"
+-	 * without it. This board loads no Sandbox/AMFI privilege policy that would grant it,
+-	 * and the policy set that is present denies it, so it is decided before the policies.
+-	 */
+-	if (priv == PRIV_WORK_INTERVAL) {
+-		return 0;
+-	}
+-
+ 	/*
+ 	 * We first evaluate policies that may deny the granting of
+ 	 * privilege unilaterally.
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+index 7847781..6e11a24 100644
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -98,6 +98,16 @@ sysctl_work_interval_stats SYSCTL_HANDLER_ARGS
+ SYSCTL_PROC(_kern, OID_AUTO, work_interval_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+     0, 0, sysctl_work_interval_stats, "A", "work interval calls by interval type");
+ 
++/*
++ * The security policies decide PRIV_WORK_INTERVAL as on a Mac. This board gave it to every process before, and no boot has shown
++ * yet that they grant it to WindowServer here, so a denial is counted and the interval is still created. Boot with
++ * wi_priv_strict=1 to enforce it.
++ */
++static TUNABLE(bool, wi_priv_strict, "wi_priv_strict", false);
++static uint32_t native_wi_priv_denied;
++SYSCTL_UINT(_kern, OID_AUTO, work_interval_denied, CTLFLAG_RD | CTLFLAG_LOCKED, &native_wi_priv_denied, 0,
++    "work interval creations denied by the security policies");
++
+ int
+ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+     __unused int32_t *retval)
+@@ -128,9 +138,25 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 			return error;
+ 		}
+ 
+-		if ((error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
+-			native_wi_note("priv", error, 0, create_params.wicp_create_flags);
+-			return error;
++		uint32_t flags = create_params.wicp_create_flags;
++		uint32_t type = flags & WORK_INTERVAL_TYPE_MASK;
++
++		if (flags & WORK_INTERVAL_FLAG_UNRESTRICTED) {
++			if (!(flags & WORK_INTERVAL_FLAG_GROUP) ||
++			    (type != WORK_INTERVAL_TYPE_DEFAULT && type != WORK_INTERVAL_TYPE_COREAUDIO &&
++			    type != WORK_INTERVAL_TYPE_CA_CLIENT)) {
++				return EINVAL;
++			}
++		} else if (type != WORK_INTERVAL_TYPE_CA_CLIENT) {
++			error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0);
++			if (error) {
++				native_wi_note("priv", error, 0, flags);
++				__atomic_fetch_add(&native_wi_priv_denied, 1, __ATOMIC_RELAXED);
++				if (wi_priv_strict) {
++					return error;
++				}
++				error = 0;
++			}
+ 		}
+ 
+ 		create_args = (struct kern_work_interval_create_args) {
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+index d91869d..13a2dc0 100644
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -1091,6 +1091,30 @@ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_a
+ /* Start at 1, 0 is not a valid work interval ID */
+ static _Atomic uint64_t unique_work_interval_id = 1;
+ 
++#if CONFIG_THREAD_GROUPS
++static bool
++work_interval_composites(uint32_t create_flags)
++{
++	const uint32_t type = create_flags & WORK_INTERVAL_TYPE_MASK;
++	return type == WORK_INTERVAL_TYPE_CA_RENDER_SERVER || type == WORK_INTERVAL_TYPE_FRAME_COMPOSITOR;
++}
++
++/*
++ * The flags of a group made for an interval that no workload configuration describes: critical with strict timers for the
++ * compositor's intervals, otherwise those two flags of the creator's home group.
++ */
++static uint32_t
++work_interval_group_flags(uint32_t create_flags, thread_t creator)
++{
++	if (work_interval_composites(create_flags)) {
++		return THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS;
++	}
++	struct thread_group *home = thread_group_get_home_group(creator);
++	return home ? thread_group_get_flags(home) & (THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS) :
++	       THREAD_GROUP_FLAGS_DEFAULT;
++}
++#endif /* CONFIG_THREAD_GROUPS */
++
+ kern_return_t
+ kern_work_interval_create(thread_t thread,
+     struct kern_work_interval_create_args *create_params)
+@@ -1185,6 +1209,10 @@ kern_work_interval_create(thread_t thread,
+ 
+ 	__kdebug_only uint64_t tg_id = 0;
+ #if CONFIG_THREAD_GROUPS
++	/* Creating these types takes PRIV_WORK_INTERVAL (work_interval_ctl; enforced with wi_priv_strict): it is the compositor. */
++	if (work_interval_composites(create_flags)) {
++		thread_group_mark_ui_critical(thread_group_get_home_group(thread));
++	}
+ 	struct thread_group *tg;
+ 	if ((create_flags &
+ 	    (WORK_INTERVAL_FLAG_GROUP | WORK_INTERVAL_FLAG_HAS_WORKLOAD_ID)) ==
+@@ -1199,20 +1227,7 @@ kern_work_interval_create(thread_t thread,
+ 		snprintf(name, sizeof(name), "WI%lld (pid %d)", work_interval_id,
+ 		    work_interval->wi_creator_pid);
+ 
+-		uint32_t default_tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
+-		const uint32_t wi_type = create_flags & WORK_INTERVAL_TYPE_MASK;
+-		if (wi_type == WORK_INTERVAL_TYPE_CA_RENDER_SERVER ||
+-		    wi_type == WORK_INTERVAL_TYPE_FRAME_COMPOSITOR) {
+-			default_tg_flags = THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS;
+-		} else {
+-			struct thread_group *home_group = thread_group_get_home_group(thread);
+-			if (home_group != NULL) {
+-				default_tg_flags = thread_group_get_flags(home_group) &
+-				    (THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS);
+-			}
+-		}
+-
+-		tg = thread_group_create_and_retain(default_tg_flags);
++		tg = thread_group_create_and_retain(work_interval_group_flags(create_flags, thread));
+ 
+ 		thread_group_set_name(tg, name);
+ 
+@@ -1435,16 +1450,7 @@ kern_work_interval_set_workload_id(mach_port_name_t port_name,
+ 		 */
+ #if CONFIG_THREAD_GROUPS
+ 		if (!wc_avail) {
+-			const uint32_t wi_type = work_interval->wi_create_flags & WORK_INTERVAL_TYPE_MASK;
+-			if (wi_type == WORK_INTERVAL_TYPE_CA_RENDER_SERVER ||
+-			    wi_type == WORK_INTERVAL_TYPE_FRAME_COMPOSITOR) {
+-				tg_flags = THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS;
+-			} else {
+-				struct thread_group *home_group = thread_group_get_home_group(current_thread());
+-				tg_flags = home_group != NULL ? (thread_group_get_flags(home_group) &
+-				    (THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS))
+-				    : THREAD_GROUP_FLAGS_DEFAULT;
+-			}
++			tg_flags = work_interval_group_flags(work_interval->wi_create_flags, current_thread());
+ 		} else {
+ 			struct thread_group *home_group =
+ 			    thread_group_get_home_group(current_thread());

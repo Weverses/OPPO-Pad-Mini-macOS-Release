@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: APSL-2.0
+# SPDX-FileCopyrightText: 2026 yzddmr6
+# opd2pro ce0e012a: implement the 26C5035r instance ABI on arm64.
+# Upstream saw ~8,000 ENOTSUP logs in 25 minutes; OPD already acknowledged
+# these calls. Replace the no-op with membership and creator checks and
+# controller dispatch; keep kern.work_interval_stats attempt counters.
+# Without a controller START returns ID zero, suppressing follow-up calls.
+diff --git a/bsd/sys/work_interval.h b/bsd/sys/work_interval.h
+--- a/bsd/sys/work_interval.h
++++ b/bsd/sys/work_interval.h
+@@ -296,6 +296,9 @@
+ #define WORK_INTERVAL_OPERATION_NOTIFY  0x00000003      /* arg is a work_interval_notification_t */
+ #define WORK_INTERVAL_OPERATION_CREATE2 0x00000004      /* arg is a work_interval_create_params */
+ #define WORK_INTERVAL_OPERATION_JOIN    0x00000005      /* arg is a port_name */
++#define WORK_INTERVAL_OPERATION_START   0x00000006      /* arg is a work_interval_instance_params */
++#define WORK_INTERVAL_OPERATION_UPDATE  0x00000007      /* arg is a work_interval_instance_params */
++#define WORK_INTERVAL_OPERATION_FINISH  0x00000008      /* arg is a work_interval_instance_params */
+ #define WORK_INTERVAL_OPERATION_GET_FLAGS 0x00000009    /* arg is a port name */
+ #define WORK_INTERVAL_OPERATION_SET_NAME  0x0000000a    /* arg is name string (char[WORK_INTERVAL_NAME_MAX])*/
+ #define WORK_INTERVAL_OPERATION_SET_WORKLOAD_ID  0x0000000b    /* arg is a work_interval_workload_id_params */
+@@ -334,6 +337,17 @@
+ 	uint32_t        wicp_create_flags;
+ };
+ 
++/* The head of the instance libsystem_kernel's work_interval_instance_{start,update,finish} pass. */
++struct work_interval_instance_params {
++	uint64_t        wiip_work_interval_id;
++	uint64_t        wiip_instance_id;       /* out param for START, in param for UPDATE and FINISH */
++	uint64_t        wiip_start;
++	uint64_t        wiip_finish;
++	uint64_t        wiip_deadline;
++	uint64_t        wiip_complexity;
++	uint32_t        wiip_create_flags;
++};
++
+ struct work_interval_workload_id_params {
+ 	uint32_t        wlidp_flags;            /* in/out param */
+ 	uint32_t        wlidp_wicreate_flags;   /* in/out param */
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -54,6 +54,7 @@
+ #include <pexpert/arm64/apple_arm64_cpu.h>
+ 
+ #include <mach/machine.h>
++#include <sys/work_interval.h>
+ #include <mach/machine/sdt.h>
+ 
+ #if !HAS_CONTINUOUS_HWCLOCK
+@@ -789,6 +790,49 @@
+ 	work_interval.thread_group_data = thread_group_get_machine_data(tg);
+ #endif
+ 	sched_perfcontrol_work_interval_notify(state, &work_interval);
++}
++
++void
++machine_work_interval_ctl(thread_t thread, uint32_t operation,
++    struct kern_work_interval_instance_args *kwii_args)
++{
++	if (sched_perfcontrol_work_interval_ctl == sched_perfcontrol_work_interval_ctl_default) {
++		return;
++	}
++	work_interval_ctl_t ctl;
++	switch (operation) {
++	case WORK_INTERVAL_OPERATION_START:
++		ctl = WORK_INTERVAL_START;
++		break;
++	case WORK_INTERVAL_OPERATION_UPDATE:
++		ctl = WORK_INTERVAL_UPDATE;
++		break;
++	case WORK_INTERVAL_OPERATION_FINISH:
++		ctl = WORK_INTERVAL_FINISH;
++		break;
++	default:
++		return;
++	}
++	perfcontrol_state_t state = FIND_PERFCONTROL_STATE(thread);
++	struct perfcontrol_work_interval_instance instance = {
++		.ctl              = ctl,
++		.create_flags     = kwii_args->create_flags,
++		.complexity       = kwii_args->complexity,
++		.thread_id        = thread->thread_id,
++		.work_interval_id = kwii_args->work_interval_id,
++		.instance_id      = kwii_args->instance_id,
++		.start            = kwii_args->start,
++		.finish           = kwii_args->finish,
++		.deadline         = kwii_args->deadline,
++	};
++#if CONFIG_THREAD_GROUPS
++	struct thread_group *tg;
++	tg = thread_group_get(thread);
++	instance.thread_group_id = thread_group_get_id(tg);
++	instance.thread_group_data = thread_group_get_machine_data(tg);
++#endif
++	sched_perfcontrol_work_interval_ctl(state, &instance);
++	kwii_args->instance_id = instance.instance_id;
+ }
+ 
+ 
+diff --git a/osfmk/kern/machine.h b/osfmk/kern/machine.h
+--- a/osfmk/kern/machine.h
++++ b/osfmk/kern/machine.h
+@@ -141,6 +141,9 @@
+ 
+ extern void machine_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_args);
+ 
++extern void machine_work_interval_ctl(thread_t thread, uint32_t operation,
++    struct kern_work_interval_instance_args *kwii_args);
++
+ 
+ extern void machine_perfcontrol_deadline_passed(uint64_t deadline);
+ 
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -1096,6 +1096,37 @@
+ 	return KERN_SUCCESS;
+ }
+ 
++kern_return_t
++kern_work_interval_instance_ctl(thread_t thread, uint32_t operation,
++    struct kern_work_interval_instance_args *kwii_args)
++{
++	assert(thread == current_thread());
++	assert(kwii_args->work_interval_id != 0);
++
++	struct work_interval *work_interval = thread->th_work_interval;
++
++	if (work_interval == NULL ||
++	    work_interval->wi_id != kwii_args->work_interval_id) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	task_t task = current_task();
++
++	if (work_interval->wi_creator_uniqueid != get_task_uniqueid(task) ||
++	    work_interval->wi_creator_pidversion != get_task_version(task)) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	/* The performance controller assigns the instance ID; none leaves it 0. */
++	if (operation == WORK_INTERVAL_OPERATION_START) {
++		kwii_args->instance_id = 0;
++	}
++
++	machine_work_interval_ctl(thread, operation, kwii_args);
++
++	return KERN_SUCCESS;
++}
++
+ /* Start at 1, 0 is not a valid work interval ID */
+ static _Atomic uint64_t unique_work_interval_id = 1;
+ 
+diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
+--- a/osfmk/kern/work_interval.h
++++ b/osfmk/kern/work_interval.h
+@@ -49,6 +49,16 @@
+ 	uint32_t notify_flags;
+ 	uint32_t create_flags;
+ 	uint16_t urgency;
++};
++
++struct kern_work_interval_instance_args {
++	uint64_t work_interval_id;
++	uint64_t instance_id;   /* out param for START, in param for UPDATE and FINISH */
++	uint64_t start;
++	uint64_t finish;
++	uint64_t deadline;
++	uint64_t complexity;
++	uint32_t create_flags;
+ };
+ 
+ struct kern_work_interval_create_args {
+@@ -131,6 +141,9 @@
+ extern kern_return_t
+ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_args);
+ extern kern_return_t
++kern_work_interval_instance_ctl(thread_t thread, uint32_t operation,
++    struct kern_work_interval_instance_args *kwii_args);
++extern kern_return_t
+ kern_work_interval_set_name(mach_port_name_t port_name, char *name, size_t len);
+ extern kern_return_t
+ kern_work_interval_set_workload_id(mach_port_name_t port_name,
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -106,6 +106,7 @@
+ 	int             error = 0;
+ 	kern_return_t   kret = KERN_SUCCESS;
+ 	struct work_interval_notification notification;
++	struct work_interval_instance_params instance_params;
+ 
+ 	struct work_interval_create_params create_params;
+ 	struct kern_work_interval_create_args create_args;
+@@ -344,19 +345,42 @@
+ 
+ 		break;
+ 
+-	/*
+-	 * sheng: the interval instance operations of the OS's libsystem_kernel (start 6, update 7, finish 8; their numbers and argument
+-	 * are not in this source). os_workgroup_interval_start/update/finish use them on every audio IO cycle; refusing them made the
+-	 * audio server log a failure from its real-time IO thread each cycle. Without a performance controller there is nothing to
+-	 * report them to, so the call succeeds.
+-	 */
+-	case 6:
+-	case 7:
+-	case 8:
++	case WORK_INTERVAL_OPERATION_START:
++	case WORK_INTERVAL_OPERATION_UPDATE:
++	case WORK_INTERVAL_OPERATION_FINISH:
+ 		if (uap->arg == USER_ADDR_NULL || uap->work_interval_id == 0) {
+ 			return EINVAL;
+ 		}
+-		__atomic_fetch_add(&native_wi_instance_ops[operation - 6], 1, __ATOMIC_RELAXED);
++
++		__atomic_fetch_add(&native_wi_instance_ops[operation - WORK_INTERVAL_OPERATION_START], 1, __ATOMIC_RELAXED);
++		if (uap->len < sizeof(instance_params)) {
++			return EINVAL;
++		}
++
++		if ((error = copyin(uap->arg, &instance_params, sizeof(instance_params)))) {
++			return error;
++		}
++
++		struct kern_work_interval_instance_args kwii_args = {
++			.work_interval_id   = uap->work_interval_id,
++			.instance_id        = instance_params.wiip_instance_id,
++			.start              = instance_params.wiip_start,
++			.finish             = instance_params.wiip_finish,
++			.deadline           = instance_params.wiip_deadline,
++			.complexity         = instance_params.wiip_complexity,
++			.create_flags       = instance_params.wiip_create_flags,
++		};
++
++		kret = kern_work_interval_instance_ctl(current_thread(), operation, &kwii_args);
++		if (kret != KERN_SUCCESS) {
++			return EINVAL;
++		}
++
++		if (operation == WORK_INTERVAL_OPERATION_START) {
++			error = copyout(&kwii_args.instance_id,
++			    uap->arg + offsetof(struct work_interval_instance_params, wiip_instance_id),
++			    sizeof(kwii_args.instance_id));
++		}
+ 		break;
+ 
+ 	default:

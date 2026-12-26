@@ -27,6 +27,8 @@ The following upstream components and derived works are licensed under
     `board/opd2515/package/Opd2515Quiet.h` adapt ideas and helpers from
     `drivers/soc/wifi/Sm8750Wifi/WifiIrq.h` and
     `drivers/common/irq/{Sm8750Irq.h,Sm8750PmicIrq.h}`.
+  - `board/opd2515/patches/xnu/0087-*` to `0097-*` port kernel changes of revision [`03aee499`](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/03aee4990260644e69be3176de9745f4fc33c84d)
+    under `APSL-2.0`. Each patch names the commits and authors it comes from (yzddmr6, EnglandLobster, sqlsec, lenzhang).
 - **NativeMetal** ([UniXNU](https://github.com/UniXNU/NativeMetal), [A829 fork and per-file notices](https://github.com/Weverses/NativeMetal-A829/blob/d5107da6d98868925295a30f7659a622cb646d9b/A829.md#source-and-licence))
   - `Copyright (c) 2026, UniXNU contributors. All rights reserved.`
   - Optional local build only. A829 additions carry MIT notices; see the source tree for individual licenses.

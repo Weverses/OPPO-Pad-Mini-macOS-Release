@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: APSL-2.0
+# SPDX-FileCopyrightText: 2026 EnglandLobster
+# opd2pro 983e4479: release the reference held by each work interval.
+# Upstream identified one leaked group reference per interval, no timing.
+# Use the same disposal path for retained home and newly created groups.
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -349,6 +349,11 @@
+ 	if (work_interval_telemetry_data_enabled(work_interval)) {
+ 		recount_work_interval_deinit(&work_interval->wi_recount);
+ 	}
++#if CONFIG_THREAD_GROUPS
++	if (work_interval->wi_group != NULL) {
++		thread_group_release(work_interval->wi_group);
++	}
++#endif
+ 	kfree_type(struct work_interval, work_interval);
+ }
+ 

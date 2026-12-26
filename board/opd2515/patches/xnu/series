@@ -41,3 +41,14 @@
 0084-opd2515-speculative-store-bypass.patch
 0085-opd2515-inner-shareable-memory.patch
 0086-opd2515-madvise-reusable-16k.patch
+0087-opd2515-development-hotpaths.patch
+0088-opd2515-desktop-resources.patch
+0089-opd2515-compositor-work-intervals.patch
+0090-opd2515-work-interval-group-release.patch
+0091-opd2515-audio-auto-join.patch
+0092-opd2515-work-interval-instances.patch
+0093-opd2515-workloop-owner-probes.patch
+0094-opd2515-host-vm-info64.patch
+0095-opd2515-common-auth-cache.patch
+0096-opd2515-debug-footprint-sysctls.patch
+0097-opd2515-contiguous-allocation-failure.patch

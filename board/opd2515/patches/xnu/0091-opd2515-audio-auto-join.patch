@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: APSL-2.0
+# SPDX-FileCopyrightText: 2026 yzddmr6
+# opd2pro bb625f3c: enable XNU real-time audio workgroup propagation.
+# No upstream timing. Keep the opt-in and same-home-group checks, including
+# 0025 isolation. Set kern.wi_auto_join=0 live or wi_auto_join=0 at boot
+# to suppress new joins. Existing intervals still unwind normally.
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -73,7 +73,7 @@
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+ #  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_io_accounting config_task_suspend_stats ]
+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
+-#  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
++#  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg config_sched_auto_join ]
+ #  SCHED_RELEASE =  [ SCHED_BASE ]
+ #  SCHED_DEV =      [ SCHED_BASE ]
+ #  SCHED_DEBUG =    [ SCHED_BASE ]
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -41,6 +41,7 @@
+ #include <kern/policy_internal.h>
+ #include <kern/mpsc_queue.h>
+ #include <kern/workload_config.h>
++#include <kern/startup.h>
+ #include <kern/assert.h>
+ 
+ #include <mach/kern_return.h>
+@@ -78,6 +79,8 @@
+     .iko_op_no_senders = work_interval_port_no_senders);
+ 
+ #if CONFIG_SCHED_AUTO_JOIN
++TUNABLE_WRITEABLE(int, wi_auto_join, "wi_auto_join", 1);
++
+ /* MPSC queue used to defer deallocate work intervals */
+ static struct mpsc_daemon_queue work_interval_deallocate_queue;
+ 
+@@ -423,7 +426,7 @@
+ 	}
+ 
+ 	/* Only propagate work intervals which have auto-join enabled */
+-	if (work_interval_auto_join_enabled(cthread->th_work_interval) == false) {
++	if (!os_atomic_load(&wi_auto_join, relaxed) || !work_interval_auto_join_enabled(cthread->th_work_interval)) {
+ 		return false;
+ 	}
+ 
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -42,6 +42,12 @@
+ #include <sys/sysctl.h>
+ #include <kern/policy_internal.h>
+ 
++#if CONFIG_SCHED_AUTO_JOIN
++extern int wi_auto_join;
++SYSCTL_INT(_kern, OID_AUTO, wi_auto_join, CTLFLAG_RW | CTLFLAG_LOCKED,
++    &wi_auto_join, 0, "Propagate new real-time audio work interval joins");
++#endif
++
+ /* Board bring-up diagnostic: the last work-interval CREATE2 results, read by the boot-progress banner. */
+ char native_wi_log[4][100];
+ volatile unsigned native_wi_count;

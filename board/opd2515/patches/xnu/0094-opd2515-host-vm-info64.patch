@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: APSL-2.0
+# SPDX-FileCopyrightText: 2026 yzddmr6
+# opd2pro 79472b47, 613ffad7: avoid bad-count tracing for normal 27.3
+# requests (104 words vs the kernel's 62). No isolated timing upstream.
+# Keep the local five-log limit for larger counts and the kernel copy size.
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -828,21 +828,23 @@
+ 	natural_t speculative_count = vm_page_speculative_count;
+ 	natural_t throttled_count = vm_page_throttled_count;
+ 
+-	if (*count > HOST_VM_INFO64_COUNT) {
++	/* macOS 27.3 requests 104 integer_t values. Return only our revision. */
++	const mach_msg_type_number_t newest_user_count = 104;
++	if (*count > newest_user_count) {
+ 		static uint32_t vm_stats_bad_count_logs = 0;
+ 		if (os_atomic_load(&vm_stats_bad_count_logs, relaxed) < 5 &&
+ 		    os_atomic_inc_orig(&vm_stats_bad_count_logs, relaxed) < 5) {
+ 			vm_log_error("host_statistics64() count is larger than expected "
+-			    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
++			    "(actual:%u > %u). This is most likely a bug in "
+ 			    "%s [%d] and is likely to result in memory corruption. The buffer count "
+ 			    "must be passed in units of integer_t's. HOST_VM_INFO64_COUNT may be "
+ 			    "used as shorthand.\n",
+-			    *count, HOST_VM_INFO64_COUNT,
++			    *count, newest_user_count,
+ 			    task_best_name(current_task()), task_pid(current_task()));
+ 		}
+ 		DTRACE_VM2(vm_stats_bad_count,
+ 		    uint, *count,
+-		    uint, HOST_VM_INFO64_COUNT);
++		    uint, newest_user_count);
+ 	}
+ 
+ 	if (*count < HOST_VM_INFO64_REV0_COUNT) {

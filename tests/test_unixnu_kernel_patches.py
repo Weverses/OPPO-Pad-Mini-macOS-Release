@@ -54,6 +54,16 @@ def _is_valid_unified_diff(path: Path) -> bool:
     return bool(re.search(r"^---\s+\S+", text, re.M) and re.search(r"^\+\+\+\s+\S+", text, re.M))
 
 
+def _patch_lines(number: str, target: str | None = None) -> str:
+    """Added lines, or hunk postimages for one file (including context)."""
+    patch, = XNU_DIR.glob(f"{number}-*.patch")
+    text = patch.read_text()
+    if target:
+        text = text.split(f"+++ b/{target}\n", 1)[1].split("diff --git ", 1)[0]
+    return "\n".join(line[1:] for line in text.splitlines()
+                     if line.startswith(("+", " ") if target else "+") and not line.startswith("+++"))
+
+
 class UniXnuKernelPatchTests(unittest.TestCase):
     def test_xnu_series_matches_disk_and_is_ordered(self) -> None:
         self.assertTrue(SERIES_FILE.is_file(), f"Missing {SERIES_FILE}")
@@ -72,6 +82,175 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             nums.append(int(m.group(1)))
             self.assertTrue(_is_valid_unified_diff(XNU_DIR / name), f"Invalid unified diff: {name}")
         self.assertEqual(nums, sorted(nums), f"XNU patch series out of numeric order: {nums}")
+
+    def test_desktop_config_keeps_board_policy(self) -> None:
+        debug = _patch_lines("0087")
+        self.assertIn("KERNEL_BASE development config_proc_resource_limits", debug)
+        self.assertIn("CFLAGS_DEVELOPMENT += -DIOASSERT=0", debug)
+        self.assertIn("#if MACH_ASSERT", debug)
+        self.assertIn("#if __arm64__ && CONFIG_XNUPOST", debug)
+        self.assertNotRegex(debug, r"\b(mach_assert|config_xnupost|proc_ref_debug|sched_hygiene_debug)\b")
+        self.assertIn("medium msgb_large config_embedded", _patch_lines("0088"))
+        auto_join = _patch_lines("0091")
+        self.assertIn("config_preadopt_tg config_sched_auto_join", auto_join)
+        self.assertIn("SYSCTL_INT(_kern, OID_AUTO, wi_auto_join,", auto_join)
+        self.assertIn("!os_atomic_load(&wi_auto_join, relaxed)", auto_join)
+        for patch in XNU_DIR.glob("*.patch"):
+            if 87 <= int(patch.name[:4]) <= 97:
+                self.assertNotRegex(patch.read_text(), r"(?m)^[+-]# +VM_BASE +=")
+
+    def test_work_interval_27_3_contract(self) -> None:
+        # Compile the CREATE2 admission block and the instance ABI from the patches.
+        # 26C5035r libsystem_kernel offsets and op numbers: opd2pro ce0e012a.
+        policy = _patch_lines("0089", "bsd/kern/sys_work_interval.c")
+        self.assertIn('TUNABLE(bool, wi_priv_strict, "wi_priv_strict", false)', policy)
+        self.assertNotIn("thread_group.c", (XNU_DIR / "0089-opd2515-compositor-work-intervals.patch").read_text())
+        admission = policy[policy.index("uint32_t flags = create_params"):policy.index("create_args =")]
+        abi = _patch_lines("0092", "bsd/sys/work_interval.h")
+        fields = abi[abi.index("struct work_interval_instance_params {"):].split("};", 1)[0] + "};"
+        ops = "\n".join(line for line in abi.splitlines() if line.startswith("#define WORK_INTERVAL_OPERATION_"))
+        shim = """
+#include <stdint.h>
+#include <stddef.h>
+#include <errno.h>
+#define WORK_INTERVAL_TYPE_MASK 0xf0000000u
+#define WORK_INTERVAL_TYPE_DEFAULT 0
+#define WORK_INTERVAL_TYPE_COREAUDIO 0x10000000
+#define WORK_INTERVAL_TYPE_CA_CLIENT 0x30000000
+#define WORK_INTERVAL_FLAG_GROUP 2
+#define WORK_INTERVAL_FLAG_UNRESTRICTED 4
+#define priv_check_cred(...) denied
+#define native_wi_note(...) ((void)0)
+static int wi_priv_strict, native_wi_priv_denied;
+static int admit(uint32_t input, int denied) {
+    struct { uint32_t wicp_create_flags; } create_params = {input};
+    int error;
+"""
+        checks = """
+_Static_assert(WORK_INTERVAL_OPERATION_START == 6 && WORK_INTERVAL_OPERATION_UPDATE == 7 &&
+               WORK_INTERVAL_OPERATION_FINISH == 8, "instance operations");
+_Static_assert(sizeof(struct work_interval_instance_params) <= 0x60, "caller buffer");
+int main(void) {
+    for (wi_priv_strict = 0; wi_priv_strict < 2; ++wi_priv_strict) {
+        native_wi_priv_denied = 0;
+        for (unsigned t = 0; t < 16; ++t) {
+            unsigned f = t << 28;
+            /* a denial is always counted, but only refused with wi_priv_strict=1 */
+            if (admit(f, EPERM) != (t == 3 || !wi_priv_strict ? 0 : EPERM) || admit(f, 0)) return 1;
+            if (admit(f | 4, 0) != EINVAL) return 2;
+            if (admit(f | 6, EPERM) != ((t == 0 || t == 1 || t == 3) ? 0 : EINVAL)) return 3;
+        }
+        if (native_wi_priv_denied != 15) return 4;
+    }
+    return 0;
+}
+"""
+        for offset, name in enumerate(("work_interval_id", "instance_id", "start", "finish",
+                                       "deadline", "complexity", "create_flags")):
+            checks += (f'_Static_assert(offsetof(struct work_interval_instance_params, wiip_{name})'
+                       f' == {offset * 8}, "{name}");\n')
+        self._run_kernel_c(shim + admission + "\nreturn 0; }\n" + fields + "\n" + ops + checks)
+
+    def test_work_interval_membership_and_instance_id(self) -> None:
+        # Execute the kernel routine with a controller that records calls but
+        # assigns no ID. Reusing a PID after exec must not authorize the caller.
+        wi = _patch_lines("0092", "osfmk/kern/work_interval.c")
+        routine = wi[wi.index("kern_return_t\nkern_work_interval_instance_ctl"):].split("\n}", 1)[0] + "\n}"
+        header = _patch_lines("0092", "osfmk/kern/work_interval.h")
+        args = header[header.index("struct kern_work_interval_instance_args {"):].split("};", 1)[0] + "};"
+        shim = """
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef int kern_return_t;
+enum { KERN_SUCCESS, KERN_INVALID_ARGUMENT, WORK_INTERVAL_OPERATION_START = 6 };
+struct work_interval { uint64_t wi_id, wi_creator_uniqueid, wi_creator_pidversion; };
+typedef struct thread { struct work_interval *th_work_interval; } *thread_t;
+typedef struct task { uint64_t uniqueid, version; } *task_t;
+static struct task owner = {42, 7};
+static struct thread caller;
+static int calls;
+#define current_thread() (&caller)
+#define current_task() (&owner)
+#define get_task_uniqueid(t) ((t)->uniqueid)
+#define get_task_version(t) ((t)->version)
+#define machine_work_interval_ctl(t, op, args) (++calls)
+"""
+        scenario = """
+int main(void) {
+    struct work_interval wi = {10, 42, 7};
+    struct kern_work_interval_instance_args args = {.work_interval_id = 11, .instance_id = 99};
+    assert(kern_work_interval_instance_ctl(&caller, 6, &args) == KERN_INVALID_ARGUMENT);
+    caller.th_work_interval = &wi;
+    assert(kern_work_interval_instance_ctl(&caller, 6, &args) == KERN_INVALID_ARGUMENT);
+    args.work_interval_id = 10;
+    owner.version++;
+    assert(kern_work_interval_instance_ctl(&caller, 6, &args) == KERN_INVALID_ARGUMENT);
+    owner.version--;
+    owner.uniqueid++;
+    assert(kern_work_interval_instance_ctl(&caller, 6, &args) == KERN_INVALID_ARGUMENT);
+    owner.uniqueid--;
+    assert(!calls && args.instance_id == 99);
+    assert(kern_work_interval_instance_ctl(&caller, 6, &args) == KERN_SUCCESS);
+    assert(calls == 1 && !args.instance_id);
+    args.instance_id = 37;
+    for (int op = 7; op <= 8; ++op) {
+        assert(kern_work_interval_instance_ctl(&caller, op, &args) == KERN_SUCCESS);
+        assert(args.instance_id == 37);
+    }
+    assert(calls == 3);
+}
+"""
+        self._run_kernel_c(shim + args + "\n" + routine + scenario)
+
+    @staticmethod
+    def _run_kernel_c(source: str) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "scenario"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                           input=source, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_shared_cache_auth_ownership(self) -> None:
+        # 8278d375: unsigned helpers require the per-task remap. The common pager
+        # must own a separate slide entry and object ref, never the region itself.
+        vm = _patch_lines("0095", "osfmk/vm/vm_shared_region.c")
+        self.assertIn("HAS_NATIVE_PAC && !XNU_VM_GUEST && !HAS_PARAVIRTUALIZED_PAC", vm)
+        self.assertIn("if (vm_shared_auth && use_ptr_auth)", vm)
+        self.assertLess(vm.index("si->si_shared_region = sr;"), vm.index("if (!vm_shared_auth)"))
+        self.assertIn("shared_si->si_slide_info_entry = shared_entry;", vm)
+        self.assertIn("shared_si->si_shared_region = NULL;", vm)
+        self.assertIn("vm_object_reference(shared_si->si_slide_object);", vm)
+        self.assertIn("si->si_ptrauth ? ml_default_jop_pid() : 0", vm)
+
+    def test_contiguous_failure_accounting(self) -> None:
+        # cpm_allocate(wire=FALSE) charges both counters for each gobbled page;
+        # guard pages on the same error list carry neither charge.
+        vm = _patch_lines("0097", "osfmk/vm/vm_kern.c")
+        self.assertLess(vm.index("vm_map_is_map_size_valid("), vm.index("kmr.kmr_return = alloc_pages("))
+        self.assertLess(vm.index("kmem_ungobble_page_list(wired_page_list)"), vm.index("vm_page_free_list(wired_page_list"))
+        helper = vm[vm.index("static void\nkmem_ungobble_page_list"):].split("\n}", 1)[0] + "\n}"
+        shim = """
+#include <stdbool.h>
+#include <stddef.h>
+#include <assert.h>
+typedef struct page { bool vmp_gobbled; struct page *vmp_snext; } *vm_page_t;
+#define VM_PAGE_NULL NULL
+static unsigned vm_page_wire_count = 21, vm_page_gobble_count = 9, locks;
+static void vm_page_lockspin_queues(void) { assert(locks == 0); ++locks; }
+static void vm_page_unlock_queues(void) { assert(locks == 1); --locks; }
+"""
+        scenario = """
+int main(void) {
+    struct page tail = {true, NULL}, guard = {false, &tail}, first = {true, &guard};
+    kmem_ungobble_page_list(&first);
+    assert(!first.vmp_gobbled && !guard.vmp_gobbled && !tail.vmp_gobbled);
+    assert(first.vmp_snext == &guard && guard.vmp_snext == &tail);
+    kmem_ungobble_page_list(&first);
+    assert(vm_page_wire_count == 19 && vm_page_gobble_count == 7 && !locks);
+}
+"""
+        self._run_kernel_c(shim + helper + scenario)
 
     def test_quiet_idle_window_edges(self) -> None:
         # Compile the actual added cpu.c block, with a nanosecond clock and no hardware.
