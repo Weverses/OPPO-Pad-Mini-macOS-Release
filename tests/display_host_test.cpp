@@ -418,7 +418,89 @@ static void testSwapTimeline() {
     assert(swapValidationDistance(ring, 8, 12, 4) == -1);
 }
 
+// A panel that shows its own memory, a DPU that sends a frame at each TE while autorefresh is on, a flip that reaches the
+// panel only with such a frame, and one pending check at a time.
+struct IdleRefreshRig {
+    IdleRefresh s{};
+    uint64_t now = 1000000000ull, checkAt = 0, frames = 0, lastTe = 0;
+    bool autorefresh = true, te = true;
+    int memory = 0, latched = 0, flushed = 0; // picture on the panel, in the DPU, and flushed but not latched yet
+
+    void apply(IdleRefreshDo act) {
+        if (act == IdleRefreshDo::Start) { assert(!autorefresh); autorefresh = true; }
+        if (act == IdleRefreshDo::Stop) { assert(autorefresh); autorefresh = false; }
+    }
+    void arm(uint64_t wait) { if (wait) { assert(!checkAt); checkAt = now + wait; } }
+    void swap() { uint64_t w; apply(idleRefreshSwap(s, now, &w)); arm(w); }
+    void flip(int picture) { flushed = picture; swap(); }
+    void run(uint64_t ns) {
+        for (const uint64_t end = now + ns; now < end; now += 100000u) {
+            if (te && now - lastTe >= 6944444u) {
+                lastTe = now;
+                if (autorefresh) { latched = flushed; memory = latched; frames++; }
+            }
+            if (checkAt && now >= checkAt) {
+                checkAt = 0;
+                uint64_t w; apply(idleRefreshCheck(s, now, latched == flushed, &w)); arm(w);
+            }
+        }
+    }
+};
+
+static void testIdleRefresh() {
+    constexpr uint64_t ms = 1000000u;
+    IdleRefreshRig r;
+    uint64_t w = 0;
+
+    r.flip(1);
+    r.run(1000 * ms);
+    assert(r.frames >= 143 && r.autorefresh && !r.checkAt); // off: as before, no timer
+
+    r.apply(idleRefreshSet(r.s, r.now, 50 * ms, &w)); r.arm(w);
+    r.run(100 * ms);
+    const uint64_t still = r.frames;
+    r.run(5000 * ms);
+    assert(!r.autorefresh && r.frames == still && r.memory == 1 && r.s.stops == 1);
+    assert(!r.checkAt); // and nothing wakes the CPU while it stands still
+
+    for (int k = 2; k < 40; ++k) { // a swap accepted, then flipped 4 ms later: shown at the next TE
+        r.swap(); r.run(4 * ms); r.flip(k); r.run(7 * ms);
+        assert(r.memory == k && r.autorefresh);
+        r.run((k % 5) * 20 * ms);
+    }
+    r.run(200 * ms);
+    assert(!r.autorefresh && r.memory == 39 && r.s.stops > 5 && r.s.offNs > 5000 * ms);
+
+    for (int k = 0; k < 288; ++k) { r.flip(100 + k); r.run(7 * ms); } // an animation never stops
+    const uint32_t stops = r.s.stops;
+    r.run(40 * ms);
+    assert(r.s.stops == stops);
+
+    r.te = false; // a frame that still waits for its TE keeps autorefresh on
+    r.flip(500);
+    r.run(400 * ms);
+    assert(r.autorefresh && r.memory != 500);
+    r.te = true;
+    r.run(200 * ms);
+    assert(r.memory == 500 && !r.autorefresh);
+
+    idleRefreshBlock(r.s, r.now, true, &w); // ULPS takes the register, off as it is
+    assert(!w && !r.s.stopped);
+    r.swap(); r.run(300 * ms);
+    assert(!r.autorefresh && !r.checkAt); // a swap must not wake a sleeping link
+    r.autorefresh = true; // the ULPS exit switches it on
+    idleRefreshBlock(r.s, r.now, false, &w); r.arm(w);
+    r.run(300 * ms);
+    assert(!r.autorefresh && r.memory == 500);
+
+    r.apply(idleRefreshSet(r.s, r.now, 0, &w)); // switched off while stopped: running again at once
+    assert(r.autorefresh && !w);
+    r.run(300 * ms);
+    assert(r.autorefresh);
+}
+
 int main() {
+    testIdleRefresh();
     testSwapTimeline();
     testNativeBrightness();
     test_fps_modes_and_batches();

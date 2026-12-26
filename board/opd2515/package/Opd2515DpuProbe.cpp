@@ -23,6 +23,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
@@ -51,6 +52,7 @@ bool     opd2515_dpu_direct_start(void);
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
 bool     opd2515_dpu_flip(uint32_t iova, uint32_t stride);
 bool     opd2515_dpu_flushed(void);
+void     opd2515_dpu_swap_activity(void);
 void     opd2515_dpu_direct_undo(void);
 bool     opd2515_dpu_set_fps(uint32_t hz);
 uint32_t opd2515_dpu_get_fps(void);
@@ -282,6 +284,54 @@ static bool gPanelAsleep = false; // guarded by gDsiLock
 static opd2515_disp::DsiCmdBatch gFpsBatch;
 static opd2515_disp::DpuVblankState gVblank;
 static volatile uint32_t gVblankOptIn = 0u; // Hot-Toggle First: default OFF unless dpu-hw-vblank=1
+
+// Idle refresh (Opd2515DisplayProto.h section 7). Hot-Toggle First: off until `dpu idle_refresh on`.
+static opd2515_disp::IdleRefresh gIdleRef;
+static IOSimpleLock *gIdleRefLock = nullptr;
+static thread_call_t gIdleRefCall = nullptr;
+constexpr uint32_t kIdleRefDefaultMs = 50u;
+
+uint64_t idleRefNowNs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+// One step of the state machine and its register write under one lock, then the next check.
+template <class Step>
+void idleRefRun(Step step) {
+    if (!gIdleRefLock || !gIdleRefCall) return;
+    uint64_t waitNs = 0;
+    const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(gIdleRefLock);
+    const opd2515_disp::IdleRefreshDo act = step(gIdleRef, idleRefNowNs(), &waitNs);
+    if (act != opd2515_disp::IdleRefreshDo::Nothing && gDir.mdss) {
+        const uint32_t on = __atomic_load_n(&gSavedAutoref, __ATOMIC_ACQUIRE);
+        mmioWr32(gDir.mdss, opd2515_disp::kIntf1TearAutoref,
+                 act == opd2515_disp::IdleRefreshDo::Stop ? 0u : (on ? on : 0x80000001u));
+    }
+    IOSimpleLockUnlockEnableInterrupt(gIdleRefLock, irq);
+    if (waitNs) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(static_cast<uint32_t>(waitNs / 1000u), NSEC_PER_USEC, &deadline);
+        (void)thread_call_enter_delayed(gIdleRefCall, deadline);
+    }
+}
+
+// The ULPS code owns the register while blocked, and a sleeping panel keeps it so until it was told to show again.
+void idleRefBlock(bool blocked) {
+    if (!blocked && gPanelAsleep) return;
+    idleRefRun([blocked](opd2515_disp::IdleRefresh &s, uint64_t now, uint64_t *wait) {
+        opd2515_disp::idleRefreshBlock(s, now, blocked, wait);
+        return opd2515_disp::IdleRefreshDo::Nothing;
+    });
+}
+
+void idleRefFired(thread_call_param_t, thread_call_param_t) {
+    const bool settled = opd2515_dpu_flushed();
+    idleRefRun([settled](opd2515_disp::IdleRefresh &s, uint64_t now, uint64_t *wait) {
+        return opd2515_disp::idleRefreshCheck(s, now, settled, wait);
+    });
+}
 
 uint32_t vblankRdMdss(void *, uint32_t off) {
     return gDir.mdss ? mmioRd32(gDir.mdss, off) : 0u;
@@ -637,6 +687,7 @@ bool dsi0EnterUlpsLocked(volatile uint8_t *dsi, uint32_t lanes) {
     IOMemoryMap *tmpMdss = nullptr;
     if (!mdss) tmpMdss = mapMmio(kMdssPhys, kMdssSize, &mdss);
     (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
+    idleRefBlock(true);
     if (mdss) {
         uint32_t aref = mmioRd32(mdss, opd2515_disp::kIntf1TearAutoref);
         if (aref) __atomic_store_n(&gSavedAutoref, aref, __ATOMIC_RELEASE);
@@ -656,6 +707,7 @@ bool dsi0EnterUlpsLocked(volatile uint8_t *dsi, uint32_t lanes) {
     }
     if (!idle) {
         if (mdss) mmioWr32(mdss, opd2515_disp::kIntf1TearAutoref, __atomic_load_n(&gSavedAutoref, __ATOMIC_ACQUIRE));
+        idleRefBlock(false);
         if (!gPanelAsleep) opd2515_disp::vblankResume(&gVblank);
         if (tmpMdss) tmpMdss->release();
         phyMap->release();
@@ -725,6 +777,7 @@ bool dsi0ExitUlpsLocked(volatile uint8_t *dsi, uint32_t lanes) {
         if (!aref) aref = 0x80000001u;
         mmioWr32(mdss, opd2515_disp::kIntf1TearAutoref, aref);
     }
+    idleRefBlock(false);
     if (tmpMdss) tmpMdss->release();
     opd2515_disp::vblankResume(&gVblank);
     sm8845_usbcon_printf("[dpu] ulps EXIT  lanes=0x%02x -> %s (PHY_148=0x%08x inUlps=0x%02x)\r\n",
@@ -899,6 +952,7 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
     }
     if (sleepIn) {
         gPanelAsleep = true;
+        idleRefBlock(true);
         (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
         uint32_t bl0[2]  = { 0xc0390003u, 0x00000051u };
         uint32_t dOff[1] = { 0x80050028u }; // DCS Display Off (0x28)
@@ -945,6 +999,11 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
         }
         recordDcs(restored, 4u, "restoreRetry");
         gPanelAsleep = false;
+        if (gDir.mdss && mmioRd32(gDir.mdss, opd2515_disp::kIntf1TearAutoref) == 0u) { // stopped when the panel went to sleep
+            const uint32_t aref = __atomic_load_n(&gSavedAutoref, __ATOMIC_ACQUIRE);
+            mmioWr32(gDir.mdss, opd2515_disp::kIntf1TearAutoref, aref ? aref : 0x80000001u);
+        }
+        idleRefBlock(false);
         opd2515_disp::vblankResume(&gVblank);
         sm8845_usbcon_printf("\r\n[dpu] panel WAKE OUT dma=0x%x (0x11, 0x29, bl=%d%%, ulps=%u)\r\n",
                              gPanelResult.dcsMask, pct, __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
@@ -1073,6 +1132,8 @@ int opd2515DpuUsbconCmd(const char *line) {
             "  dpu fps [60|90|120|144] - query or switch BOE XN254 hardware refresh rate\r\n"
             "  dpu ulps [on|off|test|status] - DSI0 sleep ULPS hot-switch & self-test\r\n"
             "  dpu vblank [on|off|status] - DPU 13.0 INTF_1 hardware VBlank IRQ status & hot-toggle\r\n");
+        sm8845_usbcon_printf(
+            "  dpu idle_refresh [on|<20..1000 ms>|off] - send no frame while the picture stands still\r\n");
         return 1;
     }
     if (strcmp(arg, "probe") == 0)    { launchWorker(kMaskAll);     return 1; }
@@ -1131,6 +1192,35 @@ int opd2515DpuUsbconCmd(const char *line) {
         }
         __atomic_store_n(&gFpsTarget, hz, __ATOMIC_RELEASE);
         launchWorker(kMaskFpsSet);
+        return 1;
+    }
+    if (strcmp(arg, "idle_refresh") == 0 || strncmp(arg, "idle_refresh ", 13) == 0) {
+        const char *v = arg[12] ? arg + 13 : "";
+        uint32_t ms = strcmp(v, "on") == 0 ? kIdleRefDefaultMs : 0u;
+        if (*v && !ms && strcmp(v, "off") != 0 && (!parseU32DecOrHex(v, ms) || ms < 20u || ms > 1000u)) {
+            sm8845_usbcon_printf("\r\n[dpu] usage: dpu idle_refresh [on|<20..1000 ms>|off]\r\n");
+            return 1;
+        }
+        if (*v && ms && !gDir.live) {
+            sm8845_usbcon_printf("\r\n[dpu] idle_refresh: needs direct scanout\r\n");
+            return 1;
+        }
+        if (*v) {
+            idleRefRun([ms](opd2515_disp::IdleRefresh &s, uint64_t now, uint64_t *wait) {
+                return opd2515_disp::idleRefreshSet(s, now, ms * 1000000ull, wait);
+            });
+        }
+        opd2515_disp::IdleRefresh s = {};
+        idleRefRun([&s](opd2515_disp::IdleRefresh &live, uint64_t now, uint64_t *) {
+            s = live;
+            if (s.stopped) s.offNs += now - s.sinceNs;
+            return opd2515_disp::IdleRefreshDo::Nothing;
+        });
+        sm8845_usbcon_printf("\r\n[dpu] idle_refresh=%u hold_ms=%u stopped=%u blocked=%u stops=%u off_ms=%llu FR=%u autoref=0x%08x\r\n",
+                             s.holdNs ? 1u : 0u, static_cast<uint32_t>(s.holdNs / 1000000u), s.stopped ? 1u : 0u,
+                             s.blocked ? 1u : 0u, s.stops, static_cast<unsigned long long>(s.offNs / 1000000u),
+                             gDir.mdss ? mmioRd32(gDir.mdss, kIntf1Frame) : 0u,
+                             gDir.mdss ? mmioRd32(gDir.mdss, opd2515_disp::kIntf1TearAutoref) : 0u);
         return 1;
     }
     if (strcmp(arg, "ulps") == 0 || strcmp(arg, "ulps status") == 0) {
@@ -1412,7 +1502,16 @@ bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
     gDir.flipCount++;
     gDir.lastIova = iova;
     gDir.lastStride = useStride;
+    opd2515_dpu_swap_activity(); // (a swap with a present time flips later than it was accepted)
     return true;
+}
+
+// The picture is about to change: called for every accepted swap, direct or copied, before its flip.
+void opd2515_dpu_swap_activity(void) {
+    if (!__atomic_load_n(&gIdleRef.holdNs, __ATOMIC_ACQUIRE) || !gDir.live) return;
+    idleRefRun([](opd2515_disp::IdleRefresh &s, uint64_t now, uint64_t *wait) {
+        return opd2515_disp::idleRefreshSwap(s, now, wait);
+    });
 }
 
 bool opd2515_dpu_flushed(void) {
@@ -1432,6 +1531,9 @@ void opd2515_dpu_direct_undo(void) {
     (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
     dpoEmergencyKill(true);
     if (!gDir.live) return;
+    idleRefRun([](opd2515_disp::IdleRefresh &s, uint64_t now, uint64_t *wait) {
+        return opd2515_disp::idleRefreshSet(s, now, 0u, wait); // CPU copies change the picture without a flip
+    });
     gDir.live = false;
     __atomic_store_n(&native_ufs_dpu_state, 0u, __ATOMIC_RELEASE);
     if (gDir.mdss) pipesToPanel(true);
@@ -1529,6 +1631,8 @@ void opd2515_dpu_probe_init(void) {
     if (!gDsiLock) gDsiLock = IOLockAlloc();
     if (!gCb3Lock) gCb3Lock = IOLockAlloc();
     if (!gVblankSpinLock) gVblankSpinLock = IOSimpleLockAlloc();
+    if (!gIdleRefLock) gIdleRefLock = IOSimpleLockAlloc();
+    if (!gIdleRefCall) gIdleRefCall = thread_call_allocate(idleRefFired, nullptr);
     unsigned bootHz = 120u;
     if (PE_parse_boot_argn("vsync", &bootHz, sizeof(bootHz)) && opd2515_disp::findModeByHz(bootHz)) {
         __atomic_store_n(&gFpsCur, bootHz, __ATOMIC_RELEASE);

@@ -628,6 +628,79 @@ inline void vblankHandleIrq(DpuVblankState *st) {
     if (invokeCb) invokeCb(invokeCtx);
 }
 
+// ============================================================================
+// 7. Idle refresh: send no frame while the picture stands still
+// ============================================================================
+// The panel is a command-mode one: it shows its own frame memory. UEFI leaves INTF_TEAR autorefresh on with a count of 1, so
+// the DPU reads a whole frame from DDR and sends it at every TE, 144 times a second, whether or not anything changed. Here
+// it stops once no swap came for holdNs, and starts again when the next swap is accepted, some 4 ms before that swap's
+// flip, so the flip finds it running. Callers hold one lock around each call and carry out the answer before they drop it.
+enum class IdleRefreshDo : uint8_t { Nothing, Stop, Start };
+
+struct IdleRefresh {
+    uint64_t holdNs;  // quiet time before the stop; 0: off
+    uint64_t lastNs;  // the last swap
+    uint64_t sinceNs; // autorefresh is off since then
+    uint64_t offNs;   // all finished pauses
+    uint32_t stops;
+    bool     stopped;
+    bool     blocked; // the link sleeps (ULPS) or direct scanout is gone: the register is somebody else's
+    bool     timer;   // a check is on its way
+};
+
+inline IdleRefreshDo idleRefreshResume(IdleRefresh &s, uint64_t nowNs) {
+    if (!s.stopped) return IdleRefreshDo::Nothing;
+    s.stopped = false;
+    s.offNs += nowNs - s.sinceNs;
+    return IdleRefreshDo::Start;
+}
+
+// Whoever gets a nonzero wait schedules idleRefreshCheck() that far ahead; there is at most one.
+inline uint64_t idleRefreshSchedule(IdleRefresh &s, uint64_t waitNs) {
+    if (!s.holdNs || s.blocked || s.stopped || s.timer) return 0u;
+    s.timer = true;
+    return waitNs;
+}
+
+inline IdleRefreshDo idleRefreshSwap(IdleRefresh &s, uint64_t nowNs, uint64_t *waitNs) {
+    s.lastNs = nowNs;
+    const IdleRefreshDo act = s.blocked ? IdleRefreshDo::Nothing : idleRefreshResume(s, nowNs);
+    *waitNs = idleRefreshSchedule(s, s.holdNs);
+    return act;
+}
+
+// settled: the last flip was latched. A frame still waiting for its TE would never be shown.
+inline IdleRefreshDo idleRefreshCheck(IdleRefresh &s, uint64_t nowNs, bool settled, uint64_t *waitNs) {
+    s.timer = false;
+    *waitNs = 0u;
+    if (!s.holdNs || s.blocked || s.stopped) return IdleRefreshDo::Nothing;
+    const uint64_t quiet = nowNs > s.lastNs ? nowNs - s.lastNs : 0u;
+    if (quiet < s.holdNs || !settled) {
+        *waitNs = idleRefreshSchedule(s, quiet < s.holdNs ? s.holdNs - quiet : s.holdNs);
+        return IdleRefreshDo::Nothing;
+    }
+    s.stopped = true;
+    s.sinceNs = nowNs;
+    s.stops++;
+    return IdleRefreshDo::Stop;
+}
+
+// blocked: the caller takes the register over as it is; back again: the caller has just switched autorefresh on.
+inline void idleRefreshBlock(IdleRefresh &s, uint64_t nowNs, bool blocked, uint64_t *waitNs) {
+    (void)idleRefreshResume(s, nowNs);
+    s.blocked = blocked;
+    s.lastNs = nowNs;
+    *waitNs = idleRefreshSchedule(s, s.holdNs);
+}
+
+inline IdleRefreshDo idleRefreshSet(IdleRefresh &s, uint64_t nowNs, uint64_t holdNs, uint64_t *waitNs) {
+    const IdleRefreshDo act = s.blocked ? IdleRefreshDo::Nothing : idleRefreshResume(s, nowNs);
+    s.holdNs = holdNs;
+    s.lastNs = nowNs;
+    *waitNs = idleRefreshSchedule(s, holdNs);
+    return act;
+}
+
 // Helper for NativeLegacyDisplay retireSwap() wedge recovery:
 // clear transferred/timedKickDeferred whenever retirement is active even if retireSwap() returns false.
 inline bool shouldReleaseWedgedSwap(bool retirementEnabled, bool retired) {

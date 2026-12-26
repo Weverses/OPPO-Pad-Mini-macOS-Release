@@ -310,6 +310,7 @@ extern "C" uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs) {
     return (periodNs > 5000000u) ? (periodNs - 4166667u) : 0u;
 }
 extern "C" void opd2515_psci_idle_set_ui_until(uint64_t abs_deadline);
+extern "C" void opd2515_dpu_swap_activity(void);
 
 void native_legacy_vsync_observed(unsigned event, unsigned hz) {
     if (event < 6) native_legacy_vsync_events[event] = native_legacy_vsync_events[event] + 1;
@@ -318,6 +319,7 @@ void native_legacy_vsync_observed(unsigned event, unsigned hz) {
 
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request, const void *surface) {
     if (accepted) {
+        opd2515_dpu_swap_activity();
         native_legacy_swap_accepted_count = native_legacy_swap_accepted_count + 1;
         // Keep swap accounting below, but never signal UI activity while asleep.
         if (!opd2515_buttons_is_screen_off()) {
@@ -382,6 +384,7 @@ void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes) {
 }
 
 void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes) {
+    if (status == 0) opd2515_dpu_swap_activity(); // a CPU copy may have outlasted the hold since the swap was accepted
     uint32_t call = native_legacy_transfer_calls;
     native_legacy_transfer_calls = call + 1;
     native_legacy_transfer_status = status;
