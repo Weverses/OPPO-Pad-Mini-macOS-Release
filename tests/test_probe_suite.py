@@ -8,14 +8,28 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import probe_suite as ps
+import usb_console as console
 
 
 class ProbeSuiteTests(unittest.TestCase):
+    def test_disconnect_during_probe_cannot_pass_unrun_commands(self) -> None:
+        # OPD2515 re-enumerated during a post-boot settle delay, before the
+        # first required RPC. The old summary incorrectly reported PASS.
+        with patch.object(console, "_pump_serial", return_value=False):
+            result = console.run_probe_session(
+                -1, None, ["sleep:1", "exec:rproc cdsp status::link=UP::1"], 0, None)
+            self.assertTrue(result.failed)
+            self.assertIn("disconnect", result.fail_reason)
+            # A disconnect during the optional drain AFTER completion is OK.
+            complete = console.run_probe_session(-1, None, [], 1, None)
+            self.assertFalse(complete.failed)
+
     def test_all_builtin_suites_resolve_and_compile_cleanly(self) -> None:
         suites = ps.list_suites()
         names = {s.name for s in suites}

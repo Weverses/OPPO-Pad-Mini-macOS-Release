@@ -1236,7 +1236,7 @@ def gate_c_host_unit_test(
         ]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
-        ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
+        ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py", "scripts/usb_console.py"]),
         ("test_hil_queue", "tests/test_hil_queue.py", ["scripts/hil_queue.py"]),
         ("test_hot_deploy", "tests/test_hot_deploy.py", ["scripts/hot_deploy.py"]),
         ("test_bench_quiet", "tests/test_bench_quiet.py", [

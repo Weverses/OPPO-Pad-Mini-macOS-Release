@@ -577,6 +577,9 @@ def run_probe_session(
     connected, failed, fail_reason, scan_pos = _run_step_list(
         fd, log_f, buf, steps, "probe", compiled_fail_rxs, 0
     )
+    if not connected and not failed:
+        failed = True
+        fail_reason = "USB disconnected before probe completed"
 
     on_fail_ran = False
     if failed and connected and on_fail_list:
