@@ -55,6 +55,29 @@ struct Opd2515GpuTelemetry {
 };
 
 namespace opd2515_power {
+// Read-only work estimate. A GMU busy tick is 1/19.2 MHz of active time,
+// not a shader cycle. Weight that interval by the closing GMU vote, including
+// the time before the governor rebases on return from a quiet park.
+struct GpuWork {
+    uint64_t stampNs, lastTicks, busyNs, cycles, invalid;
+
+    void sample(uint64_t ns, uint64_t ticks, uint32_t mhz) {
+        if (stampNs) {
+            if (!mhz || ns <= stampNs || ticks < lastTicks || ticks - lastTicks > UINT64_MAX / 625) {
+                ++invalid;
+            } else {
+                const uint64_t elapsed = ns - stampNs;
+                const uint64_t raw = (ticks - lastTicks) * 625 / 12;
+                const uint64_t busy = raw > elapsed ? elapsed : raw;
+                busyNs += busy;
+                cycles += busy / 1000 * mhz + (busy % 1000) * mhz / 1000;
+            }
+        }
+        stampNs = ns;
+        lastTicks = ticks;
+    }
+};
+
 
 // ============================================================================
 // 1. TSENS-v2 (SM8845P / OPD2515 live.dts verified: 7 controllers, 49 sensors)

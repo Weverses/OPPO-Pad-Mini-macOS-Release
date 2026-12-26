@@ -1158,7 +1158,23 @@ static void testDisplayDeadline() {
     assert(deadlineOpp(0, 0, 5, 12, 0, false, false) == 5);
 }
 
+static void testGpuWork() {
+    GpuWork w{};
+    w.sample(100000000, 98765, 500);
+    assert(!w.busyNs && !w.cycles && !w.invalid);
+    w.sample(110000000, 98765+96000, 500); // 5 ms busy at 500 MHz
+    assert(w.busyNs == 5000000 && w.cycles == 2500000);
+    w.sample(130000000, 98765+96000+192000, 300);
+    assert(w.cycles == 5500000 && w.busyNs == 15000000);
+    w.sample(140000000, 42, 500);
+    w.sample(150000000, 100, 0);
+    assert(w.invalid == 2 && w.cycles == 5500000);
+    w.sample(151000000, 100+19201, 500);
+    assert(w.cycles == 6000000 && w.busyNs == 16000000);
+}
+
 int main() {
+    testGpuWork();
     testDisplayDeadline();
     battery_test::testPoll();
     ScmiPerfLevel opp[4] = {};

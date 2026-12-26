@@ -679,6 +679,23 @@ int gGpuDcvsEvt = 0;
 volatile uint32_t gGpuBusyPct  = 0u;
 opd2515_power::GpuDcvsState gDcvs = {};
 uint32_t gDcvsSaved[3] = {};
+// One writer (the GPU worker). Publish a consistent snapshot without
+// making the serial reader access a sleeping GPU or wait for a lock.
+static opd2515_power::GpuWork gWork = {};
+static uint64_t gWorkSeq, gWorkStampUs, gWorkBusyNs, gWorkCycles, gWorkInvalid;
+
+static void sampleGpuWork(uint64_t nowAbs, uint64_t ticks) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(nowAbs, &ns);
+    gWork.sample(ns, ticks, __atomic_load_n(&gCurGpuMhz, __ATOMIC_ACQUIRE));
+    __atomic_fetch_add(&gWorkSeq, 1ULL, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gWorkStampUs, ns / 1000, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gWorkBusyNs, gWork.busyNs, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gWorkCycles, gWork.cycles, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gWorkInvalid, gWork.invalid, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&gWorkSeq, 1ULL, __ATOMIC_SEQ_CST);
+}
+
 uint64_t gDcvsLastBusyTicks = 0ULL;
 uint64_t gDcvsLastAbs       = 0ULL;
 uint32_t gDcvsLastFence     = 0u;
@@ -1863,6 +1880,7 @@ void gpuDcvsTick() {
     const uint64_t nowAbs  = mach_absolute_time();
     const uint64_t busyNow = gpuReadBusyTicks();
     uint64_t spanNs = 0ULL;
+    sampleGpuWork(nowAbs, busyNow);
     if (nowAbs > gDcvsLastAbs) absolutetime_to_nanoseconds(nowAbs - gDcvsLastAbs, &spanNs);
     const uint64_t deltaTicks = (busyNow >= gDcvsLastBusyTicks) ? (busyNow - gDcvsLastBusyTicks) : 0ULL;
     const uint64_t busyNs = (deltaTicks * 625ULL) / 12ULL; // 19.2 MHz XO clock = 52.083 ns/tick
@@ -4981,6 +4999,22 @@ static int opd2515GpuUsbconCmd(const char *line) {
             __atomic_load_n(&gDeadline.failed, __ATOMIC_RELAXED));
         return 1;
     }
+    if (strcmp(arg, "work") == 0) {
+        for (unsigned attempt = 0; attempt < 4; ++attempt) {
+            const auto seq = __atomic_load_n(&gWorkSeq, __ATOMIC_SEQ_CST);
+            if (seq & 1u) continue;
+            const auto us = __atomic_load_n(&gWorkStampUs, __ATOMIC_SEQ_CST);
+            const auto busy = __atomic_load_n(&gWorkBusyNs, __ATOMIC_SEQ_CST);
+            const auto cycles = __atomic_load_n(&gWorkCycles, __ATOMIC_SEQ_CST);
+            const auto bad = __atomic_load_n(&gWorkInvalid, __ATOMIC_SEQ_CST);
+            if (seq != __atomic_load_n(&gWorkSeq, __ATOMIC_SEQ_CST)) continue;
+            sm8845_usbcon_printf("\r\n[gpu] work us=%llu busy_ns=%llu est_cycles=%llu samples=%llu invalid=%llu\r\n",
+                                 us, busy, cycles, seq / 2, bad);
+            return 1;
+        }
+        sm8845_usbcon_printf("\r\n[gpu] work busy, retry\r\n");
+        return 1;
+    }
     if (strcmp(arg, "dcvs on") == 0) {
         __atomic_store_n(&gGpuDcvsWant, 1u, __ATOMIC_RELEASE);
         thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
@@ -5275,7 +5309,7 @@ static int opd2515GpuUsbconCmd(const char *line) {
                              __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE));
         return 1;
     }
-    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90>\r\n");
+    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu work | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90>\r\n");
     return 1;
 }
 
