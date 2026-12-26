@@ -188,7 +188,7 @@ rustup toolchain install 1.98.0 -c rust-src
 bash scripts/build_and_audit.sh --pack-and-audit-only --gpu-backend nativemetal
 ```
 
-打包时从 [NativeMetal-A829 的固定提交](https://github.com/Weverses/NativeMetal-A829/tree/9f2197324cabb64b8ae1f18028b92e6d210c0b8f) 拉取源码，在临时目录运行 `tools/build-bundle-a829`。每次都会重新编译，需要联网。脚本校验签名，在 payload 副本中加入 `GPUBundles/NMAdrenoMetal.bundle`、对应的 CDHash 和全进程路由 `agx-nmone=0 agx-nmv2=/`，再回读核对。也可去掉 `--pack-and-audit-only`，同时重编内核。
+打包时从 [NativeMetal-A829 的固定提交](https://github.com/Weverses/NativeMetal-A829/tree/d5107da6d98868925295a30f7659a622cb646d9b) 拉取源码，在临时目录运行 `tools/build-bundle-a829`。每次都会重新编译，需要联网。脚本校验签名，在 payload 副本中加入 `GPUBundles/NMAdrenoMetal.bundle`、对应的 CDHash 和全进程路由 `agx-nmone=0 agx-nmv2=/`，再回读核对。也可去掉 `--pack-and-audit-only`，同时重编内核。
 
 普通 checkout 默认输出 `out/opd2515-stage6b-nativemetal.img`；独立 worktree 的文件名同样追加 `-nativemetal`。确认审计通过、进入 **GBL Fastboot** 且 `fastboot getvar product` 为 `canoe` 后，按实际输出路径启动：
 
@@ -197,6 +197,10 @@ bash scripts/boot_macos.sh --image out/opd2515-stage6b-nativemetal.img
 ```
 
 在平板终端运行 `ioreg -rc IOAccelerator -l | grep MetalPluginName`，应看到 `NMAdrenoMetal`。试用后重启并选择原有启动项，确认恢复为 `NativeAdrenoMetal`。插件可能留在平板的 `/Library/GPUBundles`，普通镜像不选择它。请勿用试验镜像做首次初始化、导入常规运行时或升级 ESP。
+
+**验证画布同步**：首次使用本分支时请重编内核，单独重新打包不会给旧内核增加同步接口。在串口执行 `gpu surfsync on` 后再启动应用，用 `gpu surfsync` 查看绑定数和超时计数。使用 `gpu surfsync off` 后也要重新启动应用；已建立的连接保留原来的协商结果。默认关闭。静止停刷是独立选项，用 `dpu idle_refresh on` 和 `dpu idle_refresh off` 切换。
+
+**调频对照**：`gpu-idle-util=50..90` 设置非触控时的 GPU 目标利用率（默认 85），`ui-swap-boost=1` 允许连续换帧触发提频（默认关闭）。串口 `pm ui_swap_ms` 可查询动画判定间隔，默认 18 ms。`thermal ahead linear` 可切回线性温度预测，`thermal ahead 50 120 24` 恢复有界预测。两种模式沿用相同的硬件保护阈值。
 
 **已知限制**：默认 2x/4x MSAA 按单采样处理，GPU 卡死可能需要手动重启。此选项不改变调频策略；睡眠唤醒、外接屏和长期运行仍待验证。
 

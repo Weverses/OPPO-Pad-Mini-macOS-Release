@@ -13,7 +13,7 @@ from patch_bootimg_args import patch_toml_args
 from prepare_runtime_inputs import DEFAULT_UNIXNU, _codesign_cdhash, validate_gpu_addon, validate_trust_bundle
 
 SOURCE = "https://github.com/Weverses/NativeMetal-A829.git"
-REVISION = "9f2197324cabb64b8ae1f18028b92e6d210c0b8f"
+REVISION = "d5107da6d98868925295a30f7659a622cb646d9b"
 GPU = "Payloads/kernel.macho.gpuaddon"
 TRUST = "Payloads/kernel.macho.trustcache"
 CONFIG = "unixnu.toml"
