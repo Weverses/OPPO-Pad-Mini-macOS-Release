@@ -281,6 +281,7 @@ volatile uint32_t native_legacy_v_display;
 volatile uint64_t opd2515_ui_swap_abs;
 volatile uint64_t opd2515_ui_fast_swap_abs;
 extern "C" volatile uint32_t opd2515_ui_swap_mask  = 0u; // 0=decoupled (E3 verified), 1=fastSwap sets ui_until C4 mask
+extern "C" volatile uint32_t opd2515_ui_swap_ms = 18u;   // `pm ui_swap_ms`: frames closer than this are an animation
 extern "C" volatile uint32_t opd2515_ui_swap_boost = 0u; // 0=touch/HID only (E3 verified), 1=fastSwap sets CPU/GPU floors
 extern "C" volatile uint32_t opd2515_fb_idle_fps   = 0u; // 0=off (native 120Hz always, product default); 24..90=experiment-only pacing
 extern "C" volatile uint32_t opd2515_ui_vrr_en     = 0u; // 0=obey vsync-fixed, 1=expose 24..hz VRR range
@@ -334,7 +335,7 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
                 absolutetime_to_nanoseconds(nowAbs - sPrevSwapAbs, &deltaNs);
             }
             sPrevSwapAbs = nowAbs;
-            if (deltaNs > 0ULL && deltaNs <= 18ULL * NSEC_PER_MSEC) {
+            if (deltaNs > 0ULL && deltaNs <= __atomic_load_n(&opd2515_ui_swap_ms, __ATOMIC_RELAXED) * NSEC_PER_MSEC) {
                 if (sFastSwapStreak < 16u) sFastSwapStreak++;
                 if (sFastSwapStreak >= 3u) {
                     __atomic_store_n(&opd2515_ui_fast_swap_abs, nowAbs, __ATOMIC_RELEASE);

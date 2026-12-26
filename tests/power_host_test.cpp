@@ -185,6 +185,27 @@ static void testThermalProtectionAndShellGears() {
     tc.step20ms(1140, false, 324ULL);
     assert(tc.capIdx == 0u && tc.effectiveCeiling() == 0u);
 
+    // 3b. The bounded look-ahead: a frame's burst far below the limit leaves the ceiling alone, close to it only a few
+    // degrees are added, the way back takes a frame or two, and the trips stay where they are.
+    {
+        ThermalDomainCap b = {};
+        b.init(20u, 11u);
+        uint64_t t = 0ULL;
+        const auto step = [&](int32_t temp) { b.step20ms(temp, false, t += 12ULL, 800, 860, 920, kLookAheadBounded); };
+        for (int i = 0; i < 9; ++i) step(450);
+        step(660);                                  // +21 C in 100 ms at 66 C
+        assert(b.effectiveCeiling() == 20u);
+        for (int i = 0; i < 9; ++i) step(700);
+        step(790);                                  // +9 C: counts as +5 C -> 84 C, 4 of 12 degrees into the band
+        assert(b.effectiveCeiling() == 17u);
+        for (int i = 0; i < 16; ++i) step(760);     // the rise is over after 100 ms, then one level per 24 ms
+        assert(b.effectiveCeiling() == 20u);
+        step(920);
+        assert(b.effectiveCeiling() == 11u);
+        step(1120); assert(b.capIdx <= 6u);
+        step(1140); assert(b.effectiveCeiling() == 0u);
+    }
+
     // 4. Hard emergency shutdown guard: transient spikes MUST NOT trigger, sustained MUST trigger
     ThermalShutdownTracker sd = {};
     sd.init();

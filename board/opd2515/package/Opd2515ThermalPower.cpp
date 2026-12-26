@@ -104,6 +104,7 @@ extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_fast_swap_abs;
 extern volatile uint32_t opd2515_ui_swap_mask;
 extern volatile uint32_t opd2515_ui_swap_boost;
+extern volatile uint32_t opd2515_ui_swap_ms;
 extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
 extern volatile uint32_t native_legacy_swap_accepted_count;
@@ -968,6 +969,9 @@ extern "C" void opd2515_gov_unpark(void) {
     opd_wake_kick(&gGovWake);
 }
 
+// `thermal ahead RISE WITHIN CLIMB_MS` (0.1 C, 0.1 C, ms), `thermal ahead linear`: as it was
+static ThermalLookAhead gLookAhead = kLookAheadBounded;
+
 static void govBusyCore(uint64_t, int, uint64_t *) {
     opd2515_gov_unpark();
 }
@@ -1024,8 +1028,11 @@ static void govTickOnce() {
 
     if (thermOn) {
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+            const ThermalLookAhead ahead = { __atomic_load_n(&gLookAhead.maxRiseDeciC, __ATOMIC_RELAXED),
+                                             __atomic_load_n(&gLookAhead.withinDeciC, __ATOMIC_RELAXED),
+                                             __atomic_load_n(&gLookAhead.climbMs, __ATOMIC_RELAXED) };
             gGov.tcap[d].step20ms(domTemp[d], isBase100ms || profileSwitched, ms,
-                                  pol.dieSoftDeciC, pol.dieCoolDeciC, pol.dieHotDeciC);
+                                  pol.dieSoftDeciC, pol.dieCoolDeciC, pol.dieHotDeciC, ahead);
         }
         if (isBase100ms || profileSwitched) {
             const uint8_t dp = diePressureStepProfile(ts.overallMaxDeciC, gGov.diePressure, pol);
@@ -2037,6 +2044,36 @@ static int parseStage7Cmd(const char *line) {
     if (strcmp(line, "thermal gov off") == 0)    { dispatchStage7(kCmdThermalGovOff); return 1; }
     if (strcmp(line, "thermal gov status") == 0 || strcmp(line, "thermal gov") == 0) {
         dispatchStage7(kCmdThermalGovStat); return 1;
+    }
+    if (strncmp(line, "thermal ahead", 13) == 0 && (line[13] == '\0' || line[13] == ' ')) {
+        const char *p = line + 13;
+        while (*p == ' ') p++;
+        ThermalLookAhead a = gLookAhead;
+        if (strcmp(p, "linear") == 0) {
+            a = kLookAheadLinear;
+        } else if (*p >= '0' && *p <= '9') {
+            const uint32_t rise = parseU32(p), within = parseU32(p), climb = parseU32(p);
+            if (rise <= 500u && within <= 500u && climb >= 12u && climb <= 1000u) {
+                a = { static_cast<int32_t>(rise), static_cast<int32_t>(within), climb };
+            }
+        }
+        __atomic_store_n(&gLookAhead.maxRiseDeciC, a.maxRiseDeciC, __ATOMIC_RELAXED);
+        __atomic_store_n(&gLookAhead.withinDeciC, a.withinDeciC, __ATOMIC_RELAXED);
+        __atomic_store_n(&gLookAhead.climbMs, a.climbMs, __ATOMIC_RELAXED);
+        sm8845_usbcon_printf("\r\n[thermal] ahead rise=%d within=%d climb=%ums (0.1 C; linear: as before)\r\n",
+                             a.maxRiseDeciC, a.withinDeciC, a.climbMs);
+        return 1;
+    }
+    if (strncmp(line, "pm ui_swap_ms", 13) == 0 && (line[13] == '\0' || line[13] == ' ')) {
+        const char *p = line + 13;
+        while (*p == ' ') p++;
+        if (*p != '\0') {
+            const uint32_t v = parseU32(p);
+            if (v >= 10u && v <= 40u) __atomic_store_n(&opd2515_ui_swap_ms, v, __ATOMIC_RELEASE);
+        }
+        sm8845_usbcon_printf("\r\n[pm] ui_swap_ms=%u (frames this close count as an animation; 10..40)\r\n",
+                             __atomic_load_n(&opd2515_ui_swap_ms, __ATOMIC_ACQUIRE));
+        return 1;
     }
     if (strncmp(line, "thermal profile", 15) == 0 && (line[15] == '\0' || line[15] == ' ')) {
         const char *p = line + 15;

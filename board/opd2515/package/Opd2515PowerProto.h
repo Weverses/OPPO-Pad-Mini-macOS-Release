@@ -592,6 +592,18 @@ struct ThermalShutdownTracker {
     }
 };
 
+// How the look-ahead of the CPU ceiling reads a rise. The hottest point of a core follows its load within some tens of
+// milliseconds and then stays: a frame's work lifts it by 15 C and more, and drawn on in a straight line that is far
+// above anything it reaches. So the rise counts only close to the limit and only up to a few degrees, and a ceiling that
+// was not needed goes away again within a frame or two. The trips at 105 / 112 / 114 C know nothing of this.
+struct ThermalLookAhead {
+    int32_t  maxRiseDeciC;   // the most a rise adds to the present temperature
+    int32_t  withinDeciC;    // counted from this far below the soft limit
+    uint32_t climbMs;        // one level back up per this time
+};
+constexpr ThermalLookAhead kLookAheadLinear = { INT32_MAX, INT32_MAX, 100u };   // as before
+constexpr ThermalLookAhead kLookAheadBounded = { 50, 120, 24u };
+
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;
     uint32_t ceilFloorIdx;
@@ -621,7 +633,8 @@ struct ThermalDomainCap {
     void step20ms(int32_t tempDeciC, bool isBase100ms, uint64_t nowMs,
                   int32_t softDeciC = kThermalSoftDeciC,
                   int32_t coolDeciC = kThermalCoolDeciC,
-                  int32_t hotDeciC  = kThermalHotDeciC) {
+                  int32_t hotDeciC  = kThermalHotDeciC,
+                  const ThermalLookAhead &ahead = kLookAheadLinear) {
         if (tempDeciC <= kTsensInvalidDeciC) return;
 
         // 1. Hard step-trip cap (matches OPD2515 DT 105/112/114 C + profile hot/cool hysteresis)
@@ -656,7 +669,9 @@ struct ThermalDomainCap {
         histAt = static_cast<uint8_t>((histAt + 1u) % kThermalCeilTicks);
         if (histCount < kThermalCeilTicks) histCount++;
 
-        const int32_t slope = (t100 > kTsensInvalidDeciC && tempDeciC > t100) ? (tempDeciC - t100) : 0;
+        int32_t slope = (t100 > kTsensInvalidDeciC && tempDeciC > t100) ? (tempDeciC - t100) : 0;
+        if (slope > ahead.maxRiseDeciC) slope = ahead.maxRiseDeciC;
+        if (static_cast<int64_t>(tempDeciC) + ahead.withinDeciC < softDeciC) slope = 0;
         const int32_t pred  = tempDeciC + slope;
         uint32_t want = topSustainedIdx;
         if (pred <= softDeciC) {
@@ -671,8 +686,8 @@ struct ThermalDomainCap {
         }
         if (want < pceilIdx) {
             pceilIdx = want; // Immediate drop
-        } else if (want > pceilIdx && (nowMs >= lastCeilRiseMs + 100ULL)) {
-            pceilIdx++;      // Smooth climb +1 level / 100 ms
+        } else if (want > pceilIdx && (nowMs >= lastCeilRiseMs + ahead.climbMs)) {
+            pceilIdx++;      // Smooth climb, one level at a time
             lastCeilRiseMs = nowMs;
         }
     }
