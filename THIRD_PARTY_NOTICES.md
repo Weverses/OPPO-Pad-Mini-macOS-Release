@@ -268,6 +268,8 @@ source (`docs/BUILD_FROM_SOURCE.md`) or builds optional companion tools:
 - **Apple Open Source** (`libdispatch`, `libplatform`, `libpthread`) — Apache-2.0 / APSL-2.0.
 - **Apple `corecrypto`** — Apple CoreCrypto Internal Use License Agreement (non-redistributable; fetched locally only for personal verification/build).
 - **metal2vulkan** (inside `AdrenoMetal`) — dual-licensed `GPL-2.0-or-later OR LGPL-3.0-or-later`.
-- **Mesa / Freedreno Turnip** (inside `AdrenoMetal` builds) — `MIT`.
+- **Mesa / Freedreno Turnip** (inside `AdrenoMetal` and `TurnipMetal` builds) — `MIT`; see the upstream per-file licenses.
+- **[TurnipMetal](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/03aee4990260644e69be3176de9745f4fc33c84d/userland/metal)** — Copyright (c) 2026 yzddMr6 and contributors. All rights reserved. [BSD-2-Clause-Patent](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/03aee4990260644e69be3176de9745f4fc33c84d/LICENSE); the Mesa patches carry their own notices. Optional single-process and RAM desktop builds in `tools/turnipmetal/`.
+- **[LLVM 21.1.8](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.8/llvm/LICENSE.TXT)** — Apache-2.0 with LLVM exceptions, for the optional TurnipMetal compiler plug-in.
 - **gbl_root_canoe** (`https://github.com/SuperTurtleDev/gbl_root_canoe`, fork `https://github.com/GuangYiDing/gbl_root_canoe`) — `GPL-3.0-only` (full text in [`LICENSES/GPL-3.0-only.txt`](LICENSES/GPL-3.0-only.txt)).
 - **librime** (`BSD-3-Clause`) & **rime-ice** (`GPL-3.0-only`) — used only when a user locally builds the optional `tools/tablet/OPDInputMethod/` Chinese IME.

@@ -1,0 +1,42 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<script>
+// Observe a second rAF stream alongside MotionMark's own 300 callbacks.
+// Never replace its detector, alter benchmark parameters or recompute scores.
+window.addEventListener("load", () => {
+    const frames = [];
+    function observe(t) {
+        frames.push(t);
+        if (frames.length < 300) requestAnimationFrame(observe);
+    }
+    requestAnimationFrame(observe);
+    const view = () => ({
+        hz: benchmarkController.benchmarkDefaultParameters["frame-rate"],
+        w: innerWidth, h: innerHeight, dpr: devicePixelRatio, visible: document.visibilityState
+    });
+    const post = (url, data) => fetch(url, {method: "POST", body: JSON.stringify(data)});
+    const ready = setInterval(() => {
+        const button = document.getElementById("start-button");
+        if (!button || button.disabled || frames.length !== 300) return;
+        clearInterval(ready);
+        post("/viewport", {...view(), frames});
+        if (view().hz !== 60 || document.hidden) return;
+        const show = benchmarkController.showResults;
+        benchmarkController.showResults = function() {
+            show.call(this);
+            const r = benchmarkRunnerClient.results;
+            const sub = {}, samples = {};
+            for (const group of Object.values(r.results[0][Strings.json.results.tests]))
+                for (const [name, test] of Object.entries(group)) sub[name] = test[Strings.json.score];
+            for (const [name, test] of Object.entries(r.data[0].MotionMark)) {
+                const series = test[Strings.json.samples][Strings.json.controller];
+                const fields = series.fieldMap;
+                samples[name] = series.data.map(row => [row[fields[Strings.json.time]],
+                    row[fields[Strings.json.complexity]], row[fields[Strings.json.frameLength]]]);
+            }
+            post("/motion", {...view(), score: r.score, lo: r.scoreLowerBound, hi: r.scoreUpperBound,
+                version: r.version, sub, samples});
+        };
+        button.click();
+    }, 250);
+});
+</script>

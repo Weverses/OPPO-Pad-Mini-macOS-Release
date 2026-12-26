@@ -25,6 +25,10 @@ class NativeMetalTests(unittest.TestCase):
         cfg = nm.route(ENTRY + f'args = "{args}"\n')
         self.assertEqual(tomllib.loads(cfg)["entry"][0]["args"], args + " agx-nmone=0 agx-nmv2=/")
 
+    def test_refuse_turnipmetal_selector(self):
+        with self.assertRaisesRegex(ValueError, "agx-tm"):
+            nm.route(ENTRY + 'args = "agx-tm=1"')
+
     def test_ram_only(self):
         with self.assertRaises(ValueError):
             nm.route((ROOT / "board/opd2515/configs/unixnu.toml.template").read_text())

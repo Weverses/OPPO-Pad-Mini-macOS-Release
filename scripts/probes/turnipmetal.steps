@@ -1,0 +1,7 @@
+# Early RAM boot only. USB re-enumerates before the desktop becomes ready.
+# Run turnipmetal_desktop.steps on the new connection after login.
+@fail-regex panic\(cpu|(?i:\[(?:gpu|agx|boot-guard)\] .*watchdog timeout)|CORE SMMU FAULT|smmu_err=[1-9]
+@summary-regex \[wifi\] WPSS (fault|recovery):|\[opd-id\]|\[boot-ms\] root_windows_published|\[gpu\] Stage 4\.4 LIVE
+assert:\[opd-id\] .*boot=ramdisk slot=ramdisk::45
+assert:\[boot-ms\] root_windows_published::100
+assert:\[gpu\] Stage 4\.4 LIVE \(chip=0x44030a20::45

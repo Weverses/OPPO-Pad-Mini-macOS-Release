@@ -24,6 +24,8 @@ def route(config: str) -> str:
     kernels = [entry for entry in tomllib.loads(config).get("entry", []) if "args" in entry]
     if len(kernels) != 1 or kernels[0].get("path") != "Payloads/kernel.macho":
         raise ValueError("Expected one RAM kernel entry pointing to Payloads/kernel.macho")
+    if any(t.partition("=")[0] == "agx-tm" for t in kernels[0]["args"].split()):
+        raise ValueError("NativeMetal cannot be combined with agx-tm")
     updated = patch_toml_args(config, ["agx-nmone=0", "agx-nmv2=/"], [])
     args = next(entry["args"] for entry in tomllib.loads(updated)["entry"] if "args" in entry)
     size = len(args.encode("utf-8"))

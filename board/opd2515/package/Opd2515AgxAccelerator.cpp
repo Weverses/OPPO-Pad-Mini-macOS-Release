@@ -97,6 +97,9 @@ static const char kAGXBaseKext[] = "com.apple.iokit.IOGraphicsFamily";
 static const char kAGXNubName[] = "NativeAdrenoGpuPublished";
 static const char kAGXPluginName[] = "NativeAdrenoMetal";
 static const char kAGXPluginClassName[] = "NativeAdrenoMetalDevice";
+/* Published once with the accelerator. TurnipMetal must be visible to
+ * MTLCompilerService under the same name as to all of its clients. */
+static bool agx_turnip_metal;
 static const char kAGXMatchCategory[] = "IOAccelerator";
 /* Adreno740 7487f72 NativeAdrenoPublish.cpp:28-35: the process that composes the display */
 static const char kRenderServer[] = "WindowServer";
@@ -4119,6 +4122,7 @@ agx_nm_one(void)
 static int
 agx_nm_route(const char * name)
 {
+	if (agx_turnip_metal) return 0;
 	if (agx_nm_one() == 0) {
 		return agx_nmv2(name) ? 1 : 0;
 	}
@@ -4134,6 +4138,7 @@ static volatile SInt32 agx_route_nm, agx_route_am;
 static void
 agx_nm_count(int route, const char * name, const char * key)
 {
+	if (agx_turnip_metal) return;
 	SInt32 n;
 
 	if (agx_nm_one() == 0) {
@@ -4432,14 +4437,19 @@ agx_personality_add(void)
 	if (agx_personality_added) {
 		return true;
 	}
+	uint32_t tm = 0;
+	(void)PE_parse_boot_argn("agx-tm", &tm, sizeof(tm));
+	agx_turnip_metal = tm == 1;
+	const char *plugin = agx_turnip_metal ? "TurnipMetal" : kAGXPluginName;
+	const char *pluginClass = agx_turnip_metal ? "TurnipMetalDevice" : kAGXPluginClassName;
 	personality = OSDictionary::withCapacity(8);
 	if (personality != NULL &&
 	    agx_set(personality, kIOClassKey, kAGXClassName) &&
 	    agx_set(personality, kIOProviderClassKey, kAGXNubName) &&
 	    agx_set(personality, kIOMatchCategoryKey, kAGXMatchCategory) &&
 	    agx_set(personality, kCFBundleIdentifierKey, kOSKextKernelIdentifier) &&
-	    agx_set(personality, "MetalPluginName", kAGXPluginName) &&
-	    agx_set(personality, "MetalPluginClassName", kAGXPluginClassName)) {
+	    agx_set(personality, "MetalPluginName", plugin) &&
+	    agx_set(personality, "MetalPluginClassName", pluginClass)) {
 		const OSObject * objects[1] = { personality };
 		uint32_t glbundle = 0;
 
@@ -4462,8 +4472,8 @@ agx_personality_add(void)
 	OSSafeReleaseNULL(array);
 	OSSafeReleaseNULL(personality);
 	agx_personality_added = ok;
-	IOLog("agx: personality %s on %s (%s; %s / %s): %s\n", kAGXClassName, kAGXNubName, kAGXMatchCategory, kAGXPluginName,
-	    kAGXPluginClassName, ok ? "added" : "NOT ADDED");
+	IOLog("agx: personality %s on %s (%s; %s / %s): %s\n", kAGXClassName, kAGXNubName, kAGXMatchCategory, plugin,
+	    pluginClass, ok ? "added" : "NOT ADDED");
 	return ok;
 }
 

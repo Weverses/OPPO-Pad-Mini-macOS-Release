@@ -11,7 +11,8 @@
 #   bash scripts/build_and_audit.sh --no-fast-gate-c     # skip pre-compile Gate C fast-fail (still runs full audit at [3/3])
 #   bash scripts/build_and_audit.sh --skip-gate-c        # skip Gate C in [3/3] audit (used when Gate C already passed)
 #   bash scripts/build_and_audit.sh --skip-companion-sync # skip automatic stale companion kit repack check
-#   bash scripts/build_and_audit.sh --gpu-backend nativemetal  # experimental A829 RAM image; default: turnip
+#   bash scripts/build_and_audit.sh --gpu-backend turnipmetal  # prebuilt TurnipMetal, RAM only; default: turnip
+#   bash scripts/build_and_audit.sh --gpu-backend nativemetal  # experimental A829 RAM image
 #   bash scripts/build_and_audit.sh --output out/foo.img
 set -euo pipefail
 
@@ -41,12 +42,12 @@ while [[ $# -gt 0 ]]; do
     --skip-companion-sync) SKIP_COMPANION_SYNC=1; shift ;;
     --gpu-backend)
       case "${2:-}" in
-        turnip|nativemetal) GPU_BACKEND="$2"; shift 2 ;;
-        *) echo "ERROR: --gpu-backend expects turnip or nativemetal" >&2; exit 2 ;;
+        turnip|turnipmetal|nativemetal) GPU_BACKEND="$2"; shift 2 ;;
+        *) echo "ERROR: --gpu-backend expects turnip, turnipmetal or nativemetal" >&2; exit 2 ;;
       esac ;;
     --output)              OUTPUT_IMG="$2"; OUTPUT_IMG_EXPLICIT=1; shift 2 ;;
     -h|--help)
-      sed -n '2,15p' "$0"
+      sed -n '2,16p' "$0"
       exit 0
       ;;
     *)
@@ -62,8 +63,8 @@ if [[ "$MODE_COUNT" -gt 1 ]]; then
   exit 2
 fi
 
-if [[ "$GPU_BACKEND" == nativemetal && ( "$BUILD_ONLY" -eq 1 || "$AUDIT_ONLY" -eq 1 ) ]]; then
-  echo "ERROR: --gpu-backend nativemetal requires packing a RAM image" >&2
+if [[ "$GPU_BACKEND" != turnip && ( "$BUILD_ONLY" -eq 1 || "$AUDIT_ONLY" -eq 1 ) ]]; then
+  echo "ERROR: --gpu-backend $GPU_BACKEND requires packing a RAM image" >&2
   exit 2
 fi
 
@@ -76,8 +77,8 @@ if [[ -f "$ROOT/scripts/setup_worktree.sh" ]]; then
   fi
 fi
 
-if [[ "$GPU_BACKEND" == nativemetal && "$OUTPUT_IMG_EXPLICIT" -eq 0 ]]; then
-  OUTPUT_IMG="${OUTPUT_IMG%.img}-nativemetal.img"
+if [[ "$GPU_BACKEND" != turnip && "$OUTPUT_IMG_EXPLICIT" -eq 0 ]]; then
+  OUTPUT_IMG="${OUTPUT_IMG%.img}-$GPU_BACKEND.img"
 fi
 
 # Serialize concurrent builds targeting the same work/UniXNU tree WITHOUT holding the tablet device lease.

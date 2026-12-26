@@ -76,6 +76,7 @@ CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
 CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 AGX_SURFACE_SYNC_HOST_TEST_CPP = ROOT / "tests/agx_surface_sync_host_test.cpp"
+TURNIPMETAL_ABI_HOST_TEST_CPP = ROOT / "tests/turnipmetal_abi_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
 TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
@@ -727,6 +728,7 @@ def gate_c_host_unit_test(
         ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
         ("agx_surface_sync_host_test", AGX_SURFACE_SYNC_HOST_TEST_CPP),
+        ("turnipmetal_abi_host_test", TURNIPMETAL_ABI_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
         ("tfa9866_host_test", TFA9866_HOST_TEST_CPP),
         ("power_thermal_sim_host_test", POWER_THERMAL_SIM_HOST_TEST_CPP),
@@ -904,6 +906,29 @@ def gate_c_host_unit_test(
             if use_cache:
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
+
+    def _run_turnipmetal_adapter():
+        # Compiles the adapter against the pinned driver; the script leaves with 77 where build.py has not run.
+        label = "turnipmetal_adapter_host_test"
+        test = ROOT / "tests/turnipmetal_adapter_host_test.cpp"
+        script = test.with_suffix(".sh")
+        modes = ["address,undefined", "thread"]
+        deps = [*_collect_local_includes([test], [ROOT / "tools/turnipmetal"]), script, ROOT / "tools/turnipmetal/build.py"]
+        key = _compute_cache_key(label, deps, modes)
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        for mode in modes:
+            r = subprocess.run(["bash", str(script), mode], capture_output=True, text=True)
+            if r.returncode == 77:
+                return label, "SKIP", f"SKIP: {label} ({r.stderr.strip()})", False
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}, {mode}): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+        out = f"PASS {label} ({'; '.join(modes)})"
+        if use_cache:
+            _write_gate_c_cache(label, key, out)
+        return label, "PASS", out, False
 
     def _run_golden():
         label = "ipados27_golden"
@@ -1086,6 +1111,9 @@ def gate_c_host_unit_test(
     if run_macos and (ROOT / "tests/kbd_rime_host_test.mm").is_file() and (ROOT / "tools/tablet/OPDInputMethod/OPDRimeBridge.mm").is_file():
         jobs.append(_run_rime)
 
+    if run_macos:
+        jobs.append(_run_turnipmetal_adapter)
+
     unlock_mock_mm = ROOT / "tests/unlock_mock_hid_host_test.mm"
     if run_macos and unlock_mock_mm.is_file() and (UNLOCK_DIR / "OPDUnlockSystem.h").is_file():
         def _run_unlock_mock():
@@ -1223,6 +1251,11 @@ def gate_c_host_unit_test(
     all_probe_suites = sorted((ROOT / "scripts/probes/suites").glob("*.suite"))
 
     for py_label, test_rel, watched_rels in (
+        ("test_turnipmetal", "tests/test_turnipmetal.py", [
+            "scripts/turnipmetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
+            "scripts/prepare_runtime_inputs.py", "scripts/build_and_audit.sh",
+            "board/opd2515/board.toml", "board/opd2515/configs/unixnu.toml.template",
+        ]),
         ("test_nativemetal", "tests/test_nativemetal.py", [
             "scripts/nativemetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
             "scripts/prepare_runtime_inputs.py", "scripts/build_and_audit.sh",

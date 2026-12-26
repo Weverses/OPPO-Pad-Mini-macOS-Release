@@ -1,0 +1,8 @@
+# Check the actual screen separately: the compositor can flip an empty frame.
+@fail-regex panic\(cpu|(?i:\[(?:gpu|agx|boot-guard)\] .*watchdog timeout)|CORE SMMU FAULT|smmu_err=[1-9]
+@summary-regex \[wifi\] WPSS (fault|recovery):|\[gpu\] up=|\[sys\] snap:|\[fb\] direct:|\[agx\] (WindowServer|Safari|com.apple.WebKit|END)
+exec:gpu status::\[gpu\] up=1 chip=0x44030a20 .*lost=0 back=0::10
+exec:gpu agx::\[agx\] WindowServer\([0-9]+\): .*subs=[1-9]::10
+assert:\[agx\] END::2
+exec:fb stats::\[fb\] direct:.*f8ms=::10
+exec:sys snap::\[sys\] snap:.*smmu_err=0::10

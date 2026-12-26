@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -64,6 +65,13 @@ def clone_or_copy(src: Path, dst: Path) -> None:
         shutil.copyfile(src, dst)
 
 
+def check_gpu_selectors(config: str) -> None:
+    for entry in tomllib.loads(config).get("entry", []):
+        keys = {token.partition("=")[0] for token in entry.get("args", "").split()}
+        if {"agx-tm", "agx-nmv2"} <= keys:
+            raise ValueError("Mixed GPU selectors: agx-tm and agx-nmv2")
+
+
 def inject_darwinboot(payload_src: Path, payload_out: Path, darwinboot_efi: Path) -> None:
     clone_or_copy(payload_src, payload_out)
     # Create ::/EFI/UniXNU/Drivers if absent (ignore already-exists error)
@@ -75,6 +83,7 @@ def inject_darwinboot(payload_src: Path, payload_out: Path, darwinboot_efi: Path
         tmp_toml = Path(tmp) / "unixnu.toml"
         run_mtools(["mcopy", "-i", str(payload_out), "::/EFI/UniXNU/unixnu.toml", str(tmp_toml)])
         text = tmp_toml.read_text(encoding="utf-8")
+        check_gpu_selectors(text)
         if 'Drivers/DarwinBoot.efi' not in text:
             driver_block = '\n[[driver]]\npath = "Drivers/DarwinBoot.efi"\nconnect = false\n'
             # Insert before the first [[entry]] so it stays at root config scope
@@ -189,7 +198,7 @@ def main() -> None:
     ap.add_argument("--payload", type=Path, required=True)
     ap.add_argument("--darwinboot-efi", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
-    ap.add_argument("--gpu-backend", choices=("turnip", "nativemetal"), default="turnip")
+    ap.add_argument("--gpu-backend", choices=("turnip", "turnipmetal", "nativemetal"), default="turnip")
     ap.add_argument("--patched-payload", type=Path, default=None,
                     help="Keep patched payload at this path (default: use temporary clone on same volume)")
     ap.add_argument("--base", type=lambda s: int(s, 0), default=0x10000000)
@@ -209,6 +218,9 @@ def main() -> None:
         inject_darwinboot(args.payload, patched, args.darwinboot_efi)
         if args.gpu_backend == "nativemetal":
             from nativemetal import inject
+            inject(patched)
+        elif args.gpu_backend == "turnipmetal":
+            from turnipmetal import inject
             inject(patched)
         pack_and_verify(args.unixnu_efi, patched, args.output,
                         args.base, args.kernel_offset, args.ramdisk_offset, args.tags_offset, args.cmdline)
