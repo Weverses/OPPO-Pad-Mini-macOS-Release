@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: APSL-2.0
+# OPD2515: 45 minutes of use took 92 million zero-fill faults, 81 % of all, 0.8 us each on 4 KiB pages; a Mac takes one per 16 KiB.
+# QuartzCore allocates a slab per batch of drawing and WebKit's GPU process took 94,000 of them a second in MotionMark.
+# No upstream has this. Off at boot (vm.zero_fill_around=0); 16384 or 65536 live, or zero_fill_around=... as a boot argument.
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index d515652..4c4b06b 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -750,6 +750,12 @@ log_stack_execution_failure(addr64_t vaddr, vm_prot_t prot)
+  * 3+	- unthrottled logging of all unnesting events
+  */
+ int shared_region_unnest_logging = 1;
++extern unsigned int vm_zero_fill_around;
++extern uint64_t vm_zero_fill_around_faults, vm_zero_fill_around_pages;
++SYSCTL_UINT(_vm, OID_AUTO, zero_fill_around, CTLFLAG_RW | CTLFLAG_LOCKED, &vm_zero_fill_around, 0,
++    "Bytes of new memory one write fault may fill: 0, 16384, 32768 or 65536");
++SYSCTL_QUAD(_vm, OID_AUTO, zero_fill_around_faults, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_zero_fill_around_faults, "Faults that filled more than their page");
++SYSCTL_QUAD(_vm, OID_AUTO, zero_fill_around_pages, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_zero_fill_around_pages, "Pages filled beyond the one that faulted");
+ static uint64_t shared_region_unnest_events, shared_region_unnest_unexpected;
+ extern uint64_t shared_region_auth_remaps, shared_region_common_auth_mappings;
+ SYSCTL_QUAD(_vm, OID_AUTO, shared_region_unnest_events, CTLFLAG_RD | CTLFLAG_LOCKED,
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index d1e0819..c92ea8e 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -5001,6 +5001,99 @@ protection_failure:
+ 	return KERN_SUCCESS;
+ }
+ 
++/*
++ * One fault for a block of new anonymous memory. A Mac takes one for 16 KiB, this kernel one for each of its 4 KiB pages, and
++ * programs are written for the former: QuartzCore fills a freshly allocated slab per batch of drawing, WebKit's GPU process took
++ * 94,000 zero-fill faults a second in MotionMark, 0.8 us each.
++ *
++ * The write to vaddr was just answered with a new page. Its neighbours in the 16 KiB block that have no contents yet get theirs
++ * now, as if they had been written too. Where the page before the block is in use already the memory is being filled in order, and
++ * the block reaches to the end of the vm.zero_fill_around bytes it is in (at most 64 KiB). 0 turns it off.
++ *
++ * object is exclusively locked, the top and only object of the entry. Nothing here waits, and a page that cannot be had, or cannot
++ * be entered, is left to a fault of its own.
++ */
++#define VM_ZERO_FILL_BLOCK      (16ULL * 1024)
++#define VM_ZERO_FILL_AROUND_MAX (64ULL * 1024)
++TUNABLE_WRITEABLE(unsigned int, vm_zero_fill_around, "zero_fill_around", 0);
++uint64_t vm_zero_fill_around_faults, vm_zero_fill_around_pages;
++
++static void
++vm_fault_zero_fill_around(
++	vm_object_t             object,
++	pmap_t                  pmap,
++	vm_map_offset_t         vaddr,
++	vm_object_offset_t      offset,
++	vm_prot_t               prot,
++	vm_prot_t               caller_prot,
++	vm_object_fault_info_t  fault_info,
++	vm_grab_options_t       grab_options)
++{
++	const vm_map_offset_t most = os_atomic_load(&vm_zero_fill_around, relaxed);
++	vm_map_offset_t start = vaddr & ~(VM_ZERO_FILL_BLOCK - 1);
++	vm_map_offset_t end = start + VM_ZERO_FILL_BLOCK;
++	uint32_t filled = 0;
++
++	if (most < VM_ZERO_FILL_BLOCK || most > VM_ZERO_FILL_AROUND_MAX || (most & (most - 1)) != 0) {
++		return;
++	}
++	if (most > VM_ZERO_FILL_BLOCK) {
++		const vm_map_offset_t back = vaddr - start + PAGE_SIZE;
++
++		if (offset >= fault_info->lo_offset + back && vm_page_lookup(object, offset - back) != VM_PAGE_NULL) {
++			end = (start & ~(most - 1)) + most;
++		}
++	}
++	for (vm_map_offset_t va = start; va < end; va += PAGE_SIZE) {
++		/* (offsets are compared as distances: the entry may begin inside the block) */
++		const vm_object_offset_t there = offset + (va - vaddr);
++		int             type_of_fault = DBG_ZERO_FILL_FAULT;
++		uint8_t         lock_type = OBJECT_LOCK_EXCLUSIVE;
++		bool            need_sync = false, need_sleep = false, need_retry = false;
++		vm_prot_t       page_prot = prot;
++		kern_return_t   kr;
++		vm_page_t       m;
++
++		if (va == vaddr ||
++		    (va < vaddr && vaddr - va > offset - fault_info->lo_offset) ||
++		    (va > vaddr && va - vaddr >= fault_info->hi_offset - offset)) {
++			continue;
++		}
++		if (vm_page_lookup(object, there) != VM_PAGE_NULL ||
++		    (object->pager_created &&
++		    vm_object_compressor_pager_state_get(object, there) != VM_EXTERNAL_STATE_ABSENT)) {
++			continue;
++		}
++		m = vm_page_grab_options(grab_options | VM_PAGE_GRAB_ZERO_FILL | VM_PAGE_GRAB_NOPAGEWAIT);
++		if (m == VM_PAGE_NULL) {
++			break;
++		}
++		vm_page_insert_internal(m, object, there, VM_KERN_MEMORY_NONE, VMPI_NONE, NULL);
++		vm_fault_cs_clear(m);
++		m->vmp_pmapped = TRUE;
++		kr = vm_fault_enter_prepare(m, pmap, va, &page_prot, caller_prot, PAGE_SIZE, 0, caller_prot, fault_info,
++		    &type_of_fault, &need_sync, &need_sleep);
++		if (kr == KERN_SUCCESS) {
++			if (need_sync) {
++				pmap_sync_page_data_phys(VM_PAGE_GET_PHYS_PAGE(m));
++			}
++			kr = vm_fault_pmap_enter_with_object_lock(object, pmap, va, PAGE_SIZE, 0, m, &page_prot, caller_prot,
++			    caller_prot, false, fault_info->pmap_options, &need_retry, &lock_type);
++		}
++		vm_fault_enqueue_throttled(object, m);
++		vm_fault_enqueue_page(object, m, false, false, VM_KERN_MEMORY_NONE, fault_info->no_cache, &type_of_fault, kr);
++		vm_page_wakeup_done(object, m);
++		if (kr != KERN_SUCCESS || need_retry) {
++			break;
++		}
++		filled++;
++	}
++	if (filled != 0) {
++		os_atomic_inc(&vm_zero_fill_around_faults, relaxed);
++		os_atomic_add(&vm_zero_fill_around_pages, filled, relaxed);
++	}
++}
++
+ kern_return_t
+ vm_fault_internal(
+ 	vm_map_t           map,
+@@ -6627,6 +6720,23 @@ zero_fill_cleanup:
+ 					}
+ 					vm_page_unlock_queues();
+ 				}
++				if (os_atomic_load(&vm_zero_fill_around, relaxed) != 0 &&
++				    kr == KERN_SUCCESS && !need_retry && type_of_fault == DBG_ZERO_FILL_FAULT &&
++				    (caller_prot & VM_PROT_WRITE) && (prot & VM_PROT_WRITE) && !(prot & VM_PROT_EXECUTE) &&
++				    caller_pmap == PMAP_NULL && pmap != kernel_pmap && map == original_map && real_map == original_map &&
++				    !wired && !fault_info->fi_change_wiring && !rtfault && !resilient_media_retry && !map->no_zero_fill &&
++				    fault_page_size == PAGE_SIZE && !fault_info->fi_used_for_tpro &&
++				    object->shadow == VM_OBJECT_NULL && object->vo_copy == VM_OBJECT_NULL &&
++				    object->purgable == VM_PURGABLE_DENY && !object->phys_contiguous && !object->private &&
++				    vm_page_free_count > 2 * vm_page_free_target) {
++					/* m's own insertion first: the others go into the same table */
++#if MACH_ASSERT
++					object->delayed_page_insert = false;
++#endif /* MACH_ASSERT */
++					vm_page_hash_insert(m, object, m->vmp_offset);
++					vm_fault_zero_fill_around(object, pmap, vaddr, vm_object_trunc_page(offset), prot, caller_prot,
++					    fault_info, grab_options);
++				}
+ 				vm_fault_complete(
+ 					object,
+ 					m_object,

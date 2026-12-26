@@ -96,7 +96,7 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         self.assertIn("SYSCTL_INT(_kern, OID_AUTO, wi_auto_join,", auto_join)
         self.assertIn("!os_atomic_load(&wi_auto_join, relaxed)", auto_join)
         for patch in XNU_DIR.glob("*.patch"):
-            if 87 <= int(patch.name[:4]) <= 97:
+            if 87 <= int(patch.name[:4]) <= 98:
                 self.assertNotRegex(patch.read_text(), r"(?m)^[+-]# +VM_BASE +=")
 
     def test_work_interval_27_3_contract(self) -> None:
@@ -222,6 +222,102 @@ int main(void) {
         self.assertIn("shared_si->si_shared_region = NULL;", vm)
         self.assertIn("vm_object_reference(shared_si->si_slide_object);", vm)
         self.assertIn("si->si_ptrauth ? ml_default_jop_pid() : 0", vm)
+
+    def test_zero_fill_around(self) -> None:
+        # The routine itself on an object of 64 pages: which neighbours get a page, whatever the entry, the pager and the free list say.
+        vm = _patch_lines("0098", "osfmk/vm/vm_fault.c")
+        self.assertIn('TUNABLE_WRITEABLE(unsigned int, vm_zero_fill_around, "zero_fill_around", 0)', vm)
+        for guard in ("caller_pmap == PMAP_NULL", "pmap != kernel_pmap", "!(prot & VM_PROT_EXECUTE)", "object->vo_copy == VM_OBJECT_NULL",
+                      "object->shadow == VM_OBJECT_NULL", "vm_page_free_count > 2 * vm_page_free_target", "!wired"):
+            self.assertIn(guard, vm)
+        self.assertLess(vm.index("vm_page_hash_insert(m, object, m->vmp_offset);"), vm.index("vm_fault_zero_fill_around(object, pmap, vaddr"))
+        routine = vm[vm.index("#define VM_ZERO_FILL_BLOCK"):]
+        routine = routine[:routine.index("\n}\n", routine.index("static void\nvm_fault_zero_fill_around(")) + 3]
+        shim = """
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#define PAGE_SIZE 4096ull
+#define TRUE 1
+#define TUNABLE_WRITEABLE(type, name, arg, value) static type name = value
+#define os_atomic_load(p, o) (*(p))
+#define os_atomic_inc(p, o) (++*(p))
+#define os_atomic_add(p, v, o) (*(p) += (v))
+typedef uint64_t vm_map_offset_t, vm_object_offset_t;
+typedef int vm_prot_t, kern_return_t, vm_grab_options_t;
+typedef void *pmap_t;
+enum { KERN_SUCCESS, KERN_RESOURCE_SHORTAGE, DBG_ZERO_FILL_FAULT, OBJECT_LOCK_EXCLUSIVE, VM_KERN_MEMORY_NONE, VMPI_NONE,
+       VM_EXTERNAL_STATE_ABSENT, VM_EXTERNAL_STATE_EXISTS, VM_PAGE_GRAB_NOPAGEWAIT = 32, VM_PAGE_GRAB_ZERO_FILL = 64 };
+typedef struct page { bool vmp_pmapped, busy, mapped, queued, cs; int at; } *vm_page_t;
+#define VM_PAGE_NULL NULL
+#define VM_PAGE_GET_PHYS_PAGE(m) 0
+#define pmap_sync_page_data_phys(p) assert(!"no data to synchronize")
+typedef struct object { bool pager_created; struct page *page[64]; bool compressed[64]; } *vm_object_t;
+typedef struct info { vm_object_offset_t lo_offset, hi_offset; int pmap_options; bool no_cache; } *vm_object_fault_info_t;
+static struct page pool[256];
+static int taken, free_pages, enter_fails_at;
+static vm_map_offset_t base;                    /* the address of the object's first page */
+static vm_page_t vm_page_lookup(vm_object_t o, vm_object_offset_t at) { assert(at % PAGE_SIZE == 0 && at / PAGE_SIZE < 64); return o->page[at / PAGE_SIZE]; }
+static int vm_object_compressor_pager_state_get(vm_object_t o, vm_object_offset_t at) { assert(o->pager_created && at / PAGE_SIZE < 64); return o->compressed[at / PAGE_SIZE] ? VM_EXTERNAL_STATE_EXISTS : VM_EXTERNAL_STATE_ABSENT; }
+static vm_page_t vm_page_grab_options(int options) { assert(options == (1 | VM_PAGE_GRAB_ZERO_FILL | VM_PAGE_GRAB_NOPAGEWAIT)); if (!free_pages) return NULL; --free_pages; vm_page_t m = &pool[taken++]; *m = (struct page){.busy = true}; return m; }
+static void vm_page_insert_internal(vm_page_t m, vm_object_t o, vm_object_offset_t at, int tag, int flags, void *x) { (void)tag; (void)flags; (void)x; assert(!vm_page_lookup(o, at) && m->busy); o->page[at / PAGE_SIZE] = m; m->at = (int)(at / PAGE_SIZE); }
+static void vm_fault_cs_clear(vm_page_t m) { m->cs = true; }
+static kern_return_t vm_fault_enter_prepare(vm_page_t m, pmap_t p, vm_map_offset_t va, vm_prot_t *prot, vm_prot_t c, uint64_t size, uint64_t phys, vm_prot_t f, vm_object_fault_info_t i, int *type, bool *sync, bool *sleep)
+{ (void)p; (void)sync; (void)sleep; (void)i; assert(m->cs && m->vmp_pmapped && *prot == 3 && c == 2 && f == 2 && size == PAGE_SIZE && !phys && *type == DBG_ZERO_FILL_FAULT && va == base + m->at * PAGE_SIZE); return KERN_SUCCESS; }
+static kern_return_t vm_fault_pmap_enter_with_object_lock(vm_object_t o, pmap_t p, vm_map_offset_t va, uint64_t size, uint64_t phys, vm_page_t m, vm_prot_t *prot, vm_prot_t c, vm_prot_t f, bool wired, int options, bool *retry, uint8_t *lock)
+{ (void)p; (void)size; (void)phys; (void)prot; (void)c; (void)f; assert(!wired && options == 7 && *lock == OBJECT_LOCK_EXCLUSIVE && o->page[m->at] == m && va == base + m->at * PAGE_SIZE); if (m->at == enter_fails_at) { *retry = true; return KERN_RESOURCE_SHORTAGE; } m->mapped = true; return KERN_SUCCESS; }
+static void vm_fault_enqueue_throttled(vm_object_t o, vm_page_t m) { (void)o; (void)m; }
+static void vm_fault_enqueue_page(vm_object_t o, vm_page_t m, bool wired, bool change, int tag, bool nc, int *type, kern_return_t kr) { (void)o; (void)tag; (void)nc; (void)type; assert(!wired && !change && m->mapped == (kr == KERN_SUCCESS)); m->queued = true; }
+static void vm_page_wakeup_done(vm_object_t o, vm_page_t m) { (void)o; assert(m->busy && m->queued); m->busy = false; }
+"""
+        scenario = """
+static struct page faulted;
+/* a write to `page` of an object mapped at page `skew` of a 64 KiB block; the pages in use afterwards */
+static uint64_t run(int skew, int page, int lo, int hi, uint64_t present, uint64_t compressed, unsigned bytes)
+{
+    struct object o = {.pager_created = compressed != 0};
+    struct info info = {.lo_offset = lo * PAGE_SIZE, .hi_offset = hi * PAGE_SIZE, .pmap_options = 7};
+    static struct page old;
+    uint64_t filled = 0;
+    taken = 0;
+    base = 0x100000000ull + skew * PAGE_SIZE;
+    for (int i = 0; i < 64; ++i) { if (present >> i & 1) o.page[i] = &old; o.compressed[i] = compressed >> i & 1; }
+    o.page[page] = &faulted;
+    vm_zero_fill_around = bytes;
+    vm_fault_zero_fill_around(&o, 0, base + page * PAGE_SIZE, page * PAGE_SIZE, 3, 2, &info, 1);
+    for (int i = 0; i < 64; ++i) if (o.page[i] && o.page[i] != &old && o.page[i] != &faulted) { assert(!o.page[i]->busy && o.page[i]->queued); filled |= o.page[i]->mapped ? 1ull << i : 0; }
+    return filled;
+}
+int main(void)
+{
+    enum { K16 = 16384, K64 = 65536 };
+    free_pages = 200; enter_fails_at = -1;
+    assert(run(0, 0, 0, 64, 0, 0, K16) == 0xe && run(0, 1, 0, 64, 0, 0, K16) == 0xd && run(0, 7, 0, 64, 0, 0, K16) == 0x70);
+    assert(vm_zero_fill_around_faults == 3 && vm_zero_fill_around_pages == 9);
+    /* the block is one of addresses, not of the object's offsets */
+    assert(run(3, 0, 0, 64, 0, 0, K16) == 0 && run(3, 1, 0, 64, 0, 0, K16) == 0x1c && run(1, 0, 0, 64, 0, 0, K16) == 0x6);
+    /* the entry begins or ends inside the block, and covers a part of the object only */
+    assert(run(0, 6, 6, 64, 0, 0, K16) == 0x80 && run(0, 5, 5, 7, 0, 0, K16) == 0x40 && run(0, 4, 4, 5, 0, 0, K16) == 0 && run(0, 62, 0, 63, 0, 0, K16) == (3ull << 60));
+    /* pages in use or in the compressor keep what they have */
+    assert(run(0, 0, 0, 64, 0x4, 0, K16) == 0xa && run(0, 0, 0, 64, 0, 0x2, K16) == 0xc && run(0, 0, 0, 64, 0xe, 0, K16) == 0);
+    /* in order: on to the end of the 64 KiB; never back before the block, never past the entry */
+    assert(run(0, 4, 0, 64, 0xf, 0, K64) == 0xffe0 && run(0, 4, 0, 64, 0xf, 0, K16) == 0xe0 && run(0, 4, 0, 64, 0x7, 0, K64) == 0xe0);
+    assert(run(0, 16, 0, 64, 0x8000, 0, K64) == 0xfffe0000 && run(0, 13, 0, 64, 0x800, 0, K64) == 0xd000 && run(0, 4, 0, 10, 0xf, 0, K64) == 0x3e0);
+    assert(run(0, 4, 4, 64, 0xf, 0, K64) == 0xe0 && run(0, 0, 0, 64, 0, 0, K64) == 0xe);       /* what is before the entry says nothing */
+    assert(run(0, 4, 0, 64, 0xf, 0, 32768) == 0xe0 && run(0, 8, 0, 64, 0x80, 0, 32768) == 0xfe00);
+    /* no page to be had: the rest is left to later faults */
+    free_pages = 1; assert(run(0, 0, 0, 64, 0, 0, K16) == 0x2 && taken == 1);
+    free_pages = 0; assert(run(0, 0, 0, 64, 0, 0, K16) == 0 && taken == 0);
+    /* a page that cannot be entered stays in the object, unmapped and not busy */
+    free_pages = 200; enter_fails_at = 2; assert(run(0, 0, 0, 64, 0, 0, K16) == 0x2 && taken == 2); enter_fails_at = -1;
+    for (unsigned bad : (unsigned[]){0}) (void)bad;
+    return 0;
+}
+"""
+        scenario = scenario.replace("    for (unsigned bad : (unsigned[]){0}) (void)bad;\n",
+                                    "    { unsigned bad[] = {0, 1, 4096, 8192, 20000, 131072}; for (int i = 0; i < 6; ++i) assert(run(0, 0, 0, 64, 0, 0, bad[i]) == 0 && taken == 0); }\n")
+        self._run_kernel_c(shim + routine + scenario)
 
     def test_contiguous_failure_accounting(self) -> None:
         # cpm_allocate(wire=FALSE) charges both counters for each gobbled page;
