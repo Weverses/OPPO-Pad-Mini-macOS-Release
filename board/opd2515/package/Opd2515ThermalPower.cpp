@@ -2620,8 +2620,8 @@ extern "C" void opd2515_thermal_power_init(void) {
 
     opd2515_running_timer_hook = govBusyCore;
     opd2515_ws_frames = &native_legacy_swap_accepted_count;
-    uint32_t quiet = 0u; // off unless asked for: `opd-quiet=0x17ff` at boot or `pm quiet on` later
-    if (PE_parse_boot_argn("opd-quiet", &quiet, sizeof(quiet))) opd2515_quiet_mask = quiet & OPD_QUIET_ALL;
+    uint32_t quiet = 0u; // off unless asked for: `opd-quiet-mask=0x17ff` at boot or `pm quiet on` later
+    if (PE_parse_boot_argn("opd-quiet-mask", &quiet, sizeof(quiet))) opd2515_quiet_mask = quiet & OPD_QUIET_ALL;
     quietReset();
 
     uint32_t s7 = 0u, rel = 0u;

@@ -75,7 +75,7 @@ class UniXnuKernelPatchTests(unittest.TestCase):
 
     def test_quiet_idle_window_edges(self) -> None:
         # Compile the actual added cpu.c block, with a nanosecond clock and no hardware.
-        patch = (XNU_DIR / "0043-opd2515-quiet-idle.patch").read_text()
+        patch = (XNU_DIR / "0083-opd2515-quiet-idle.patch").read_text()
         cpu = patch.split("+++ b/osfmk/arm64/cpu.c\n", 1)[1].split("diff --git ", 1)[0]
         added = "\n".join(line[1:] for line in cpu.splitlines() if line.startswith("+"))
         block = added[added.index("static const uint32_t opd_gap_cpus"):added.index("void opd2515_psci_idle_wfi(")]
