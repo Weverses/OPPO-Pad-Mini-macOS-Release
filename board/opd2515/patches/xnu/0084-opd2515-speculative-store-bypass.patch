@@ -1,0 +1,75 @@
+# OPD2515: let loads pass older stores speculatively (PSTATE.SSBS = 1), in user threads and in the kernel.
+# The BCM2837 target predates the bit, so every thread ran with SSBS = 0, which forbids it: each load then waits until
+# the addresses of all older stores are known. macOS sets the bit on every Mac that has it (HAS_ARM_FEAT_SSBS2 in
+# H13/H14/H15.h), and so does Android; a program can still clear it for itself (MSR SSBS, #0). The SM8845P reports
+# FEAT_SSBS2. JavaScriptCore on the tablet: string building 3.8 -> 2.0 ms, object code 12.6 -> 8.2 ms.
+# OnePlus Pad 2 Pro macOS made the same change for user threads in 0.11.0 (its #284).
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index d9e1fa4..7fc8a4b 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -31,6 +31,7 @@
+ #if defined(__arm64e__)
+ #define HAS_APPLE_PAC             1
+ #define HAS_NATIVE_PAC            1
++#define HAS_ARM_FEAT_SSBS2        1 /* PSTATE.SSBS with MRS/MSR; set = loads may pass older stores */
+ #endif
+ 
+ #ifndef ASSEMBLER
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 98bccd7..02d19f7 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -726,9 +726,14 @@
+ 
+ #if __ARM_ARCH_8_5__
+ #define SCTLR_EIS_DEFAULT         (0)
+-#define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
+ #else
+ #define SCTLR_EIS_DEFAULT         (SCTLR_EIS)
++#endif
++
++/* The value PSTATE.SSBS takes on an exception to EL1. */
++#if __ARM_ARCH_8_5__ || HAS_ARM_FEAT_SSBS2
++#define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
++#else
+ #define SCTLR_DSSBS_DEFAULT       (0)
+ #endif
+ 
+diff --git a/osfmk/arm64/cswitch.s b/osfmk/arm64/cswitch.s
+index a191eb3..d7fd2be 100644
+--- a/osfmk/arm64/cswitch.s
++++ b/osfmk/arm64/cswitch.s
+@@ -64,7 +64,7 @@
+ 	ldrh	w$1, [x$1, EXT(gARM_FEAT_SSBS)@pageoff]
+ 	cbz		x$1, 1f
+ #endif
+-	mrs		x$1, SSBS
++	mrs		x$1, S3_3_C4_C2_6		// SSBS, by number: the target architecture may be older
+ 	lsr     x$1, x$1, #0 + PSR64_SSBS_SHIFT_64
+ 	strb	w$1, [$0, SS64_KERNEL_SSBS]
+ 1:
+@@ -133,7 +133,7 @@
+ #endif // APPLEVIRTUALPLATFORM
+ 	ldrb	w$1, [$0, SS64_KERNEL_SSBS]
+ 	lsl     x$1, x$1, #0 + PSR64_SSBS_SHIFT_64
+-	msr		SSBS, x$1
++	msr		S3_3_C4_C2_6, x$1		// SSBS
+ 1:
+ #endif // HAS_ARM_FEAT_SSBS2
+ #if HAS_MTE
+diff --git a/osfmk/arm64/pcb.c b/osfmk/arm64/pcb.c
+index 4538d50..eebebbb 100644
+--- a/osfmk/arm64/pcb.c
++++ b/osfmk/arm64/pcb.c
+@@ -1012,6 +1012,10 @@ machine_stack_attach(thread_t thread,
+ 	savestate->fp = 0;
+ 	savestate->sp = (uint64_t)kstackptr;
+ 	savestate->pc_was_in_userspace = false;
++#if HAS_ARM_FEAT_SSBS2
++	/* As after an exception from user mode (SCTLR_EL1.DSSBS); a thread that stays in the kernel keeps this value. */
++	savestate->ssbs = 1;
++#endif /* HAS_ARM_FEAT_SSBS2 */
+ #if defined(HAS_APPLE_PAC)
+ 	/* Sign the initial kernel stack saved state */
+ 	uint64_t intr = ml_pac_safe_interrupts_disable();

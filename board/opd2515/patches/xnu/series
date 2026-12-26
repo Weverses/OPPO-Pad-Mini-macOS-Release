@@ -38,3 +38,6 @@
 0041-opd2515-vmm-hide-1024-and-space-escape.patch
 0042-opd2515-hide-zero-cpu-frequency-sysctls.patch
 0083-opd2515-quiet-idle.patch
+0084-opd2515-speculative-store-bypass.patch
+0085-opd2515-inner-shareable-memory.patch
+0086-opd2515-madvise-reusable-16k.patch

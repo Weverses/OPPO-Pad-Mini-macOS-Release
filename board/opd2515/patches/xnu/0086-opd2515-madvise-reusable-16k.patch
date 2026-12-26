@@ -1,0 +1,23 @@
+# OPD2515: ignore MADV_FREE_REUSABLE for less than 16 KiB, the smallest range a Mac's allocators ever give back.
+# In MotionMark's Canvas Lines the GPU process made 44,000 such calls a second, 30% of its drawing thread.
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index 32d27c9..0ab04c0 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -1474,6 +1474,16 @@ madvise(__unused proc_t p, struct madvise_args *uap, __unused int32_t *retval)
+ 	}
+ #endif /* __arm64__ */
+ 
++	/*
++	 * Apple's allocators are tuned for 16 KiB pages: they give back a freed block when it covers a whole page. With
++	 * 4 KiB pages that is every freed block of 4 KiB or more, and each costs a TLB shootdown per page now and a write
++	 * fault per page at its next use. Keep the Mac's granularity: the advice does not bind, and the pages stay as
++	 * they are.
++	 */
++	if (uap->behav == MADV_FREE_REUSABLE && size < 16384) {
++		return 0;
++	}
++
+ 	result = mach_vm_behavior_set(user_map, start, size, new_behavior);
+ 	switch (result) {
+ 	case KERN_SUCCESS:
