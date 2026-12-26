@@ -44,6 +44,7 @@ AES_ABI_PATH = Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')
 ETH_ABI_PATH = Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')
 HID_ABI_PATH = Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json')
 XHCI_ABI_PATH = Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json')
+SURF_ABI_PATH = Path(__file__).resolve().with_name(f'surface-sync-{BUILD}.json')
 abi = json.loads(ABI_PATH.read_text())
 BASE = abi.get('base_slots', 168)
 slide = int(abi['collection_slide'], 16)
@@ -2639,6 +2640,22 @@ run_parallel([
            BOARD_OUT / 'iris_VtParavirt.o', vt_paravirt_late]),
 ])
 
+# 4c3. IOSurface.kext functions of AGXAccelerator's surface sync (Opd2515AgxSurfaceSync.h, surface-sync-26C5035r.json)
+surf_abi = json.loads(SURF_ABI_PATH.read_text())
+require(surf_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'Surface sync ABI matches kernelcache')
+surf_used = {n for n, _, k in object_symbols((BOARD_OUT / 'Opd2515AgxAccelerator.o').read_bytes()) if k == 1 and 'IOSurface' in n}
+require(surf_used == set(surf_abi['bindings']),
+        f"IOSurface imports of the GPU driver bound: {sorted(surf_used ^ set(surf_abi['bindings']))}")
+surf_text, surf_addresses = '.text\n.p2align 2\n', ''
+for name, va in sorted(surf_abi['bindings'].items()):
+    surf_addresses += f'.globl {name}.original\n.set {name}.original, {int(va, 16) + slide:#x}\n'
+    surf_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+write_if_changed(BOARD_OUT / 'surf-bindings.S', surf_text)
+write_if_changed(BOARD_OUT / 'surf-addresses.S', surf_addresses)
+for stem in ('surf-bindings', 'surf-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', BOARD_OUT / f'{stem}.S', '-o', BOARD_OUT / f'{stem}.o'])
+print(f'Surface sync: {len(surf_used)} original IOSurface bindings')
+
 # 4d. Stage 5B.3 macOS 27.3 IOHIDDevice Touch Screen (Opd2515TouchHid, verified against hid-device-26C5035r.json)
 HID_OUT = ROOT / 'build/opd2515-hid'
 HID_OUT.mkdir(parents=True, exist_ok=True)
@@ -3056,6 +3073,8 @@ objects = [
     ETH_OUT / 'eth-addresses.o',
     BOARD_OUT / 'Opd2515GpuProbe.o',
     agx_accel_late,
+    BOARD_OUT / 'surf-bindings.o',
+    BOARD_OUT / 'surf-addresses.o',
     BOARD_OUT / 'Opd2515CrashDump.o',
     BOARD_OUT / 'Opd2515DpuProbe.o',
     BOARD_OUT / 'Opd2515HwSurvey.o',
@@ -3238,6 +3257,8 @@ sources = [
     ABI_PATH,
     AES_ABI_PATH,
     ETH_ABI_PATH,
+    KITS / 'Opd2515AgxSurfaceSync.h',
+    SURF_ABI_PATH,
 ]
 
 

@@ -47,6 +47,8 @@
  * plain form instead of Turnip's (hakios_iceland_gpu.c agx_full_form). iceagx_cc=0 keeps Query's flag 2 (owned-coherent)
  * off (agx_owned_coherent). iceagx_impclean=0 (KFIX; default 1) cleans no import's CPU lines (agx_import_clean).
  * iceagx_impinval=0 (KINV; default 1) leaves writable imports' CPU lines alone after the GPU's completion (agx_impinval).
+ * agx-surfsync=1 (default 0; console: gpu surfsync on|off, for connections made from then on): a CPU lock of an IOSurface
+ * waits for the GPU's writes to it, so NativeMetal hands a frame on without waiting (agx_surf_control).
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -73,6 +75,7 @@
 #include <pexpert/pexpert.h>
 #include <vm/memory_types.h>
 #include "Opd2515AgxBoHold.h"
+#include "Opd2515AgxSurfaceSync.h"
 
 #if defined(XNU_TARGET_OS_OSX)
 
@@ -244,6 +247,8 @@ enum : uint32_t {
 	kAGXParamsManifestSeed = 16,    /* Query flag: a manifest's cpu_tag skips a range already cleaned at that tag */
 	kAGXParamsStatusPage = 32,      /* Query flag: the 'STAT' page (IOConnectMapMemory64, read-only) */
 	kAGXParamsManifestFlex = 64,    /* Query flag: method 21 */
+	kAGXParamsImportRwCoherent = 128, /* Query flag: a writable import of write-back pages is IO-coherent (NativeMetal abi.rs) */
+	kAGXParamsSurfaceSync = 1u << 16, /* Query flag of this kernel: method 22, the CPU's lock of a bound surface waits */
 	kAGXStatType = 0x53544154,      /* 'STAT' */
 	kAGXManifestHas = 1, kAGXManifestComplete = 2, kAGXManifestCpuTags = 4, kAGXManifestKnown = 0xff07,
 	kAGXManifestBytes = 4080,       /* method 19's record, and method 21's largest */
@@ -255,9 +260,10 @@ enum : uint32_t {
 	/* NMPREP (owner D4, 4 Dec): NativeMetal's numbers (b17c4b7 abi.rs:46-48; Adreno740 a8a41de NativeAdrenoABI.h:34-35).
 	 * KFP (6 Dec): served by AGXDeviceUserClient::manifest with agx-kfp (built in =1), outside the tables of 1..18;
 	 * with agx-kfp=0 as before: above kAGXMethods, Unsupported */
-	mSubmitManifest, mGetSurfaceGen, mSubmitManifestFlex
+	mSubmitManifest, mGetSurfaceGen, mSubmitManifestFlex,
+	mBindSurface            /* this kernel's own (kAGXParamsSurfaceSync) */
 };
-static_assert(mNote == 18 && mSubmitManifest == 19 && mSubmitManifestFlex == 21, "ABI v2 methods");
+static_assert(mNote == 18 && mSubmitManifest == 19 && mSubmitManifestFlex == 21 && mBindSurface == 22, "ABI v2 methods");
 struct AGXAbiParams {           /* NativeAdrenoAbiParams */
 	uint32_t abi_version, input_bits, output_bits, flags;
 	uint64_t max_bo_bytes;
@@ -271,6 +277,10 @@ struct AGXAbiHandle {           /* BoAllocReply (also BoImport's), BoFree, BoCpu
 };
 struct AGXAbiBoImport {
 	uint64_t address, bytes;
+};
+struct AGXAbiBindSurface {      /* method 22: the IOSurface whose pages an import is; nothing comes back */
+	uint64_t handle;
+	uint32_t surface_id, reserved;
 };
 struct AGXAbiBoMap {
 	uint64_t handle, iova;
@@ -1046,7 +1056,148 @@ struct AGXBo {
 	uint32_t meta_bytes;
 	char meta[64];
 	uint64_t wc_event;              /* iceagx_wcscan=2: absolute time of the last view event (map, mapping, last unmap) */
+	OSObject * surface;             /* method 22: the IOSurface these pages are, retained; NULL: not bound */
+	void * watch;                   /* its device cache for this driver, retained: what a GPU write is marked on */
 };
+
+/*
+ * A CPU lock of an IOSurface waits for the GPU's writes to it (Opd2515AgxSurfaceSync.h says how IOSurface.kext asks).
+ * Before, NativeMetal had to hold a frame back until the GPU was done with it, because a reader of this kernel saw
+ * unfinished pictures: 1.7 ms of a 6.9 ms frame while scrolling (native-metal-a829/results/p5). The GPU itself needs no
+ * wait: every connection's submissions ride one ring in order, so what reads a surface runs after what wrote it before.
+ *
+ * IOSurface.kext's functions are bound at the collection's own addresses (board/opd2515/scripts/surface-sync-26C5035r.json);
+ * the object comes first. The table's lock is taken inside a connection's lock_ and never the other way round; a wait
+ * holds neither. Operations 4 and 5 of the control function come with the surface's lock held and take no lock here.
+ */
+OSObject * agx_ios_lookup(IOService * root, uint32_t surface, task_t task) __asm("__ZN13IOSurfaceRoot13lookupSurfaceEjP4task");
+void * agx_ios_cache(OSObject * surface, void * accelerator, uint32_t buffer, uint32_t plane)
+__asm("__ZN9IOSurface25deviceCacheForAcceleratorEPvjj");
+int agx_ios_set_current(void * cache) __asm("__ZN20IOSurfaceDeviceCache10setCurrentEv");
+void agx_ios_data_updated(void * cache, bool flush) __asm("__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb");
+void agx_ios_signal(void * event, uint64_t value) __asm("__ZN20IOSurfaceSharedEvent15signalCompletedEy");
+
+typedef void (*AgxSurfControl)(void * accelerator, void * cache, unsigned operation, unsigned long long, unsigned long long);
+void agx_ios_set_control(void * cache, void * context, AgxSurfControl function)
+__asm("__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE");
+/* IOSurfaceDeviceCache::wait() and its like authenticate the pointer with the discriminator of its type, 0xf8d7 */
+#if !__has_feature(ptrauth_function_pointer_type_discrimination)
+#error "IOSurface.kext would not take this driver's function pointers"
+#endif
+static_assert(__builtin_ptrauth_type_discriminator(AgxSurfControl) == 0xf8d7, "the type IOSurface.kext calls");
+
+static AgxSurfTable agx_surfs;
+static IOLock * agx_surf_lock;
+static IOService * agx_surf_root;       /* IOSurfaceRoot, kept */
+static struct {
+	volatile UInt32 on;             /* 0: not read yet, 1: off, 2: on */
+	volatile UInt32 binds, refused, marks, unscoped, waits, timeouts, signals;
+	volatile SInt64 waitAbs;
+	uint64_t waitMax;               /* (a lost update only shortens it) */
+	char waiter[17];                /* the process of that longest wait */
+} agx_surf_stat;
+
+static bool
+agx_surfsync(void)
+{
+	if (agx_surf_stat.on == 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("agx-surfsync", &v, sizeof(v));
+		(void)OSCompareAndSwap(0, v != 0 ? 2 : 1, &agx_surf_stat.on);
+	}
+	return agx_surf_stat.on == 2;
+}
+
+/* 0: the GPU has finished every write of the surface that was submitted by now */
+static int
+agx_surf_wait(const void * cache)
+{
+	uint32_t fence = 0;
+	bool written;
+	uint64_t began, took;
+	int r;
+
+	IOLockLock(agx_surf_lock);
+	written = agx_surf_fence(&agx_surfs, cache, &fence);
+	IOLockUnlock(agx_surf_lock);
+	if (!written || opd2515_gpu_agx_done(fence)) {
+		return 0;
+	}
+	began = mach_absolute_time();
+	r = opd2515_gpu_wait(fence, 2000);
+	took = mach_absolute_time() - began;
+	OSIncrementAtomic((volatile SInt32 *)&agx_surf_stat.waits);
+	OSAddAtomic64((SInt64)took, &agx_surf_stat.waitAbs);
+	if (took > agx_surf_stat.waitMax) {
+		agx_surf_stat.waitMax = took;
+		proc_selfname(agx_surf_stat.waiter, sizeof(agx_surf_stat.waiter));
+	}
+	if (r != 0) {
+		IOLockLock(agx_surf_lock);
+		agx_surf_gave_up(&agx_surfs, cache, fence);
+		IOLockUnlock(agx_surf_lock);
+		if (OSIncrementAtomic((volatile SInt32 *)&agx_surf_stat.timeouts) < 8) {
+			IOLog("agx: surface sync: fence %u did not come in 2 s: the CPU goes on without it\n", fence);
+		}
+	}
+	return r;
+}
+
+static void
+agx_surf_control(void * accelerator, void * cache, unsigned operation, unsigned long long argument, unsigned long long)
+{
+#pragma unused(accelerator)
+	if (operation == kAgxSurfWait) {
+		(void)agx_surf_wait(cache);
+	} else if (operation == kAgxSurfRelease) {
+		((OSObject *)cache)->release();         /* (the reference IOSurface.kext took for this round) */
+	} else if (operation == kAgxSurfSignal && argument != 0) {
+		AgxSurfSignal * s = (AgxSurfSignal *)argument;
+
+		s->result = agx_surf_wait(cache) == 0 ? kIOReturnSuccess : kIOReturnTimeout;
+		if (s->result == kIOReturnSuccess) {
+			agx_ios_signal(s->event, s->value);
+		}
+		OSIncrementAtomic((volatile SInt32 *)&agx_surf_stat.signals);
+	}
+}
+
+/* the GPU writes the surface in the submission `fence`: known before a lock can take the mark off */
+static void
+agx_surf_mark(void * cache, uint32_t fence)
+{
+	bool known;
+
+	IOLockLock(agx_surf_lock);
+	known = agx_surf_written(&agx_surfs, cache, fence);
+	IOLockUnlock(agx_surf_lock);
+	if (known) {
+		(void)agx_ios_set_current(cache);
+		agx_ios_data_updated(cache, false);     /* it writes the surface's own pages: purging them loses the picture */
+		OSIncrementAtomic((volatile SInt32 *)&agx_surf_stat.marks);
+	}
+}
+
+/* what a binding took, given back; no lock held (the cache's last release takes the surface's) */
+static void
+agx_surf_drop(OSObject * surface, void * cache)
+{
+	AgxSurfRecord * gone;
+
+	if (cache != NULL) {
+		IOLockLock(agx_surf_lock);
+		gone = agx_surf_unbind(&agx_surfs, cache);
+		IOLockUnlock(agx_surf_lock);
+		if (gone != NULL) {
+			IODelete(gone, AgxSurfRecord, 1);
+		}
+		((OSObject *)cache)->release();
+	}
+	if (surface != NULL) {
+		surface->release();
+	}
+}
 
 /*
  * render1, iceagx_wcscan=2: a view event on a buffer -- its CPU view made or leased (BoCpuMap), a mapping of it handed out
@@ -1288,6 +1439,29 @@ static IOLock * agx_clients_lock;
 static class AGXDeviceUserClient * agx_clients;
 static bool agx_stopping;
 
+static bool
+agx_surf_ready(void)
+{
+	if (agx_surf_lock == NULL) {
+		IOLock * lock = IOLockAlloc();
+
+		if (!OSCompareAndSwapPtr(NULL, lock, (void * volatile *)&agx_surf_lock)) {
+			IOLockFree(lock);
+		}
+	}
+	if (agx_surf_root == NULL) {
+		OSDictionary * match = IOService::nameMatching("IOSurfaceRoot");
+		IOService * root = match != NULL ? IOService::copyMatchingService(match) : NULL;
+
+		OSSafeReleaseNULL(match);
+		if (root != NULL && (root->metaCast("IOSurfaceRoot") == NULL ||
+		    !OSCompareAndSwapPtr(NULL, root, (void * volatile *)&agx_surf_root))) {
+			root->release();
+		}
+	}
+	return agx_surf_lock != NULL && agx_surf_root != NULL;
+}
+
 static IOLock *
 agx_clients_lock_get(void)
 {
@@ -1378,6 +1552,11 @@ class AGXDeviceUserClient : public IOUserClient
 	uint64_t mCleanKb_, rCleanKb_;
 	IOReturn manifest(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize);
 	void scopedClean(const AGXSubmitView * s);
+	/* agx-surfsync: Query offered it to this connection; imports bound to a surface now */
+	bool surfsync_;
+	uint32_t bound_;
+	IOReturn bindSurface(const void * in, uint32_t inSize);
+	void markWrites(const AGXSubmitView * s, uint32_t fence);
 	/* KFIX (iceagx_impclean): on for this connection; submissions that cleaned imports, their pages, time, longest */
 	bool impclean_;
 	uint32_t cleanSubs_;
@@ -1749,6 +1928,8 @@ AGXDeviceUserClient::usbconDump(void)
 		const uint32_t csubs = c->cleanSubs_;
 		const uint32_t invw = c->invWalks_;
 		const uint64_t mckb = c->mCleanKb_;
+		const uint32_t bound = c->bound_;
+		const bool offered = c->surfsync_;
 		uint64_t lookNs = 0, lookMaxNs = 0, waitNs = 0, cleanNs = 0, cleanMaxNs = 0;
 		absolutetime_to_nanoseconds(c->look_, &lookNs);
 		absolutetime_to_nanoseconds(c->lookMax_, &lookMaxNs);
@@ -1760,7 +1941,7 @@ AGXDeviceUserClient::usbconDump(void)
 			continue;
 		}
 		sm8845_usbcon_printf(
-		    "[agx] %s(%d): wc=%u kfp=%u subs=%u walk=%lluus(max=%llu) clean=%u(%lluus/max=%llu) inv=%u wait=%u(%lluus,>=9ms=%u) man=%u(skip=%u,kb=%llu)\r\n",
+		    "[agx] %s(%d): wc=%u kfp=%u subs=%u walk=%lluus(max=%llu) clean=%u(%lluus/max=%llu) inv=%u wait=%u(%lluus,>=9ms=%u) man=%u(skip=%u,kb=%llu) surf=%s%u\r\n",
 		    c->name_, c->pid_, wc, kfp, subs,
 		    (unsigned long long)(subs ? (lookNs / 1000ull) / subs : 0ull),
 		    (unsigned long long)(lookMaxNs / 1000ull),
@@ -1769,10 +1950,31 @@ AGXDeviceUserClient::usbconDump(void)
 		    (unsigned long long)(cleanMaxNs / 1000ull),
 		    invw, waits,
 		    (unsigned long long)(waits ? (waitNs / 1000ull) / waits : 0ull),
-		    longw, msubs, mskips, (unsigned long long)mckb);
+		    longw, msubs, mskips, (unsigned long long)mckb, offered ? "" : "-", bound);
 	}
 	IOLockUnlock(agx_clients_lock);
 	sm8845_usbcon_printf("[agx] END clients=%u busy=%u\r\n", total, busy);
+}
+
+/* console: gpu surfsync [on|off]; on < 0 only reads */
+extern "C" void opd2515_agx_surfsync(int on);
+extern "C" void
+opd2515_agx_surfsync(int on)
+{
+	uint64_t mean = 0, max = 0;
+	const uint32_t waits = agx_surf_stat.waits;
+
+	(void)agx_surfsync();
+	if (on >= 0) {
+		agx_surf_stat.on = on != 0 ? 2 : 1;
+	}
+	absolutetime_to_nanoseconds(waits != 0 ? (uint64_t)agx_surf_stat.waitAbs / waits : 0, &mean);
+	absolutetime_to_nanoseconds(agx_surf_stat.waitMax, &max);
+	sm8845_usbcon_printf("\r\n[agx] surfsync=%u (new connections) ready=%u surfaces=%u binds=%u refused=%u marks=%u unscoped=%u "
+	    "cpuwaits=%u(%lluus,max=%llu %s) signals=%u timeouts=%u\r\n", agx_surfsync() ? 1u : 0u,
+	    agx_surf_lock != NULL && agx_surf_root != NULL ? 1u : 0u, agx_surfs.records, agx_surf_stat.binds, agx_surf_stat.refused,
+	    agx_surf_stat.marks, agx_surf_stat.unscoped, waits, (unsigned long long)(mean / 1000ull),
+	    (unsigned long long)(max / 1000ull), waits != 0 ? agx_surf_stat.waiter : "-", agx_surf_stat.signals, agx_surf_stat.timeouts);
 }
 
 extern "C" void opd2515_agx_usbcon_dump(void);
@@ -2167,7 +2369,7 @@ AGXDeviceUserClient::shut(void)
 		cap = cap_;
 		gone = cap != 0 ? IONewZero(AGXBo, cap) : NULL;
 		for (uint32_t i = 0; i < cap_; i++) {
-			if (bos_[i].handle != 0 && bos_[i].memory != NULL && gone != NULL) {
+			if (((bos_[i].handle != 0 && bos_[i].memory != NULL) || bos_[i].surface != NULL) && gone != NULL) {
 				gone[n++] = bos_[i];
 			}
 			if (gone != NULL) {
@@ -2175,10 +2377,14 @@ AGXDeviceUserClient::shut(void)
 			}
 		}
 		count_ = 0;
+		bound_ = 0;
 	}
 	IOLockUnlock(lock_);
 	for (uint32_t i = 0; i < n; i++) {
-		(void)releaseBo(gone[i].memory, gone[i].view, gone[i].hold, gone[i].bytes, !gone[i].imported, gone[i].cc);
+		if (gone[i].memory != NULL) {           /* (NULL: kept for a GPU that hangs; its surface goes back all the same) */
+			(void)releaseBo(gone[i].memory, gone[i].view, gone[i].hold, gone[i].bytes, !gone[i].imported, gone[i].cc);
+		}
+		agx_surf_drop(gone[i].surface, gone[i].watch);
 	}
 	if (gone != NULL) {
 		IODelete(gone, AGXBo, cap);
@@ -2288,6 +2494,11 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
 		if (method >= mSubmitManifest && method <= mSubmitManifestFlex && (kfp_ & 2) != 0) {
 			return manifest(method, in, inSize, out, outSize);      /* KFP: its own size rules */
 		}
+		if (method == mBindSurface && surfsync_) {
+			r = bindSurface(in, inSize);
+			*outSize = r == kIOReturnSuccess ? 0 : *outSize;
+			return r;
+		}
 		/* exact records both ways; an unknown method is unsupported (NativeAdrenoUserClient.cpp:562-565) */
 		if (method < 1 || method > kAGXMethods) {
 			return kIOReturnUnsupported;
@@ -2345,6 +2556,17 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		}
 		if ((kfp_ & 1) != 0 && gpu_ == &agx_a840 && agx_stat_page() != NULL) {
 			p.flags |= kAGXParamsStatusPage;
+		}
+		if (!surfsync_ && agx_surfsync() && (kfp_ & 2) != 0 && gpu_ == &agx_a840 && task_ != kernel_task) {
+			surfsync_ = agx_surf_ready();   /* for this connection's life: what was offered stays served */
+		}
+		if (surfsync_) {
+			/*
+			 * With it the import's own state: a GPU-writable import of write-back pages is snooped (mBoMap, agx_cc_now bit 2)
+			 * and any other holds no CPU lines or is cleaned here, so the client need not clean a surface either. A mark counts
+			 * as a change of the surface (its seed), after which the client would clean it once more.
+			 */
+			p.flags |= kAGXParamsSurfaceSync | ((agx_cc_now() & 4) != 0 ? kAGXParamsImportRwCoherent : 0u);
 		}
 
 		memcpy(out, &p, sizeof(p));
@@ -2643,6 +2865,8 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 	uint64_t freedBytes = 0;
 	bool freedOwned = false;
 	bool freedCc = false;
+	OSObject * freedSurface = NULL;
+	void * freedWatch = NULL;
 
 	IOLockLock(lock_);
 	if (closed_ || (stopped_ && method != mBoFree && method != mBoCpuUnmap)) {
@@ -2887,6 +3111,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 					}
 				}
 			}
+			if (r == kIOReturnSuccess && surfsync_ && bo->imported && !ro && m->writeback != 0 && !cached && !allCpuNc) {
+				r = kIOReturnBadArgument;       /* coherence was offered, these pages have none: the client maps again and cleans */
+			}
 			if (r == kIOReturnSuccess && bo->imported && !cached && !allCpuNc && impclean_) {
 				/* KFIX: before the GPU can see it, once (piano NativeAdrenoVm.cpp:510-518); then before each submission */
 				kclean = ro ? 1 : 2;
@@ -2939,6 +3166,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 					 */
 					IOLog("agx: %s: BoFree %llu (%llu bytes at %#llx): the TLB sync did not finish: its pages are kept "
 					    "(icegpu_tlbkeep)\n", name_, bo->handle, bo->bytes, bo->iova);
+					freedSurface = bo->surface;
+					freedWatch = bo->watch;
+					bound_ -= freedWatch != NULL;
 					bzero(bo, sizeof(*bo));
 					count_--;
 					break;
@@ -2952,6 +3182,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			freedBytes = bo->bytes;
 			freedOwned = !bo->imported;
 			freedCc = bo->cc;
+			freedSurface = bo->surface;
+			freedWatch = bo->watch;
+			bound_ -= freedWatch != NULL;
 			bzero(bo, sizeof(*bo));
 			count_--;
 		}
@@ -3220,6 +3453,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 				bo->fence = fence;
 			}
 		}
+		if (bound_ != 0) {
+			markWrites(s, fence);   /* before the client can hand the surface on */
+		}
 		((AGXAbiU64 *)out)->value = fence;
 		break;
 	}
@@ -3235,7 +3471,109 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 	if (freed != NULL) {
 		(void)releaseBo(freed, freedView, freedHold, freedBytes, freedOwned, freedCc);
 	}
+	agx_surf_drop(freedSurface, freedWatch);
 	return r;
+}
+
+/*
+ * Method 22: the mapped import `handle` is the pages of the IOSurface `surface_id` (one the calling task may look up). From
+ * here on a submission of this connection that writes the buffer marks the surface, and the CPU's next lock of it, in any
+ * process, waits for that submission. Binding a wrong surface costs its owner such a wait and nothing else. Once a buffer.
+ */
+IOReturn
+AGXDeviceUserClient::bindSurface(const void * in, uint32_t inSize)
+{
+	AGXAbiBindSurface b;
+	AgxSurfRecord * fresh;
+	OSObject * surface;
+	void * cache;
+	AGXBo * bo;
+	IOReturn r = kIOReturnSuccess;
+
+	if (in == NULL || inSize != sizeof(b)) {
+		return kIOReturnBadArgument;
+	}
+	memcpy(&b, in, sizeof(b));
+	if (b.surface_id == 0 || b.reserved != 0) {
+		return kIOReturnBadArgument;
+	}
+	if (getProvider() == NULL) {
+		return kIOReturnNotReady;
+	}
+	surface = agx_ios_lookup(agx_surf_root, b.surface_id, task_);
+	if (surface == NULL) {
+		return kIOReturnNotFound;
+	}
+	/*
+	 * Buffer 0 is the CPU's; one cache a surface whatever the planes: a lock is the whole surface's. Its function follows at
+	 * once: a lock for writing in between would take a reference that only the function gives back.
+	 */
+	fresh = IONew(AgxSurfRecord, 1);
+	cache = agx_ios_cache(surface, getProvider(), 1, 0);
+	if (cache != NULL) {
+		agx_ios_set_control(cache, &agx_surfs, agx_surf_control);
+	}
+	if (cache == NULL || fresh == NULL) {
+		if (cache != NULL) {
+			((OSObject *)cache)->release();
+		}
+		if (fresh != NULL) {
+			IODelete(fresh, AgxSurfRecord, 1);
+		}
+		surface->release();
+		return kIOReturnNoMemory;
+	}
+	IOLockLock(agx_surf_lock);
+	if (agx_surf_bind(&agx_surfs, cache, fresh)) {
+		fresh = NULL;
+	}
+	IOLockUnlock(agx_surf_lock);
+	if (fresh != NULL) {
+		IODelete(fresh, AgxSurfRecord, 1);
+	}
+	IOLockLock(lock_);
+	bo = closed_ || stopped_ ? NULL : find(b.handle);
+	if (bo == NULL || !bo->imported || bo->watch != NULL) {
+		r = closed_ || stopped_ ? kIOReturnNotReady : kIOReturnBadArgument;
+	} else if (!bo->snooped) {
+		/* not mapped yet, or pages whose lines are invalidated only at this connection's next wait (KINV): too late for a lock */
+		r = kIOReturnUnsupported;
+	} else {
+		bo->surface = surface;
+		bo->watch = cache;
+		bound_++;
+	}
+	IOLockUnlock(lock_);
+	OSIncrementAtomic((volatile SInt32 *)(r == kIOReturnSuccess ? &agx_surf_stat.binds : &agx_surf_stat.refused));
+	if (r != kIOReturnSuccess) {
+		agx_surf_drop(surface, cache);
+	}
+	return r;
+}
+
+/* the bound surfaces a submission writes (lock_ held): by its manifest, or every bound one when it has no complete list */
+void
+AGXDeviceUserClient::markWrites(const AGXSubmitView * s, uint32_t fence)
+{
+	if (!s->scoped) {
+		OSIncrementAtomic((volatile SInt32 *)&agx_surf_stat.unscoped);
+		for (uint32_t i = 0; i < cap_; i++) {
+			if (bos_[i].watch != NULL) {
+				agx_surf_mark(bos_[i].watch, fence);
+			}
+		}
+		return;
+	}
+	for (uint32_t i = 0; i < s->acc_count; i++) {
+		AGXAbiAccess a;
+		AGXBo * bo;
+
+		bzero(&a, sizeof(a));
+		memcpy(&a, s->acc + (size_t)i * s->acc_stride, s->acc_stride);
+		if ((a.pages_and_flags >> 31) != 0 && (bo = find(a.handle)) != NULL && bo->watch != NULL) {
+			agx_surf_mark(bo->watch, fence);
+		}
+	}
 }
 
 /*

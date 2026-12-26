@@ -76,6 +76,7 @@ void     opd2515_gpu_display_latch(uint64_t us, uint32_t hz);
 void     opd2515_agx_usbcon_dump(void);
 void     opd2515_agx_set_rt_nc(uint32_t on);
 uint32_t opd2515_agx_get_rt_nc(void);
+void     opd2515_agx_surfsync(int on);
 int      gpuAgxMapAttr(uint32_t id, uint64_t va, const uint64_t *pa, uint32_t pages, bool read_only, uint64_t pteAttr);
 
 // Weak hidden empty defaults overridden by SHA-pinned Opd2515GpuFirmware.o when inputs/gpu-firmware/ is present.
@@ -5113,6 +5114,9 @@ static int opd2515GpuUsbconCmd(const char *line) {
         sm8845_usbcon_printf("\r\n[agx] rtnc=%u\r\n", opd2515_agx_get_rt_nc());
         return 1;
     }
+    if (strcmp(arg, "surfsync") == 0)     { opd2515_agx_surfsync(-1); return 1; }
+    if (strcmp(arg, "surfsync on") == 0)  { opd2515_agx_surfsync(1);  return 1; }
+    if (strcmp(arg, "surfsync off") == 0) { opd2515_agx_surfsync(0);  return 1; }
     if (strncmp(arg, "abq", 3) == 0 && (arg[3] == '\0' || arg[3] == ' ')) {
         const char *p = arg + 3;
         while (*p == ' ') p++;
