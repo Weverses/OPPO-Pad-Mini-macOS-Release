@@ -8,6 +8,7 @@ import tempfile
 import tomllib
 
 import nativemetal as nm
+from pack_bootimg import check_gpu_selectors
 from patch_bootimg_args import patch_toml_args
 from prepare_runtime_inputs import DEFAULT_UNIXNU, _codesign_cdhash, validate_gpu_addon, validate_trust_bundle
 
@@ -32,9 +33,7 @@ def route(config: str) -> str:
     if any(t.partition("=")[0] == "data-reset" for t in tokens):
         raise ValueError("Refusing a Data reset in a GPU trial")
     updated = patch_toml_args(config, ["agx-tm=1"], ["agx-nmone", "agx-nmfb"])
-    args = next(e["args"] for e in tomllib.loads(updated)["entry"] if "args" in e)
-    if len(args.encode()) >= 1020:
-        raise ValueError("TurnipMetal boot args exceed 1019 bytes")
+    check_gpu_selectors(updated)
     return updated
 
 

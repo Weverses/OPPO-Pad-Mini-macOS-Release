@@ -50,7 +50,7 @@ bash tests/turnipmetal_adapter_host_test.sh thread
 bash scripts/build_and_audit.sh --gpu-backend turnipmetal
 ```
 
-[打包器](../scripts/turnipmetal.py)在私有副本中去掉预装的可选 NativeMetal 插件及其专属信任模块，保留默认插件和 primelist。核对 arm64e 驱动、编译器和签名，加入两个 CDHash，回读核对后才写入 `agx-tm=1`。所有进程和系统编译服务都选用 TurnipMetal。不能与 `agx-nmv2` 混用。普通镜像不选用它。
+[打包器](../scripts/turnipmetal.py)在私有副本中去掉预装的可选 NativeMetal 插件及其专属信任模块，保留默认插件和 primelist。核对 arm64e 驱动、编译器和签名，加入两个 CDHash，回读核对后才写入 `agx-tm=1`。所有进程和系统编译服务都选用 TurnipMetal。不能与 `agx-nmv2` 混用。驱动打开连接时要读 GetStatus。保留默认值或显式指定 `agx-getstatus=1`，打包器会拒绝关闭它的配置。普通镜像不选用它。
 
 此路径拒绝重置 Data 和双槽 ESP 配置。内存启动仍可能在 Data 卷留下插件。保留可用的回退镜像，不要用它首次安装、导入常规运行时或升级 ESP。NativeMetal 的自动回退不适用于 TurnipMetal。
 

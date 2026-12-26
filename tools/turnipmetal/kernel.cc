@@ -347,6 +347,13 @@ kern_return_t submit(const GpuSubmit &job, GpuSubmitted &reply, Guard &guard) {
             if (kr) return kr;
             item = timeline.push(job.queue, fence);
             if (!item.ticket) return kIOReturnBadMessageID;
+            if (!flex && canBind && !deferred.empty()) {
+                // Plain Submit marks every bound import, even one awaiting Free.
+                // Keep earlier tickets at the front for reap() and reclaim().
+                auto bound = std::stable_partition(deferred.begin(), deferred.end(),
+                    [](const Deferred &d) { return !d.bo.surface || d.bo.unsynced; });
+                for (; bound != deferred.end(); ++bound) bound->ticket = item.ticket;
+            }
             break;
         }
     } else {

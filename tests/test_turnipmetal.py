@@ -34,6 +34,14 @@ class TurnipMetalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Mixed GPU selectors"):
             check_gpu_selectors(ENTRY + 'args = "agx-nmv2=/ agx-tm=1"')
 
+    def test_turnipmetal_requires_status(self):
+        check_gpu_selectors(ENTRY + 'args = "agx-getstatus=0"')
+        check_gpu_selectors(tm.route(ENTRY + f'args = "{BASE} agx-getstatus=1"'))
+        for status in ("0", "0x0", "1 agx-getstatus=0", "0 agx-getstatus=1"):
+            for check, selector in ((tm.route, ""), (check_gpu_selectors, " agx-tm=1")):
+                with self.subTest(status=status, check=check), self.assertRaisesRegex(ValueError, "agx-getstatus"):
+                    check(ENTRY + f'args = "{BASE} agx-getstatus={status}{selector}"')
+
     def test_refuse_native_selector(self):
         for extra in ("agx-nmv2=/", "agx-tm=1 agx-nmv2=Finder"):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "agx-nmv2"):

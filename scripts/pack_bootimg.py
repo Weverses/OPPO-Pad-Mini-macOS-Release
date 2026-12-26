@@ -72,9 +72,14 @@ def check_gpu_selectors(config: str) -> None:
         args = entry.get("args", "")
         if len(args.encode("utf-8")) >= 1020:
             raise ValueError("Boot arguments exceed 1019 bytes")
-        keys = {token.partition("=")[0] for token in args.split()}
+        tokens = args.split()
+        keys = {token.partition("=")[0] for token in tokens}
         if {"agx-tm", "agx-nmv2"} <= keys:
             raise ValueError("Mixed GPU selectors: agx-tm and agx-nmv2")
+        if any(t.partition("=")[0] == "agx-tm" and t != "agx-tm=0" for t in tokens):
+            status = [t for t in tokens if t.partition("=")[0] == "agx-getstatus"]
+            if status and status != ["agx-getstatus=1"]:
+                raise ValueError("TurnipMetal requires agx-getstatus=1 (the default)")
 
 
 def inject_darwinboot(payload_src: Path, payload_out: Path, darwinboot_efi: Path) -> None:

@@ -165,7 +165,10 @@ kern_return_t call(io_connect_t, uint32_t selector, const void *packet, size_t n
         }
         if (indirect) bos.at(indirect).lastUse = issued;
         if (!scoped) {
-            for (auto &[id, bo] : bos) if (bo.surface) ++marks;
+            for (auto &[id, bo] : bos) if (bo.surface) {
+                ++marks;
+                bo.lastUse = issued;
+            }
         }
         for (unsigned i = 0; i < names; ++i, p += 24) {
             auto &bo = bos.at(get<uint64_t>(p));
@@ -377,6 +380,24 @@ void asyncCases(uint64_t q, uint64_t ib, bool scoped) {
     assert(fake::retired < fake::issued);
     finish(q, after);
     for (auto bo : {pages, surface, reused, other}) drop(bo);
+
+    // An unscoped B also writes the surface closed after A. Only the
+    // ordinary BO behind it may be freed when A retires.
+    for (unsigned flags : {unsigned(opd::SeparateNames), 0u}) {
+        const auto bound = makeBo(41), ordinary = makeBo();
+        const auto boundId = fake::nextBo - 2, ordinaryId = fake::nextBo - 1;
+        const auto a = submit(q, ib, bound);
+        const auto fenceA = fake::issued;
+        drop(bound);
+        drop(ordinary);
+        const auto b = submit(q2, ib, 0, 0, flags);
+        fake::complete(fenceA);
+        assert(!waitFor(q, a) && !kernel::lost());
+        assert(!fake::bos.count(ordinaryId));
+        assert(bool(fake::bos.count(boundId)) == (!scoped || flags != 0));
+        finish(q2, b);
+        assert(!fake::bos.count(boundId));
+    }
 
     // A different connection fills the ring; our FIFO is empty.
     fake::full = true;
