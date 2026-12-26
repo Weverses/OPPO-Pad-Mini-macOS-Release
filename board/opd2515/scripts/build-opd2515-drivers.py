@@ -3258,6 +3258,7 @@ sources = [
     AES_ABI_PATH,
     ETH_ABI_PATH,
     KITS / 'Opd2515AgxSurfaceSync.h',
+    KITS / 'Opd2515AgxHandleIndex.h',
     SURF_ABI_PATH,
 ]
 

@@ -75,6 +75,7 @@
 #include <pexpert/pexpert.h>
 #include <vm/memory_types.h>
 #include "Opd2515AgxBoHold.h"
+#include "Opd2515AgxHandleIndex.h"
 #include "Opd2515AgxSurfaceSync.h"
 
 #if defined(XNU_TARGET_OS_OSX)
@@ -1526,7 +1527,10 @@ class AGXDeviceUserClient : public IOUserClient
 	uint32_t space_;
 	bool live_, closed_, stopped_;
 	AGXBo * bos_;
-	uint32_t cap_, count_;          /* slots, live objects; a CPU-map token is a slot's index + 1 */
+	uint32_t cap_, count_;          /* slots (a power of two), live objects; a CPU-map token is a slot's index + 1 */
+	AgxHandleIndex index_;          /* where a handle's slot was seen last (lock_ held) */
+	uint32_t probe_;                /* where the search for a free slot goes on */
+	bool cleanable_;                /* an import whose lines need cleaning was mapped once */
 	uint64_t next_;                 /* the next handle */
 	uint32_t last_;                 /* this connection's last fence */
 	uint32_t made_, imports_, submits_;     /* buffers made (of them imported), submissions: the line at its end */
@@ -1588,6 +1592,7 @@ class AGXDeviceUserClient : public IOUserClient
 	IOReturn live(uint32_t method, const void * in, void * out, const AGXSubmitView * view = NULL);
 	AGXBo * find(uint64_t handle);
 	AGXBo * slot(void);
+	void noted(const AGXBo * bo);
 	void unmapAll(bool wait);
 	bool shut(void);
 	bool releaseBo(IOMemoryDescriptor * memory, IOMemoryDescriptor * view, AgxBoHoldNode * hold, uint64_t bytes, bool owned, bool cc = false);
@@ -2035,6 +2040,9 @@ AGXDeviceUserClient::mount(void)
 			if (bos_ == NULL) {
 				gpu_->space_destroy(space_);
 				r = kIOReturnNoMemory;
+			} else {
+				index_.entry = IONewZero(uint32_t, cap_ / 2 * AgxHandleIndex::kWays);
+				index_.sets = index_.entry != NULL ? cap_ / 2 : 0;
 			}
 		}
 		if (r == kIOReturnSuccess) {
@@ -2063,20 +2071,36 @@ AGXDeviceUserClient::maxBytes(void)
 AGXBo *
 AGXDeviceUserClient::find(uint64_t handle)
 {
+	const uint32_t hint = index_.find(handle, [this](uint32_t i) { return bos_[i].handle; });
+
+	if (hint != 0) {
+		return &bos_[hint - 1];
+	}
 	for (uint32_t i = 0; handle != 0 && i < cap_; i++) {
 		if (bos_[i].handle == handle) {
+			noted(&bos_[i]);
 			return &bos_[i];
 		}
 	}
 	return NULL;
 }
 
+/* the index learns where a buffer is (lock_ held) */
+void
+AGXDeviceUserClient::noted(const AGXBo * bo)
+{
+	index_.note(bo->handle, (uint32_t)(bo - bos_), [this](uint32_t i) { return bos_[i].handle; });
+}
+
 /* a free slot, the table grown when full (lock_ held) */
 AGXBo *
 AGXDeviceUserClient::slot(void)
 {
-	for (uint32_t i = 0; i < cap_; i++) {
+	for (uint32_t n = 0; n < cap_; n++) {
+		const uint32_t i = (probe_ + n) & (cap_ - 1);
+
 		if (bos_[i].handle == 0) {
+			probe_ = i + 1;
 			return &bos_[i];
 		}
 	}
@@ -2091,6 +2115,19 @@ AGXDeviceUserClient::slot(void)
 	IODelete(bos_, AGXBo, cap_);
 	bos_ = made;
 	cap_ *= 2;
+	uint32_t * entry = IONewZero(uint32_t, cap_ / 2 * AgxHandleIndex::kWays);
+	if (entry != NULL) {
+		/* (without memory for a larger one the old index stays: every buffer kept its slot) */
+		if (index_.entry != NULL) {
+			IODelete(index_.entry, uint32_t, index_.entries());
+		}
+		index_.entry = entry;
+		index_.sets = cap_ / 2;
+		for (uint32_t i = 0; i < cap_ / 2; i++) {
+			noted(&bos_[i]);
+		}
+	}
+	probe_ = cap_ / 2 + 1;
 	return &bos_[cap_ / 2];
 }
 
@@ -2428,6 +2465,11 @@ AGXDeviceUserClient::free(void)
 		IODelete(bos_, AGXBo, cap_);
 		bos_ = NULL;
 	}
+	if (index_.entry != NULL) {
+		IODelete(index_.entry, uint32_t, index_.entries());
+		index_.entry = NULL;
+		index_.sets = 0;
+	}
 	if (inv_ != NULL) {
 		IODelete(inv_, AGXInv, invCap_);        /* KINV */
 		inv_ = NULL;
@@ -2755,6 +2797,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			bo->bytes = a->bytes;
 			bo->memory = md;
 			bo->cc = cc && agx_wc_explicit();
+			noted(bo);
 			count_++;
 			made_++;
 			((AGXAbiHandle *)out)->handle = bo->handle;
@@ -2798,6 +2841,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			bo->memory = md;
 			bo->imported = true;
 			bo->read_only = read_only;
+			noted(bo);
 			count_++;
 			made_++;
 			imports_++;
@@ -3138,6 +3182,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			bo->ktag = 0;                   /* KFP: nothing cleaned at this mapping yet */
 			bo->klo = bo->khi = 0;
 			bo->clean = kclean;             /* KFIX */
+			cleanable_ |= kclean != 0;
 			if (impinval_ && bo->imported && !bo->snooped && !ro) {
 				invEnlist(bo);          /* KINV: the GPU may write it through a non-cacheable PTE */
 			}
@@ -3395,7 +3440,10 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			 * on, its walk below cleans and invalidates the same imports at once, so none of their own */
 			invRetire(impclean_);
 		}
-		if (impclean_) {
+		if (impclean_ && !cleanable_) {
+			/* every import so far is snooped or non-cacheable for the CPU too: nothing to walk the table for */
+			__asm__ volatile ("dsb sy" ::: "memory");
+		} else if (impclean_) {
 			/* KFIX: every import of this connection the GPU sees non-cacheable, its lines to memory before the ring
 			 * (piano NativeAdrenoVm.cpp:782-796 from NativeAdrenoSubmit.cpp:225-226; agx_import_clean above) */
 			const uint64_t began = mach_absolute_time();
