@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "Opd2515BatteryWatch.h"
+
 // Zero-kernel-dependency Stage 7A/7B.1/P2 protocol & telemetry codecs shared by:
 //   - board/opd2515/package/Opd2515ThermalPower.cpp (TSENS-v2 RO, SCMI 0x13 RO, sys snap)
 //   - board/opd2515/package/LegacyDisplayProbe.cpp  (fb perf O(1) histogram)
@@ -27,6 +29,8 @@ struct Opd2515BatteryTelemetry {
     int32_t  batCentiC;    // 0.01 C (e.g. 3300 = 33.00 C)
     int32_t  vbusMv;       // USB VBUS mV
     int32_t  ibusMa;       // USB IBUS mA
+    uint64_t vbusAtMs;     // when vbusMv was read, 0 = never
+    opd2515_watch::BatterySample watch;   // for everything that charges: the last good values with their age
 };
 
 struct Opd2515DpuTelemetry {
@@ -153,6 +157,7 @@ struct TsensSummary {
     int32_t mdmMaxDeciC;
     int32_t overallMaxDeciC;
     uint8_t validCount;
+    uint8_t emptyCount;   // of these, readings of exactly 0.0 or -0.1 C: the register is all zeros or all ones
     uint8_t hotCtrl;
     uint8_t hotSensor;
 };
@@ -177,6 +182,7 @@ inline void tsensSummarize(const int32_t deciC[kTsensCtrlCount][kTsensMaxSensors
             int32_t v = deciC[c][i];
             if (v <= kTsensInvalidDeciC) continue;
             s.validCount++;
+            if (v == 0 || v == -1) s.emptyCount++;
             if (v > s.overallMaxDeciC) {
                 s.overallMaxDeciC = v;
                 s.hotCtrl = static_cast<uint8_t>(c);
@@ -337,12 +343,18 @@ inline bool scmiParseFastChannel(const uint32_t *out, uint32_t nwords, ScmiFastC
 // ============================================================================
 // 3. Battery Discharge-Only Power Calculation
 // ============================================================================
+// Convert raw PMIC-GLINK uA (positive = discharging) to macOS signed mA
+// (positive = charging) without signed overflow on INT32_MIN.
+inline int32_t batteryRawUaToSignedMa(int32_t rawIbatUa) {
+    return static_cast<int32_t>(-static_cast<int64_t>(rawIbatUa) / 1000LL);
+}
+
 inline void computeBatteryPower(int32_t vbatUv, int32_t rawIbatUa, Opd2515BatteryTelemetry *dst) {
     if (!dst) return;
     const int32_t mv = vbatUv / 1000;
     // Raw PMIC-GLINK sign: positive = discharging, negative = charging.
     // macOS / sys snap convention: negative = discharging, positive = charging.
-    const int32_t ma = -rawIbatUa / 1000;
+    const int32_t ma = batteryRawUaToSignedMa(rawIbatUa);
     dst->vbatMv = mv;
     dst->ibatMa = ma;
     dst->dischg = (rawIbatUa > 0) ? 1u : 0u;
@@ -405,10 +417,15 @@ constexpr int32_t  kThermalHotDeciC       = 900;   // 90.0 C active step-down th
 constexpr int32_t  kThermalAlertDeciC     = 1050;  // 105.0 C Linux CPU passive alert0
 constexpr int32_t  kThermalHeavyTripDeciC = 1120;  // 112.0 C state-14 trip
 constexpr int32_t  kThermalFloorTripDeciC = 1140;  // 114.0 C lowest-clock trip
+constexpr int32_t  kGpuFloorTripDeciC     = 1150;  // 115.0 C lowest GPU clock
 constexpr int32_t  kThermalShutdownDie    = 1200;  // 120.0 C die hard shutdown (8 consecutive 12 ms ticks = 96 ms)
 constexpr int32_t  kThermalShutdownBatC   = 7000;  // 70.00 C battery hard shutdown (2 consecutive readings, OPPO 25928.xml)
 constexpr int32_t  kThermalRiseGuardDeciC = 800;   // 80.0 C slew-rate cap (+2 levels / 12 ms tick)
 constexpr uint32_t kThermalRiseMaxStep    = 2u;
+// The user may move the die's shutdown. Below it the limiter in hardware (105 C at most) must have room to work, above it the sensors cut the power
+// at 130 C without a word; 125 leaves time to go down in order. The battery's shutdown is not for moving.
+constexpr uint32_t kDieOffMinC = 110u, kDieOffMaxC = 125u;
+inline int32_t dieOffDeciC(uint32_t c) { return c >= kDieOffMinC && c <= kDieOffMaxC ? static_cast<int32_t>(c) * 10 : kThermalShutdownDie; }
 constexpr uint32_t kThermalShutdownTicks  = 8u;
 constexpr uint32_t kThermalShutdownBatN   = 2u;
 constexpr uint32_t kThermalCeilFloorKhz   = 1996800u;
@@ -474,6 +491,7 @@ enum ThermalProfile : uint8_t {
     kThermalProfileBalanced = 0u,
     kThermalProfilePerf     = 1u,
     kThermalProfileLegacy   = 2u,
+    kThermalProfileFree     = 3u,   // power mode "free": only the protections are left
     kThermalProfileBoard    = 4u,   // 3 is reserved for upstream Free
 };
 
@@ -537,6 +555,18 @@ inline const ThermalPolicyParams &thermalPolicyParams(uint8_t profile) {
         true, 1050, 1000, {0u, 826u, 646u, 403u}, 950,
     };
     if (profile == kThermalProfileBoard) return kBoard;
+    // The die may work up to where the firmware's own limit begins (95 C), the case caps start at 45 C, where the stock system's high
+    // temperature protection takes its first step (43..48 C). Emergency shutdown is the same in every profile.
+    static constexpr ThermalPolicyParams kFree = {
+        900, 930, 960,
+        { 980, 1040, 1080 },
+        940,
+        { 0u, 0u },
+        -60,
+        true, 980, 930,
+        { 0u, 0u, 732u, 403u }, kThermalRiseGuardDeciC,
+    };
+    if (profile == kThermalProfileFree)   return kFree;
     if (profile == kThermalProfilePerf)   return kPerf;
     if (profile == kThermalProfileLegacy) return kLegacy;
     return kBalanced;
@@ -570,6 +600,24 @@ inline uint32_t scmiLevelAtMostKhz(const ScmiPerfLevel *levels, uint32_t count, 
     return best;
 }
 
+// How warm the tablet is for charging, 0..3. A profile for the processor can make charging more careful, never less: the die counts by the balanced
+// limits or by the profile's own, whichever is stricter, and the case as it is. (With the legacy profile the governor does not read the sensors at
+// the case; it takes the battery's temperature plus 2 C, here too.)
+struct ChargeHeat {
+    int32_t gear;            // of the case, -1 = none
+    uint8_t die, dieOwn;     // by the balanced limits, by those of the profile in force
+    void init() { gear = -1; die = dieOwn = 0u; }
+    void stepDie(int32_t hottestDeciC, bool unseen, uint8_t profile) {
+        die    = unseen ? 3u : diePressureStepProfile(hottestDeciC, die, thermalPolicyParams(kThermalProfileBalanced));
+        dieOwn = unseen ? 3u : diePressureStepProfile(hottestDeciC, dieOwn, thermalPolicyParams(profile));
+    }
+    void stepCase(int32_t caseDeciC) { gear = shellGearStep(gear, caseDeciC); }
+    uint8_t pressure() const {
+        const uint8_t c = shellGearPressure(gear), d = die > dieOwn ? die : dieOwn;
+        return d > c ? d : c;
+    }
+};
+
 struct ThermalShutdownTracker {
     uint8_t  dieHotTicks;
     uint8_t  batHotReads;
@@ -577,12 +625,13 @@ struct ThermalShutdownTracker {
     int32_t  dieThresholdDeciC;
     int32_t  batThresholdCentiC;
 
-    void init(int32_t dieThr = kThermalShutdownDie, int32_t batThr = kThermalShutdownBatC) {
+    // At every start of the governor. The die's threshold is the user's choice and stays.
+    void init() {
         dieHotTicks = 0u;
         batHotReads = 0u;
         latchedReason = 0u;
-        dieThresholdDeciC = dieThr;
-        batThresholdCentiC = batThr;
+        if (dieThresholdDeciC < static_cast<int32_t>(kDieOffMinC) * 10) dieThresholdDeciC = kThermalShutdownDie;
+        batThresholdCentiC = kThermalShutdownBatC;
     }
 
     uint8_t stepDie(int32_t hottestDieDeciC) {
@@ -606,17 +655,25 @@ struct ThermalShutdownTracker {
     }
 };
 
-// How the look-ahead of the CPU ceiling reads a rise. The hottest point of a core follows its load within some tens of
-// milliseconds and then stays: a frame's work lifts it by 15 C and more, and drawn on in a straight line that is far
-// above anything it reaches. So the rise counts only close to the limit and only up to a few degrees, and a ceiling that
-// was not needed goes away again within a frame or two. The trips at 105 / 112 / 114 C know nothing of this.
-struct ThermalLookAhead {
-    int32_t  maxRiseDeciC;   // the most a rise adds to the present temperature
-    int32_t  withinDeciC;    // counted from this far below the soft limit
-    uint32_t climbMs;        // one level back up per this time
+// Not one of the die's sensors answers. Then there is no throttling and no power-off by temperature, only the limiter in hardware and the sensors'
+// own cut-off at 130 C, if those still see anything. After a second the lowest clocks: the chip makes well below a watt there and cools. A minute
+// of that is more than any restart of the sensors needs, and what is still blind then stays so: switch off.
+// Sensors without power or clock do answer: every register reads all zeros or all ones, 0.0 or -0.1 C. In real frost the 49 sensors of a chip at
+// work differ, they do not all stand at exactly these two values.
+constexpr uint32_t kBlindSlowMs = 1000u, kBlindOffMs = 60000u;
+constexpr uint32_t kBlindGpuMhz[4] = { 195u, 195u, 195u, 195u };   // the GPU's lowest step at every pressure
+inline bool dieUnseen(const TsensSummary &s) { return s.emptyCount == s.validCount; }   // also: none valid
+struct ThermalBlind {
+    uint32_t ms;
+    enum : uint8_t { kSees = 0u, kSlow = 1u, kOff = 2u };
+    uint8_t step(bool unseen, uint32_t dtMs) {
+        if (!unseen) { ms = 0u; return kSees; }
+        ms += dtMs < 200u ? dtMs : 200u;   // a sleep in between is not counted
+        return ms >= kBlindOffMs ? kOff : ms >= kBlindSlowMs ? kSlow : kSees;
+    }
 };
-constexpr ThermalLookAhead kLookAheadLinear = { INT32_MAX, INT32_MAX, 100u };   // as before
-constexpr ThermalLookAhead kLookAheadBounded = { 50, 120, 24u };
+// The hottest sensor stands in for a group (middle cores, prime cores, GPU) whose own do not answer, or say nothing above zero.
+inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return group > 0 ? group : overall; }
 
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;
@@ -629,17 +686,23 @@ struct ThermalDomainCap {
     uint8_t  histAt;
     uint64_t lastCapRiseMs;
     uint64_t lastCeilRiseMs;
+    uint64_t lastCeilDropMs;
 
     void init(uint32_t topSust, uint32_t ceilFloor) {
         topSustainedIdx = topSust;
         ceilFloorIdx    = (ceilFloor > topSust) ? topSust : ceilFloor;
         capIdx          = topSust;
         pceilIdx        = topSust;
-        prevTempDeciC   = kTsensInvalidDeciC;
-        histCount       = 0u;
-        histAt          = 0u;
+        forgetTrend();
         lastCapRiseMs   = 0u;
         lastCeilRiseMs  = 0u;
+        lastCeilDropMs  = 0u;
+    }
+
+    // A sleep breaks the trend, not the protection or either recovery clock.
+    void forgetTrend() {
+        prevTempDeciC = kTsensInvalidDeciC;
+        histCount = histAt = 0u;
         for (uint32_t i = 0u; i < kThermalCeilTicks; ++i) hist[i] = kTsensInvalidDeciC;
     }
 
@@ -647,8 +710,7 @@ struct ThermalDomainCap {
     void step20ms(int32_t tempDeciC, bool isBase100ms, uint64_t nowMs,
                   int32_t softDeciC = kThermalSoftDeciC,
                   int32_t coolDeciC = kThermalCoolDeciC,
-                  int32_t hotDeciC  = kThermalHotDeciC,
-                  const ThermalLookAhead &ahead = kLookAheadLinear) {
+                  int32_t hotDeciC  = kThermalHotDeciC, bool averaged = false) {
         if (tempDeciC <= kTsensInvalidDeciC) return;
 
         // 1. Hard step-trip cap (matches OPD2515 DT 105/112/114 C + profile hot/cool hysteresis)
@@ -683,9 +745,11 @@ struct ThermalDomainCap {
         histAt = static_cast<uint8_t>((histAt + 1u) % kThermalCeilTicks);
         if (histCount < kThermalCeilTicks) histCount++;
 
-        int32_t slope = (t100 > kTsensInvalidDeciC && tempDeciC > t100) ? (tempDeciC - t100) : 0;
-        if (slope > ahead.maxRiseDeciC) slope = ahead.maxRiseDeciC;
-        if (static_cast<int64_t>(tempDeciC) + ahead.withinDeciC < softDeciC) slope = 0;
+        const int32_t slope = (t100 > kTsensInvalidDeciC && tempDeciC > t100) ? (tempDeciC - t100) : 0;
+        if (averaged) {
+            stepAveraged(tempDeciC, slope, nowMs, softDeciC, hotDeciC);
+            return;
+        }
         const int32_t pred  = tempDeciC + slope;
         uint32_t want = topSustainedIdx;
         if (pred <= softDeciC) {
@@ -700,8 +764,36 @@ struct ThermalDomainCap {
         }
         if (want < pceilIdx) {
             pceilIdx = want; // Immediate drop
-        } else if (want > pceilIdx && (nowMs >= lastCeilRiseMs + ahead.climbMs)) {
+        } else if (want > pceilIdx && (nowMs >= lastCeilRiseMs + 100ULL)) {
             pceilIdx++;      // Smooth climb, one level at a time
+            lastCeilRiseMs = nowMs;
+        }
+    }
+
+    // Part 2 for lasting loads. One reading of the hottest core jumps by 5..11 C from tick to tick. The rule above takes the difference of two single
+    // readings for a trend and goes to the matching level at once: with one thread at work (72..87 C, limits from 90 on) the clock fell from 3.4 to
+    // 2.0 GHz every 1.4 s and crept back, 2.7 GHz on average (traced 2026-12-24). Here the ceiling moves in single levels until the mean of the last
+    // 48 ms lies just below the soft limit, and stays there. Three levels per tick when one reading is at the hot limit or on its way there, as far as
+    // that is more than such a jump. Part 1 stays as it is behind it.
+    static constexpr int32_t kAheadBelow = 20, kAheadFar = 30, kAheadJump = 120;   // deci-C
+    void stepAveraged(int32_t tempDeciC, int32_t slope, uint64_t nowMs, int32_t softDeciC, int32_t hotDeciC) {
+        int32_t mean = tempDeciC;
+        if (histCount >= kThermalCeilTicks) {   // histAt is the oldest reading
+            mean = 0;
+            for (uint32_t k = kThermalCeilTicks / 2u; k < kThermalCeilTicks; ++k) mean += hist[(histAt + k) % kThermalCeilTicks];
+            mean /= static_cast<int32_t>(kThermalCeilTicks / 2u);
+        }
+        const int32_t goal = softDeciC - kAheadBelow, single = tempDeciC + (slope > kAheadJump ? slope - kAheadJump : 0);
+        uint32_t by = 0u;
+        if (single >= hotDeciC)              by = 3u;
+        else if (mean >= goal + kAheadFar)   by = nowMs >= lastCeilDropMs + 24ULL ? 1u : 0u;
+        else if (mean >= goal)               by = nowMs >= lastCeilDropMs + 60ULL ? 1u : 0u;
+        if (by != 0u) {
+            pceilIdx = pceilIdx > ceilFloorIdx + by ? pceilIdx - by : ceilFloorIdx;
+            lastCeilDropMs = nowMs;
+        } else if (pceilIdx < topSustainedIdx && mean + 10 < goal && nowMs >= lastCeilDropMs + 60ULL &&
+                   nowMs >= lastCeilRiseMs + (mean + 50 < goal ? 36ULL : 100ULL)) {
+            pceilIdx++;
             lastCeilRiseMs = nowMs;
         }
     }
@@ -711,12 +803,41 @@ struct ThermalDomainCap {
     }
 };
 
+// ---- The processor's thermal wall ----
+// Below the governor each cluster has a limiter in hardware that takes the clock down at 95 C. Its threshold can be moved, not removed: the stock
+// kernel's qti_dynamic_hw_trip.c does it through the vendor protocol 0x80 of the CPU control processor, algorithm "dyntj", parameter 1.
+constexpr uint8_t  kScmiVendorProto = 0x80u, kScmiVendorSet = 0x10u, kScmiVendorGet = 0x11u;
+constexpr uint64_t kCpucpShmemPhys = 0x1d838000ULL, kCpucpTxPhys = 0x18830000ULL;   // device tree: cpucp-sram, qcom,cpucp
+constexpr uint32_t kWallStockC = 95u, kWallMinC = 80u, kWallMaxC = 105u;   // 105 is where the firmware starts and the most it takes
+// Fills the message, returns its words; 0 = not a request this driver makes. wallC 0 = only ask.
+inline uint32_t buildWallMsg(uint32_t (&out)[6], uint32_t cluster, uint32_t wallC) {
+    if (cluster > 1u || (wallC != 0u && (wallC < kWallMinC || wallC > kWallMaxC))) return 0u;
+    out[0] = 0u; out[1] = 0x746e7964u; out[2] = 0x6au; out[3] = 1u; out[4] = cluster; out[5] = wallC * 1000u;
+    return wallC == 0u ? 5u : 6u;
+}
+
+// After a try: has the firmware taken the value? It is asked for it each time. While its own limiter of a long load is active it refuses, seen
+// for up to half a minute.
+constexpr uint32_t kWallTries = 60u, kWallAgainMs = 5000u;
+enum WallNext : uint8_t { kWallDone, kWallAgain, kWallGiveUp };
+inline WallNext wallNext(const uint32_t milliC[2], uint32_t wallC, uint32_t tries) {
+    if (milliC[0] == wallC * 1000u && milliC[1] == wallC * 1000u) return kWallDone;
+    return tries < kWallTries ? kWallAgain : kWallGiveUp;
+}
+
 // ============================================================================
 // 6. Stage 7B.2 CPU Dynamic Governor (12 ms tick + UI Floor + 3.80 GHz Boost)
 // ============================================================================
 constexpr uint32_t kCpuGovQuietTicks = 7u; // 7 x 12 ms = 84 ms (>= 80 ms quiet hold before downshift)
 // An 18 ms fast-swap streak alone also matches ordinary 60 Hz video.
 // Count accepted requests over wall time, not governor ticks (input can wake it).
+constexpr uint32_t kNormalSwapMs = 18u;
+inline bool fastSwapInterval(uint64_t deltaNs, uint32_t windowMs, bool ready) {
+    if (!ready && windowMs > kNormalSwapMs) windowMs = kNormalSwapMs;
+    return deltaNs && deltaNs <= uint64_t(windowMs) * 1000000u;
+}
+inline bool uiDemand(bool input, bool swap, bool ready) { return input || (swap && ready); }
+
 struct FrameBoostWindow {
     uint64_t sinceMs;
     uint32_t firstSwap;
@@ -756,19 +877,136 @@ struct CpuGovConfig {
     bool     nonTouchSmooth;      // Phase 4 T-4.3: gentle non-touch ramp (default false; touch uiActive unchanged)
     uint32_t nonTouchHeadroomPct; // non-touch headroom when nonTouchSmooth=true (default 125%)
     uint32_t nonTouchMaxUpStep;   // max non-touch upward OPP step/tick when nonTouchSmooth=true (default 2)
-    int32_t  riseGuardDeciC;      // slew guard (0 = kThermalRiseGuardDeciC)
-    uint32_t boostBusyPm;         // the boost levels open above this load (0 = 820; upstream has no such step: every level goes by demand)
+    int32_t  riseGuardDeciC = 0;  // slew guard (0 = kThermalRiseGuardDeciC)
+    uint32_t boostBusyPm = 0u;    // the boost levels open above this load (0 = 820; upstream has no such step: every level goes by demand)
 
     int32_t riseGuard() const { return riseGuardDeciC ? riseGuardDeciC : kThermalRiseGuardDeciC; }
 };
 
 // A locked display must not boost for compositor swaps. Keep enough headroom
 // for audio, networking and wake, and respect lower thermal ceilings.
+// With the screen dark: 1.2 GHz. With `s6 tune cpu.dark 1` work that goes on (an export, a download being unpacked) gets the clocks Android's urcc
+// service allows with the screen off: 2016 MHz on the middle cores, 2476.8 MHz on the big ones. busyMs stays 0 without that setting.
+constexpr uint32_t kDarkBusyMs = 300u;
 inline uint32_t screenOffCeiling(const ScmiPerfLevel *levels, uint32_t count,
-                                 uint32_t ceiling, bool off) {
+                                 uint32_t ceiling, bool off, uint32_t domain = 0u, uint32_t busyMs = 0u) {
     if (!off) return ceiling;
-    const uint32_t cap = scmiLevelAtMostKhz(levels, count, 1200000u);
+    const uint32_t khz = busyMs < kDarkBusyMs ? 1200000u : domain == 0u ? 2016000u : 2476800u;
+    const uint32_t cap = scmiLevelAtMostKhz(levels, count, khz);
     return cap < ceiling ? cap : ceiling;
+}
+
+// How far the processor may go, the user's choice (kern.opd2515.power_mode). None: nobody has chosen, only the governor's own limits.
+enum PowerMode : uint32_t { kPowerStock = 0u, kPowerSaver = 1u, kPowerFree = 2u, kPowerNone = 3u };
+constexpr uint32_t kPowerAtStart = kPowerNone;
+constexpr uint32_t kStockHoldKhz[kScmiMaxDomains] = { 2361600u, 2227200u };   // where the stock system holds a lasting load
+constexpr uint32_t kSaverCapKhz[kScmiMaxDomains]  = { 1900800u, 1862400u };   // 57 % of the top clock for about a quarter of its current (OPPO's power table)
+constexpr uint32_t kSaverGpuMhz[4] = { 826u, 826u, 646u, 403u };              // by thermal pressure, as ThermalPolicyParams::gpuShellCapMhz
+// own: the profile chosen by hand (kern.opd2515.thermal_profile). It is in force without a mode, also after one.
+inline uint8_t powerModeProfile(uint32_t mode, uint8_t own) {
+    return mode == kPowerNone ? own : mode == kPowerFree ? kThermalProfileFree : kThermalProfileBalanced;
+}
+inline bool powerModeBusyToPrime(uint32_t mode) { return mode != kPowerSaver; }   // XNU patch 0060
+
+// Storage at work (an app starts, a file is copied): between two requests the processor waits and looks idle. It gets a low clock and goes into the
+// deep idle state (C4), and then every request takes longer to prepare. Linux raises the clock for a task that waits for storage (iowait boost of
+// schedutil); this does it from the storage's own counter, and with the screen on the cores rest only lightly (WFI) meanwhile. At least 250 requests
+// a second start it, the longer they go on the higher the clock gets, and it ends 60 ms after the last ones.
+constexpr uint32_t kDiskFloorMhz = 1700u, kDiskFloorOff = 1u, kDiskHoldMs = 60u;
+struct DiskFloor {
+    uint32_t last, run, idleMs;   // the counter at the last look, looks with work, ms since the last of them
+    bool     seen, on;
+    // requests: the counter; dtMs: since the last look; mhz: 0 = the default, kDiskFloorOff = none. The lowest clock in kHz, 0 = any.
+    uint32_t step(uint32_t requests, uint32_t dtMs, uint32_t mhz) {
+        const uint32_t n = seen ? requests - last : 0u;
+        last = requests;
+        seen = true;
+        if (n >= 3u && n * 4u >= dtMs) {
+            on = true;
+            idleMs = 0u;
+            if (run < 100u) run++;
+        } else {
+            if (run != 0u) run--;
+            idleMs += dtMs;
+            if (idleMs >= kDiskHoldMs) on = false;
+        }
+        if (!on || mhz == kDiskFloorOff) return 0u;
+        return ((mhz != 0u ? mhz : kDiskFloorMhz) + (run < 4u ? 0u : run < 12u ? 500u : 1000u)) * 1000u;
+    }
+};
+// For how many ms from now no core goes into the deep idle state; khz: what DiskFloor said. Longer than two looks of the governor (12 ms).
+inline uint32_t diskAwakeMs(uint32_t khz, bool dark, uint8_t pressure, bool lowest) { return khz != 0u && !dark && pressure < 2u && !lowest ? 30u : 0u; }
+
+// The stock kernel's cpufreq_bouncing with this tablet's parameters: a clock at or above the limit for 50 ms brings the ceiling down one step
+// every 50 ms, not below the limit; rest lets it rise again at the same pace. Time decides, not temperature. The stock scheduler lifts it while
+// an app starts; here a touch or a key within the last 0.4 s does ("lifted").
+struct CpuBounce {
+    uint32_t accMs, sinceMs, down;   // down: steps below the highest level
+};
+inline uint32_t cpuBounceStep(CpuBounce &st, uint32_t maxIdx, uint32_t limitIdx, uint32_t curIdx, uint32_t dtMs, bool lifted) {
+    if (lifted || limitIdx >= maxIdx) { st = {}; return maxIdx; }
+    st.accMs = curIdx >= limitIdx ? (st.accMs + dtMs < 1000u ? st.accMs + dtMs : 1000u) : st.accMs * 80u / 100u;
+    st.sinceMs = st.sinceMs + dtMs < 1000u ? st.sinceMs + dtMs : 1000u;
+    if (st.sinceMs >= 50u) {
+        if (st.accMs >= 50u) { if (st.down < maxIdx - limitIdx) { st.down++; st.sinceMs = 0u; } }
+        else if (st.down != 0u) { st.down--; st.sinceMs = 0u; }
+    }
+    return maxIdx - st.down;
+}
+
+// The highest level that the mode allows a cluster now. holdKhz: where the stock mode holds a lasting load.
+inline uint32_t powerModeTopIdx(uint32_t mode, const ScmiPerfLevel *levels, uint32_t count, uint32_t domain, uint32_t holdKhz,
+                                CpuBounce &st, uint32_t curIdx, uint32_t dtMs, bool lifted) {
+    if (count == 0u) return 0u;
+    if (mode == kPowerSaver) return scmiLevelAtMostKhz(levels, count, kSaverCapKhz[domain]);
+    if (mode == kPowerStock) return cpuBounceStep(st, count - 1u, scmiLevelAtMostKhz(levels, count, holdKhz), curIdx, dtMs, lifted);
+    return count - 1u;
+}
+
+// "Stay at full speed for so long": true while the lasting load is younger than delayMs. Rest is forgotten at half the pace.
+inline bool cpuHoldLater(uint32_t &loadMs, uint32_t delayMs, bool loaded, uint32_t dtMs) {
+    if (loaded) loadMs = loadMs + dtMs < delayMs + 1000u ? loadMs + dtMs : delayMs + 1000u;
+    else loadMs = loadMs > dtMs / 2u ? loadMs - dtMs / 2u : 0u;
+    return loadMs < delayMs;
+}
+
+// The number of `s6 tune <name> <number>`: 0 = what the mode says, anything else must be in the range. Only digits.
+inline bool tuneNumber(const char *text, uint32_t lo, uint32_t hi, uint32_t &out) {
+    uint32_t v = 0u;
+    if (*text == '\0') return false;
+    for (; *text != '\0'; ++text) {
+        if (*text < '0' || *text > '9' || v > 9999999u) return false;
+        v = v * 10u + static_cast<uint32_t>(*text - '0');
+    }
+    if (v != 0u && (v < lo || v > hi)) return false;
+    out = v;
+    return true;
+}
+
+// The user's own limits on top of a profile (0 = the profile's). dieC: where the processor steps down; gpuC: where the GPU does. The case
+// limits and the emergency shutdown stay as they are, and no limit is higher than that of the freest profile, unless the user
+// has moved the processor's own limiter up as well (wallC, stock 95): then the last step down still comes 1 C before it. A limiter set to 90 C
+// or less may act before the governor takes its first step (80 C in the balanced profile, up to 90 C elsewhere).
+// The case: how many degrees later its steps begin than the profile says, at most 5. The freest profile then begins at about 50 C, 11 C later than
+// the balanced one, too hot to hold.
+constexpr uint32_t kCaseMoreMaxC = 5u;
+inline int32_t caseOffsetDeciC(const ThermalPolicyParams &p, uint32_t moreC) {
+    return p.shellOffsetDeciC - static_cast<int32_t>(moreC <= kCaseMoreMaxC ? moreC : 0u) * 10;
+}
+inline uint32_t dieLimitMaxC(uint32_t wallC) { return wallC >= 97u && wallC <= kWallMaxC ? wallC - 4u : 93u; }
+inline ThermalPolicyParams thermalPolicyTuned(const ThermalPolicyParams &base, uint32_t dieC, uint32_t gpuC, uint32_t wallC = 0u) {
+    ThermalPolicyParams p = base;
+    if (dieC >= 60u && dieC <= dieLimitMaxC(wallC)) {
+        const int32_t t = static_cast<int32_t>(dieC) * 10;
+        p.dieSoftDeciC = t - 40; p.dieCoolDeciC = t; p.dieHotDeciC = t + 30;
+        p.boostMaxTempDeciC = t + 10;
+        // The pressure levels brake much harder: they must not begin before the last step down.
+        for (int32_t k = 0; k < 3; ++k) {
+            if (p.dieTripDeciC[k] < p.dieHotDeciC + 15 + 20 * k) p.dieTripDeciC[k] = p.dieHotDeciC + 15 + 20 * k;
+        }
+    }
+    if (gpuC >= 60u && gpuC <= 98u) { p.gpuPassiveDeciC = static_cast<int32_t>(gpuC) * 10; p.gpuCoolDeciC = p.gpuPassiveDeciC - 50; }
+    return p;
 }
 
 struct CpuGovDomainState {
@@ -929,6 +1167,19 @@ struct GpuDcvsState {
         fullRunMs       = 0u;
         lastThermRiseMs = 0u;
     }
+
+    uint32_t parkOpp(uint32_t fixed, bool preserve) const {
+        return preserve && thermalCapOpp && thermalCapOpp < fixed ? thermalCapOpp : fixed;
+    }
+
+    void resume(uint32_t startOpp, uint32_t maxO, uint32_t uiFloor, bool preserve = true) {
+        const uint32_t cap = thermalCapOpp;
+        const uint64_t rise = lastThermRiseMs;
+        init(startOpp, maxO, uiFloor);
+        if (!preserve) return;
+        if (cap && cap < maxOpp) thermalCapOpp = cap;
+        lastThermRiseMs = rise;
+    }
 };
 
 // oppMhz[1..maxOpp] maps 1-based OPP index to MHz (oppMhz[0] = 0).
@@ -946,13 +1197,17 @@ inline bool gpuDcvsSyncProfileGen(GpuDcvsState &st, uint32_t &lastGen, uint32_t 
     return true;
 }
 
+// The thermal cap below is looked at in every sixth round. The rounds may only be further apart than 16 ms while the GPU is cooler
+// than the point where that cap lets go again, and only with a reading.
+inline bool gpuMayPause(int32_t gpuDeciC, int32_t gpuCoolDeciC) { return gpuDeciC > kTsensInvalidDeciC && gpuDeciC < gpuCoolDeciC; }
+
 inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
                             uint64_t busyNs, uint64_t spanNs, bool fenceMoved,
                             bool uiActive, int32_t gpuTempDeciC, bool checkThermal100ms,
                             uint8_t pressure, uint64_t nowMs, uint32_t targetUtilPct = 50u,
                             int32_t gpuPassiveDeciC = 1050, int32_t gpuCoolDeciC = 1000,
                             const uint32_t *pressureCapMhz = nullptr,
-                            uint32_t externalCapOpp = 0u, uint32_t demandOpp = 0u) {
+                            uint32_t externalCapOpp = 0u, uint32_t leastMhz = 0u, uint32_t demandOpp = 0u) {
     if (spanNs == 0u || st.maxOpp < 1u) return st.curOpp;
     if (busyNs > spanNs) busyNs = spanNs;
     const uint64_t spanMs = (spanNs + 500000ULL) / 1000000ULL;
@@ -999,13 +1254,18 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
     }
 
     // UI Floor Boost during touch/fast-swap (yields at pressure >= 2)
-    if (!demandOpp && uiActive && pressure < 2u && want < st.uiFloorOpp) {
+    if (uiActive && pressure < 2u && want < st.uiFloorOpp) {
         want = st.uiFloorOpp;
+    }
+    // The owner's smallest clock (s6 tune gpu.min), while there is work and the case is cool. Every limit below still lowers it.
+    if (leastMhz != 0u && pressure == 0u && st.idleMs < 200ULL) {
+        const uint32_t least = gpuOppForMhz(oppMhz, st.maxOpp, leastMhz);
+        if (want < least) want = least;
     }
 
     // GPU thermal cap (every ~100 ms): smooth 1-OPP step-down at gpuPassiveDeciC, 115 C floor, <gpuCoolDeciC +1/s
     if (checkThermal100ms && gpuTempDeciC > kTsensInvalidDeciC) {
-        if (gpuTempDeciC >= 1150) {
+        if (gpuTempDeciC >= kGpuFloorTripDeciC) {
             st.thermalCapOpp = 1u;
         } else if (gpuTempDeciC >= gpuPassiveDeciC) {
             if (st.thermalCapOpp > 1u) st.thermalCapOpp--;
@@ -1018,8 +1278,8 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
     if (want > st.thermalCapOpp) want = st.thermalCapOpp;
     if (externalCapOpp >= 1u && externalCapOpp < want) want = externalCapOpp;
 
-    // Chassis / profile pressure cap (legacy default: p1<=795, p2<=646, p3<=403 MHz)
-    if (pressure >= 1u) {
+    // Chassis / profile pressure cap (legacy default: p1<=795, p2<=646, p3<=403 MHz). A table may also have a limit for pressure 0.
+    if (pressure >= 1u || pressureCapMhz != nullptr) {
         const uint8_t pidx = (pressure >= 3u) ? 3u : pressure;
         const uint32_t capMhz = pressureCapMhz
             ? pressureCapMhz[pidx]
@@ -1461,7 +1721,60 @@ constexpr uint16_t kAdc5ChWlanNtc     = 0x045u; // PMK8550 AMUX2_THM_100K_PU (wl
 constexpr uint16_t kAdc5ChSysTherm3   = 0x144u; // PM8550  AMUX1_THM_100K_PU (SoC/PMIC board)
 constexpr uint16_t kAdc5ChOledNtc     = 0x146u; // PM8550  AMUX3_THM_100K_PU (oled_ntc_usr)
 constexpr uint16_t kAdc5ChBoardNtc    = 0x148u; // PM8550  AMUX5_THM_100K_PU (board_ntc_usr)
-constexpr uint16_t kAdc5ChSysTherm8   = 0x747u; // PM7550BA AMUX4_THM_100K_PU (usb_therm)
+constexpr uint16_t kAdc5ChSysTherm8   = 0x747u; // PM7550BA AMUX4_THM_100K_PU (usb_therm): the USB board's connector inside ("usb_con_therm_adc", live.dts:14576)
+constexpr uint16_t kAdc5ChBattCon     = 0x149u; // PM8550  AMUX6_THM_100K_PU, GPIO 2: the battery's connector ("batt_con_therm_adc", live.dts:14559)
+// The two contacts of the USB socket ("usb_temp_adc_l", "usb_temp_adc_r" in live.dts:14535-14549), with the same
+// 100 kOhm pull-up, settling time and thermistor as the others. The stock kernel reads them as a voltage and looks it up; as a ratio to
+// the supply of the pull-up it is the same temperature (tests/plug_temp_host_test.cpp).
+constexpr uint16_t kAdc5ChPlugL       = 0x74bu; // PM7550BA GPIO 6
+constexpr uint16_t kAdc5ChPlugR       = 0x749u; // PM7550BA AMUX6_THM_100K_PU, a pin of its own
+// Two of these channels come in over a GPIO of their PMIC. The stock system has both pins without a pull and with a high impedance
+// (live.dts:15347-15353, 14669-14675): a pull would bend the voltage that is measured. For the right contact live.dts:15355 names a "gpio18",
+// but this PMIC has eight (pinctrl-spmi-gpio.c:1208): at that address everything reads 0 and nothing that is written stays, and Android's own
+// list of pins does not know it. Registers and values as in Linux 6.12, drivers/pinctrl/qcom/pinctrl-spmi-gpio.c:49-110.
+struct AdcPin { uint16_t ch, ppid; const char *name; };   // PMIC, then (0x8800 + 0x100 for every pin after the first) >> 8
+constexpr AdcPin kAdcPins[] = {
+    { kAdc5ChPlugL,   0x78du, "usb plug left, gpio6" },
+    { kAdc5ChBattCon, 0x189u, "battery connector, gpio2" },
+};
+constexpr unsigned kAdcPinCount = sizeof(kAdcPins) / sizeof(kAdcPins[0]);
+constexpr unsigned adcPinOf(uint16_t ch) {                 // kAdcPinCount: none
+    unsigned i = 0u;
+    while (i < kAdcPinCount && kAdcPins[i].ch != ch) i++;
+    return i;
+}
+constexpr uint8_t  kPinRegMode = 0x40u, kPinRegVin = 0x41u, kPinRegPull = 0x42u, kPinRegEn = 0x46u;
+constexpr uint8_t  kPinPullMask = 7u, kPinPullNone = 5u;   // 0-3 up with 30, 1.5, 31.5 or 1.5+30 uA, 4 down
+constexpr uint8_t  kPinEnable = 0x80u;                     // 0 = high impedance
+inline bool plugPinAsStock(uint8_t pull, uint8_t en) { return (pull & kPinPullMask) == kPinPullNone && (en & kPinEnable) == 0u; }
+
+struct PlugPin {
+    bool    seen;                 // read at least once
+    uint8_t foundPull, foundEn;   // as whoever started the tablet has left them
+    uint8_t pull, en;             // now
+    uint8_t tries;                // writes
+};
+constexpr uint8_t kPlugPinTries = 3u;
+
+// Before every measurement. True: the pin is as the stock system has it, the voltage is the thermistor's. If it is not, it is set like that,
+// in the stock driver's order (pmic_gpio_config_set: the pull first, the enable bit last), and the next look measures: the voltage needs a
+// moment. Not ours to set, or it does not stay: nobody knows what would be measured.
+template <typename Read, typename Write>
+inline bool plugPinSettle(PlugPin &p, bool ours, Read rd, Write wr) {
+    if (rd(kPinRegPull, &p.pull) != 0 || rd(kPinRegEn, &p.en) != 0) return false;
+    if (!p.seen) {
+        p.seen = true;
+        p.foundPull = p.pull;
+        p.foundEn = p.en;
+    }
+    if (plugPinAsStock(p.pull, p.en)) return true;
+    if (!ours || p.tries >= kPlugPinTries) return false;
+    p.tries++;
+    if (wr(kPinRegPull, static_cast<uint8_t>((p.pull & ~kPinPullMask) | kPinPullNone)) == 0) {
+        (void)wr(kPinRegEn, static_cast<uint8_t>(p.en & ~kPinEnable));
+    }
+    return false;
+}
 
 // Strictly whitelisted writable byte offsets on APPS-owned adc-sdam0 (PPID=0x090).
 // NEVER permits writes to SDAM header (0x40..0x44) or periodic TM regs (0x4c..0x4d, 0x56..0x5b).
@@ -1701,6 +2014,23 @@ inline uint32_t adrenoGbifCurAbMbps(uint64_t ramBeats, uint64_t spanNs) {
         ab -= (ab % 50ULL);
     }
     return (ab > 0xffffffffULL) ? 0xffffffffu : static_cast<uint32_t>(ab);
+}
+
+// Which memory step goes with a GPU step: what the device tree says, or up to two steps less. gpuBwDcvsStep still raises it when the measured
+// traffic asks for more. Measured 2026-12-24 at 1225 MHz, there and back: a load that only computes takes 0.5-0.9 W less of 9.7-10.2 and
+// loses 1 % speed; copying memory stays the same.
+enum : uint32_t { kGpuMemFollow = 0u, kGpuMemLess = 1u, kGpuMemStock = 2u };   // follow: less in the saver mode
+inline uint32_t gpuBwPreferred(uint32_t stockIdx, uint32_t preference, bool saverMode) {
+    const bool less = preference == kGpuMemLess || (preference == kGpuMemFollow && saverMode);
+    if (!less || stockIdx <= 1u) return stockIdx;   // no vote stays no vote
+    return stockIdx > 3u ? stockIdx - 2u : stockIdx - 1u;
+}
+
+// The owner's largest GPU clock as a step of the table (step 0 is off).
+inline uint32_t gpuOppAtMost(const uint32_t *mhz, uint32_t count, uint32_t cap) {
+    uint32_t o = count - 1u;
+    while (o > 1u && mhz[o] > cap) --o;
+    return o;
 }
 
 struct GpuBwDcvsState {
@@ -1954,5 +2284,193 @@ inline uint32_t bgCapStep(const BgCapConfig &cfg, BgCapState &st,
     }
     return 0u;
 }
+
+// What kern.opd2515.cmd passes on to the s6 console: only these words. The console can also switch the heat protections off and write registers;
+// that stays with whoever sits at the USB cable. Returns what follows "s6 ", or nullptr.
+inline const char *consoleWordAllowed(const char *line) {
+    static constexpr const char *kWords[] = { "wall", "tune" };
+    if (line[0] != 's' || line[1] != '6' || line[2] != ' ') return nullptr;
+    const char *arg = line + 3;
+    for (const char *w : kWords) {
+        uint32_t n = 0u;
+        while (w[n] != '\0' && arg[n] == w[n]) ++n;
+        if (w[n] == '\0' && (arg[n] == '\0' || arg[n] == ' ')) return arg;
+    }
+    return nullptr;
+}
+
+// ============================================================================
+// 17. Battery TimeRemaining / AvgTimeToEmpty / AvgTimeToFull / AtWarnLevel
+//     Pure integer, zero kernel deps; matches powerd & AppleSmartBattery semantics:
+//       - 65535 (0xffff) -> powerd kIOPSTimeRemainingUnknown (-1 / "(no estimate)")
+//       - Valid non-empty estimates clamped to [1, 1200] min (powerd 20h cap)
+//       - EMA smoothed current reset immediately on mode switch / channel reset
+// ============================================================================
+constexpr int32_t kBatteryTimeUnknown    = 65535;
+constexpr int32_t kBatteryTimeMaxMin     = 1200;
+constexpr int32_t kBatteryMinDischgEstMa = 20;
+constexpr int32_t kBatteryMinChgEstMa    = 50;
+constexpr int32_t kBatteryWarnPct        = 10;
+
+struct BatteryTimeEstimate {
+    int32_t timeRemaining;
+    int32_t avgTimeToEmpty;
+    int32_t avgTimeToFull;
+    bool    atWarnLevel;
+};
+
+// Decode PMIC-GLINK kPropCapacity (0..10000 centi-percent -> 0..100%) with strict
+// range validation; negative or > 10000 raw values are rejected instead of clamped.
+inline bool batteryDecodeSocPct(bool hasRaw, int32_t rawCentiPct, int32_t &outPct) {
+    if (!hasRaw || rawCentiPct < 0 || rawCentiPct > 10000) return false;
+    outPct = static_cast<int32_t>((static_cast<int64_t>(rawCentiPct) + 50LL) / 100LL);
+    if (outPct > 100) outPct = 100;
+    return true;
+}
+
+// Resolve current capacity in mAh: reject missing/negative values, and treat 0
+// (or < 1000 uAh truncating to 0 mAh) as invalid unless SOC is genuinely 0%.
+inline int32_t batteryResolveCurMah(bool hasCurUah, int32_t curUah,
+                                    bool hasPct, int32_t pct) {
+    if (!hasCurUah || curUah < 0) return -1;
+    const int32_t curMah = curUah / 1000;
+    if (curMah > 0) return curMah;
+    return (hasPct && pct == 0) ? 0 : -1;
+}
+
+// Resolve max capacity in mAh: prefer FullChargeCapacity (prop 17), fall back
+// to DesignCapacity (prop 16) when missing or <= 0 mAh.
+inline int32_t batteryResolveMaxMah(bool hasFullUah, int32_t fullUah,
+                                    bool hasDesignUah, int32_t designUah) {
+    if (hasFullUah && fullUah > 0) {
+        const int32_t fullMah = fullUah / 1000;
+        if (fullMah > 0) return fullMah;
+    }
+    if (hasDesignUah && designUah > 0) {
+        const int32_t designMah = designUah / 1000;
+        if (designMah > 0) return designMah;
+    }
+    return 0;
+}
+
+struct BatteryTimeEstimator {
+    uint8_t mode   = 0u; // 0=none, 1=discharging, 2=charging, 3=ac_idle_or_full
+    bool    hasAvg = false;
+    int32_t avgMa  = 0;
+
+    void reset() {
+        mode   = 0u;
+        hasAvg = false;
+        avgMa  = 0;
+    }
+
+    BatteryTimeEstimate update(bool present, bool ext, bool charging, bool full,
+                               bool hasPct, int32_t pct,
+                               bool hasCurMah, int32_t curMah,
+                               bool hasMaxMah, int32_t maxMah,
+                               bool hasMa, int32_t ma) {
+        if (!present) {
+            reset();
+            return { kBatteryTimeUnknown, kBatteryTimeUnknown, kBatteryTimeUnknown, false };
+        }
+
+        const bool warn = hasPct && !ext && pct >= 0 && pct <= kBatteryWarnPct;
+        const int32_t effMax = (hasMaxMah && maxMah > 0) ? maxMah : 0;
+        const bool validCurMah = hasCurMah && (curMah > 0 || (curMah == 0 && hasPct && pct == 0));
+        const int32_t effCur = validCurMah
+            ? curMah
+            : ((effMax > 0 && hasPct && pct >= 0 && pct <= 100)
+                   ? static_cast<int32_t>((static_cast<int64_t>(effMax) * pct + 50LL) / 100LL)
+                   : -1);
+
+        const uint8_t nextMode = !ext ? 1u : ((charging && !full) ? 2u : 3u);
+        if (nextMode != mode) {
+            mode   = nextMode;
+            hasAvg = false;
+            avgMa  = 0;
+        }
+
+        if (ext && full) {
+            hasAvg = false;
+            avgMa  = 0;
+            return { 0, kBatteryTimeUnknown, 0, warn };
+        }
+
+        if (ext && !charging) {
+            hasAvg = false;
+            avgMa  = 0;
+            return { kBatteryTimeUnknown, kBatteryTimeUnknown, kBatteryTimeUnknown, warn };
+        }
+
+        if (ext) {
+            // Mode 2: ext && charging && !full
+            if (hasMa) {
+                if (ma > 0) {
+                    if (!hasAvg) {
+                        avgMa  = ma;
+                        hasAvg = true;
+                    } else {
+                        avgMa = static_cast<int32_t>(
+                            (3LL * static_cast<int64_t>(avgMa) + static_cast<int64_t>(ma) + 2LL) / 4LL);
+                    }
+                } else {
+                    hasAvg = false;
+                    avgMa  = 0;
+                    return { kBatteryTimeUnknown, kBatteryTimeUnknown, kBatteryTimeUnknown, warn };
+                }
+            }
+
+            const int32_t remMah = (effMax > 0 && effCur >= 0 && effMax > effCur) ? (effMax - effCur) : 0;
+            if (effMax <= 0 || effCur < 0 || remMah == 0 || !hasAvg || avgMa < kBatteryMinChgEstMa) {
+                return { kBatteryTimeUnknown, kBatteryTimeUnknown, kBatteryTimeUnknown, warn };
+            }
+
+            int64_t mins = (static_cast<int64_t>(remMah) * 60LL + static_cast<int64_t>(avgMa) / 2LL) /
+                           static_cast<int64_t>(avgMa);
+            if (mins < 1LL) mins = 1LL;
+            if (mins > kBatteryTimeMaxMin) mins = kBatteryTimeMaxMin;
+            const int32_t m = static_cast<int32_t>(mins);
+            return { m, kBatteryTimeUnknown, m, warn };
+        }
+
+        // Mode 1: !ext (discharging)
+        if (hasPct && pct <= 0 && effCur == 0) {
+            hasAvg = false;
+            avgMa  = 0;
+            return { 0, 0, kBatteryTimeUnknown, warn };
+        }
+
+        if (hasMa) {
+            if (ma < 0) {
+                int64_t mag = -static_cast<int64_t>(ma);
+                if (mag > static_cast<int64_t>(INT32_MAX)) {
+                    mag = static_cast<int64_t>(INT32_MAX);
+                }
+                if (!hasAvg) {
+                    avgMa  = static_cast<int32_t>(mag);
+                    hasAvg = true;
+                } else {
+                    avgMa = static_cast<int32_t>(
+                        (3LL * static_cast<int64_t>(avgMa) + mag + 2LL) / 4LL);
+                }
+            } else {
+                hasAvg = false;
+                avgMa  = 0;
+                return { kBatteryTimeUnknown, kBatteryTimeUnknown, kBatteryTimeUnknown, warn };
+            }
+        }
+
+        if (effCur < 0 || !hasAvg || avgMa < kBatteryMinDischgEstMa) {
+            return { kBatteryTimeUnknown, kBatteryTimeUnknown, kBatteryTimeUnknown, warn };
+        }
+
+        int64_t mins = (static_cast<int64_t>(effCur) * 60LL + static_cast<int64_t>(avgMa) / 2LL) /
+                       static_cast<int64_t>(avgMa);
+        if (mins < 1LL) mins = 1LL;
+        if (mins > kBatteryTimeMaxMin) mins = kBatteryTimeMaxMin;
+        const int32_t m = static_cast<int32_t>(mins);
+        return { m, m, kBatteryTimeUnknown, warn };
+    }
+};
 
 } // namespace opd2515_power

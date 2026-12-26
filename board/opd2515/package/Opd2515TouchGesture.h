@@ -377,6 +377,41 @@ inline double scrollStepPxToMacosScrollScale(uint8_t stepPx) {
     if (s > 1.0) s = 1.0;
     return s;
 }
+
+// Virtual Trackpad tap-to-click / tap-to-drag preference resolution:
+// OPD2515's capacitive touchscreen has NO physical Force Touch / mechanical click switch.
+// Stock macOS initializes `com.apple.AppleMultitouchTrackpad` with MacBook defaults
+// (`Clicking = 0`, `Dragging = 0`), which disables the ONLY left-click path on the
+// virtual trackpad and traps the user without a clickable way back to direct-touch mode.
+//
+// Policy:
+// 1. `enableTapToClick` is ALWAYS true for the touchscreen virtual trackpad so stock
+//    macOS `Clicking = 0` (or an external Magic Trackpad setting) can never lock out left-click.
+// 2. `enableTapDrag` follows OPDTouchControl's own `VirtualTrackpadTapDrag` preference
+//    (default true) rather than stock macOS `Dragging = 0`, while still allowing the user
+//    to explicitly toggle double-tap-and-drag in OPDTouchControl.
+struct VirtualTrackpadTapPolicyInput {
+    bool macosClicking;      // com.apple.AppleMultitouchTrackpad Clicking
+    bool macosDragging;      // com.apple.AppleMultitouchTrackpad Dragging
+    bool hasAppTapDragPref;  // org.unixnu.OPDTouchControl VirtualTrackpadTapDrag present
+    bool appTapDragPref;     // org.unixnu.OPDTouchControl VirtualTrackpadTapDrag value
+};
+
+struct VirtualTrackpadTapPolicyOutput {
+    bool enableTapToClick;
+    bool enableTapDrag;
+};
+
+inline VirtualTrackpadTapPolicyOutput resolveVirtualTrackpadTapPolicy(
+    const VirtualTrackpadTapPolicyInput &in
+) {
+    VirtualTrackpadTapPolicyOutput out = {};
+    (void)in.macosClicking;
+    (void)in.macosDragging;
+    out.enableTapToClick = true;
+    out.enableTapDrag = in.hasAppTapDragPref ? in.appTapDragPref : true;
+    return out;
+}
 #endif
 
 inline uint8_t encodeGainQ4(const GestureConfig &c) {
@@ -600,6 +635,7 @@ struct TouchGestureEngine {
     bool     edgeRejected;
     uint32_t prevRawMask;
     uint32_t edgeRejectedMask;
+    uint32_t cancelledGesturePeers; // still-down slots from an interrupted gesture
     int32_t  edgeStartLx[kMaxContacts];
     int32_t  edgeStartLy[kMaxContacts];
     bool     liftLocked;
@@ -665,6 +701,7 @@ struct TouchGestureEngine {
     // 4/5-finger mode toggle, 4-finger swipe & 4~5-finger spread/pinch tracker
     bool     fourActive;
     bool     fourFired;
+    bool     fourTapEligible;
     uint8_t  fourPeakFingers;
     uint32_t fourStartMs;
     int32_t  fourStartCx;
@@ -676,6 +713,7 @@ struct TouchGestureEngine {
     // 3-finger swipe / drag / lookup tracker (trackpad mode only)
     bool     threeActive;
     bool     threeDragging;
+    bool     threeTapEligible;
     uint32_t threeStartMs;
     int32_t  threeStartCx;
     int32_t  threeStartCy;
@@ -688,20 +726,15 @@ inline void initGestureEngine(TouchGestureEngine &g) {
     g.cfg = defaultGestureConfig();
 }
 
-inline void resetGestureSession(TouchGestureEngine &g) {
+inline void resetGestureCandidates(TouchGestureEngine &g) {
     g.prevFingers = 0;
     g.peakFingers = 0;
     g.motionUnlocked = false;
     g.gestureFired = false;
     g.startedAtBottom = false;
     g.startedAtRightEdge = false;
-    g.edgeRejected = false;
-    g.prevRawMask = 0u;
-    g.edgeRejectedMask = 0u;
     g.liftLocked = false;
     g.liftLockUntilMs = 0u;
-    memset(g.edgeStartLx, 0, sizeof(g.edgeStartLx));
-    memset(g.edgeStartLy, 0, sizeof(g.edgeStartLy));
     memset(g.prevSlotLx, 0, sizeof(g.prevSlotLx));
     memset(g.prevSlotLy, 0, sizeof(g.prevSlotLy));
     g.accMoveX = g.accMoveY = 0;
@@ -720,7 +753,6 @@ inline void resetGestureSession(TouchGestureEngine &g) {
     g.directHomePauseMs = 0;
     g.directThreeActive = false;
     g.directThreeFired = false;
-    g.directTouchSuppressedPrev = false;
     g.heldButtons = 0;
     g.tapDragging = false;
     g.dragLockPending = false;
@@ -732,6 +764,17 @@ inline void resetGestureSession(TouchGestureEngine &g) {
     g.fourActive = false;
     g.fourFired = false;
     g.fourPeakFingers = 0;
+}
+
+inline void resetGestureSession(TouchGestureEngine &g) {
+    resetGestureCandidates(g);
+    g.edgeRejected = false;
+    g.prevRawMask = 0u;
+    g.edgeRejectedMask = 0u;
+    g.cancelledGesturePeers = 0u;
+    g.directTouchSuppressedPrev = false;
+    memset(g.edgeStartLx, 0, sizeof(g.edgeStartLx));
+    memset(g.edgeStartLy, 0, sizeof(g.edgeStartLy));
 }
 
 inline int32_t iabs32(int32_t v) { return v < 0 ? -v : v; }
@@ -933,6 +976,7 @@ inline void pushScrollVelocitySample(TouchGestureEngine &g, int32_t svQ8, int32_
 inline void processDirectSystemGestures(
     TouchGestureEngine &g,
     uint32_t count,
+    bool sameSet,
     const int32_t *pxs,
     const int32_t *pys,
     int32_t cx,
@@ -957,7 +1001,7 @@ inline void processDirectSystemGestures(
     if (g.cfg.enableDirectEditGestures) {
         if (count == 3u) {
             const int32_t spread = computeSpread(count, pxs, pys, cx, cy);
-            if (!g.directThreeActive) {
+            if (!g.directThreeActive || (!sameSet && !g.directThreeFired)) {
                 g.directThreeActive = true;
                 g.directThreeFired = false;
                 g.directThreeStartCx = cx;
@@ -1108,26 +1152,34 @@ inline void processDirectSystemGestures(
 // Shared 4/5-finger recognizer:
 //   - BOTH modes: 4-finger double-tap (or single-tap if fourFingerSingleTapToggle) -> mode toggle
 //   - BOTH modes: 5-finger tap -> toggle virtual keyboard; 4f swipes & 4~5f spread/pinch -> multitasking
-inline void processFourFinger(TouchGestureEngine &g, uint32_t mode, uint32_t count,
+inline void processFourFinger(TouchGestureEngine &g, uint32_t mode, uint32_t count, bool sameSet,
                               const int32_t *xs, const int32_t *ys,
                               int32_t cx, int32_t cy, uint32_t nowMs, GestureOutput &out) {
     if (count >= 4u) {
         out.suppressDirectTouch = true;
-        // Cancel any transient 3-finger tracking when 4th finger lands
-        g.threeActive = false;
-        g.threeFired = false;
         const int32_t spread = computeSpread(count, xs, ys, cx, cy);
-        if (!g.fourActive) {
+        const bool starting = !g.fourActive;
+        if (starting) {
             g.fourActive = true;
-            g.fourFired = false;
+            // A committed three-finger gesture owns this contact sequence until lift.
+            g.fourFired = g.threeFired || g.directThreeFired;
+            g.fourTapEligible = true;
             g.fourPeakFingers = static_cast<uint8_t>(count);
             g.fourStartMs = nowMs;
+            g.fourMaxTravel = 0;
+        } else if (!sameSet) {
+            // A fifth finger may land and lift once. Replacing a finger breaks a tap.
+            const bool addedFifth = g.prevFingers == 4u && count == 5u && g.fourPeakFingers == 4u;
+            const bool liftedFifth = g.prevFingers == 5u && count == 4u;
+            if (!addedFifth && !liftedFifth) g.fourTapEligible = false;
+        }
+        if (starting || !sameSet) {
+            // Rebase motion only. Keep the original tap deadline and peak finger count.
+            if (count > g.fourPeakFingers) g.fourPeakFingers = static_cast<uint8_t>(count);
             g.fourStartCx = cx;
             g.fourStartCy = cy;
             g.fourStartSpread = spread;
-            g.fourMaxTravel = 0;
         } else if (!g.fourFired) {
-            if (count > g.fourPeakFingers) g.fourPeakFingers = static_cast<uint8_t>(count);
             const int32_t dx = cx - g.fourStartCx;
             const int32_t dy = cy - g.fourStartCy;
             const int32_t adx = iabs32(dx);
@@ -1161,11 +1213,13 @@ inline void processFourFinger(TouchGestureEngine &g, uint32_t mode, uint32_t cou
     } else if (g.fourActive) {
         if (count == 0u) {
             const uint32_t dur = nowMs - g.fourStartMs;
-            if (!g.fourFired && g.fourPeakFingers >= 5u && dur <= 320u && g.fourMaxTravel <= 55) {
+            const bool tap = g.fourTapEligible && !g.fourFired;
+            if (tap && g.fourPeakFingers == 5u && dur <= 320u && g.fourMaxTravel <= 55) {
                 // 5-finger brief tap -> Toggle Virtual Keyboard (zero conflict with 4-finger mode switch!)
                 g.lastFourTapUpMs = 0u;
                 out.keyAction = kGestKeyToggleKeyboard;
-            } else if (!g.fourFired && g.cfg.enableFourFingerToggle && dur <= 360u && g.fourMaxTravel <= 60) {
+            } else if (tap && g.fourPeakFingers == 4u && g.cfg.enableFourFingerToggle &&
+                       dur <= 360u && g.fourMaxTravel <= 60) {
                 if (g.cfg.fourFingerSingleTapToggle) {
                     // Item 11: 4-finger single-tap instant toggle
                     g.lastFourTapUpMs = 0u;
@@ -1179,6 +1233,8 @@ inline void processFourFinger(TouchGestureEngine &g, uint32_t mode, uint32_t cou
                 } else {
                     g.lastFourTapUpMs = nowMs;
                 }
+            } else {
+                g.lastFourTapUpMs = 0u;
             }
             g.fourActive = false;
             g.fourFired = false;
@@ -1197,17 +1253,24 @@ inline void processFourFinger(TouchGestureEngine &g, uint32_t mode, uint32_t cou
 inline void processThreeFinger(TouchGestureEngine &g, uint32_t count, int32_t cx, int32_t cy,
                                bool sameSet, bool paused, uint32_t nowMs,
                                GestureOutput &out, int32_t &outRelX, int32_t &outRelY, bool &buttonChanged) {
-    if (g.fourActive) return;
+    // Let the fourth contact reach the drag release below, but ignore staggered lifts.
+    if (g.fourActive && count < 4u) return;
 
     if (count == 3u) {
-        if (!g.threeActive) {
+        const bool starting = !g.threeActive;
+        if (starting) {
             g.threeActive = true;
             g.threeDragging = false;
+            g.threeTapEligible = true;
             g.threeStartMs = nowMs;
-            g.threeStartCx = cx;
-            g.threeStartCy = cy;
             g.threeMaxTravel = 0;
             g.threeFired = false;
+        } else if (!sameSet) {
+            g.threeTapEligible = false;
+        }
+        if (starting || !sameSet) {
+            g.threeStartCx = cx;
+            g.threeStartCy = cy;
             resetTrackpadAnchor(g);
         } else {
             const int32_t dx = cx - g.threeStartCx;
@@ -1219,15 +1282,16 @@ inline void processThreeFinger(TouchGestureEngine &g, uint32_t count, int32_t cx
 
             if (g.cfg.enableThreeFingerDrag) {
                 // Item 1: Three-Finger Drag (Accessibility -> Trackpad Options)
-                if (!g.threeDragging && g.threeMaxTravel >= g.cfg.jitterDeadbandPx) {
+                if (!g.threeFired && g.threeMaxTravel >= g.cfg.jitterDeadbandPx) {
                     g.threeDragging = true;
+                    g.threeFired = true; // Releasing the button must not also trigger Look Up.
                     g.heldButtons |= 0x01u;
                     g.stats.threeDrags++;
                     buttonChanged = true;
                 }
-                if (g.threeDragging && sameSet && !paused) {
+                if (g.threeDragging && !paused) {
                     stepTrackpadPointerMove(g, cx, cy, outRelX, outRelY);
-                } else if (g.threeDragging && (!sameSet || paused)) {
+                } else if (g.threeDragging) {
                     resetTrackpadAnchor(g);
                 }
             } else if (g.cfg.enableThreeFinger && !g.threeFired && tr >= g.cfg.threeSwipeThreshPx) {
@@ -1252,7 +1316,7 @@ inline void processThreeFinger(TouchGestureEngine &g, uint32_t count, int32_t cx
         if (count == 0u) {
             const uint32_t dur = nowMs - g.threeStartMs;
             // Item 2: Three-finger brief tap -> Look Up (Ctrl + Cmd + D)
-            if (g.cfg.enableThreeFingerLookup && !g.threeFired && !g.threeDragging &&
+            if (g.cfg.enableThreeFingerLookup && g.threeTapEligible && !g.threeFired &&
                 dur <= 280u && g.threeMaxTravel <= 42) {
                 g.stats.lookups++;
                 out.keyAction = kGestKeyLookup;
@@ -1330,11 +1394,23 @@ inline GestureOutput processGestureFrame(
     const int32_t *xs,
     const int32_t *ys,
     const int32_t *ids,
-    uint32_t nowMs
+    uint32_t nowMs,
+    uint32_t cancelMask = 0u
 ) {
     GestureOutput out = {};
     g.stats.frames++;
     if (count > kMaxContacts) count = kMaxContacts;
+
+    // Previous slots are already scoped to this recognizer by the keyboard splitter.
+    // A retroactive palm cancel is not a lift. Never finish its tap or shortcut.
+    const uint32_t participants = g.prevRawMask & ~g.edgeRejectedMask;
+    if ((cancelMask & participants) != 0u) {
+        out.emitTrackpad = g.heldButtons != 0u || g.pulseButton != 0u;
+        if (out.emitTrackpad) g.stats.relReports++;
+        resetGestureCandidates(g);
+        g.cancelledGesturePeers = participants & ~cancelMask;
+        g.lastTapUpMs = g.lastTwoTapUpMs = g.lastFourTapUpMs = 0u;
+    }
 
     // 1. Check 60 ms pause-gap reset rule (prevents jump if SPI stalled or fingers paused)
     const uint32_t frameDtMs = (g.lastMs != 0u && nowMs >= g.lastMs) ? (nowMs - g.lastMs) : 8u;
@@ -1357,6 +1433,12 @@ inline GestureOutput processGestureFrame(
             rawIds[i] = static_cast<int32_t>(slot);
             curRawMask |= (1u << slot);
         }
+    }
+
+    // A revoked participant must not complete a tap on a staggered lift (e.g. 5 -> 4).
+    if ((cancelMask & g.prevRawMask & ~g.edgeRejectedMask) != 0u) {
+        g.threeTapEligible = false;
+        g.fourTapEligible = false;
     }
 
     // 1c. Per-contact L/R bezel edge grip rejection (NEVER dropped just because a 2nd finger
@@ -1413,16 +1495,26 @@ inline GestureOutput processGestureFrame(
     }
     g.prevRawMask = curRawMask;
 
+    // Don't reinterpret a staggered lift as a fresh tap. Preserve native delivery
+    // for ordinary direct touches, and suppression for an already claimed gesture.
+    g.cancelledGesturePeers &= curRawMask;
+    if (g.cancelledGesturePeers != 0u) {
+        out.suppressDirectTouch = g.directTouchSuppressedPrev;
+        return out;
+    }
+
     const int32_t *pxs = lxs;
     const int32_t *pys = lys;
 
     uint8_t curIds[kMaxContacts] = {};
     int32_t cx = 0, cy = 0;
     computeCentroid(count, pxs, pys, fids, curIds, cx, cy);
+    // Compare filtered, sorted slots before any recognizer measures motion.
+    const bool sameSet = count == g.prevFingers && memcmp(curIds, g.prevIds, count) == 0;
 
     // 2. Check 4/5-finger gestures (4f mode toggle works in BOTH modes; 4f swipes & 4~5f pinch in Trackpad)
     if (mode == kModeTouch || mode == kModeTrackpad) {
-        processFourFinger(g, mode, count, pxs, pys, cx, cy, nowMs, out);
+        processFourFinger(g, mode, count, sameSet, pxs, pys, cx, cy, nowMs, out);
     }
 
     // If all active contacts were isolated as edge grips, suppress direct touch cleanly
@@ -1434,7 +1526,7 @@ inline GestureOutput processGestureFrame(
     // normal non-edge 1/2-finger touches pass straight through to native macOS 27 at 0 ms latency!
     if (mode != kModeTrackpad) {
         if (mode == kModeTouch) {
-            processDirectSystemGestures(g, count, pxs, pys, cx, cy, logMaxX, logMaxY, nowMs, frameDtMs, out);
+            processDirectSystemGestures(g, count, sameSet, pxs, pys, cx, cy, logMaxX, logMaxY, nowMs, frameDtMs, out);
             if (out.suppressDirectTouch && !g.directTouchSuppressedPrev && g.prevFingers > 0u) {
                 out.cancelDirectTouch = true;
                 g.stats.directCancels++;
@@ -1460,7 +1552,8 @@ inline GestureOutput processGestureFrame(
         buttonChanged = true;
     }
 
-    if (g.edgeRejected) {
+    // If only a bezel grip remains, finish the three-finger gesture now.
+    if (g.edgeRejected && !g.threeActive) {
         resetTrackpadAnchor(g);
         g.prevFingers = static_cast<uint8_t>(count);
         g.prevCx = cx;
@@ -1474,10 +1567,6 @@ inline GestureOutput processGestureFrame(
         g.velScrollY = 0;
     }
 
-    bool sameSet = (count == g.prevFingers);
-    for (uint32_t i = 0; sameSet && i < count; ++i) {
-        sameSet = (curIds[i] == g.prevIds[i]);
-    }
     if (count > 0u && sameSet && paused) {
         g.stats.pauseResets++;
     }
@@ -1825,6 +1914,40 @@ inline GestureOutput processGestureFrame(
         g.stats.relReports++;
     }
     return out;
+}
+
+// Tracks kernel `Opd2515GestureActionSeq` published on `Opd2515TouchHid` (0x9969).
+// Because `publishOrientProps`, `publishModeProps`, and `publishGestureActionProp`
+// share a single `kIOMessageServicePropertyChange` notification, user-space must
+// seed this tracker from the current IORegistry `Opd2515GestureActionSeq` on attach
+// (0 when absent on a fresh boot) so an existing stale action (such as an earlier
+// `kGestKeyLockScreen`) is never replayed when the first IMU rotation arrives after
+// relaunch or hot-deploy.
+struct KernelGestureActionSeqTracker {
+    uint32_t lastSeq = 0u;
+    bool     seeded  = false;
+};
+
+static inline void seedKernelGestureActionSeq(KernelGestureActionSeqTracker &tracker,
+                                              uint32_t currentSeq) {
+    tracker.lastSeq = currentSeq;
+    tracker.seeded = true;
+}
+
+static inline bool consumeKernelGestureActionSeq(KernelGestureActionSeqTracker &tracker,
+                                                 uint32_t seq) {
+    if (!tracker.seeded) {
+        // Defensive fallback if checked before explicit attach-time seed:
+        // record baseline without replaying a potentially stale boot-persistent event.
+        tracker.lastSeq = seq;
+        tracker.seeded = true;
+        return false;
+    }
+    if (seq == 0u || seq == tracker.lastSeq) {
+        return false;
+    }
+    tracker.lastSeq = seq;
+    return true;
 }
 
 } // namespace opd2515_touch

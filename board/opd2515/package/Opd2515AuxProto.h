@@ -65,11 +65,62 @@ static inline bool rtcComputeNewCell(uint32_t rtcSec, uint64_t targetUnix,
     return true;
 }
 
+// Calendar floor from __DATE__ ("Mmm dd yyyy", English month names in every host locale),
+// less one day because the date is local to the build host.
+static constexpr uint64_t rtcParseCompileDateFloor(const char *d) {
+    if (!d) return kRtcMinValidUnix;
+    for (unsigned i = 0u; i < 11u; ++i) {
+        if (d[i] == '\0') return kRtcMinValidUnix;
+    }
+    if (d[11] != '\0' || d[3] != ' ' || d[6] != ' ') return kRtcMinValidUnix;
+    const char *months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    unsigned month = 12u;
+    for (unsigned i = 0u; i < 12u; ++i) {
+        if (d[0] == months[3u * i] && d[1] == months[3u * i + 1u] && d[2] == months[3u * i + 2u]) month = i;
+    }
+    const unsigned tens = (d[4] == ' ') ? 0u : static_cast<unsigned>(d[4] - '0');
+    const unsigned ones = static_cast<unsigned>(d[5] - '0');
+    unsigned year = 0u;
+    for (unsigned i = 7u; i < 11u; ++i) {
+        const unsigned v = static_cast<unsigned>(d[i] - '0');
+        if (v > 9u) return kRtcMinValidUnix;
+        year = year * 10u + v;
+    }
+    // The year bound also stops SOURCE_DATE_EPOCH=0 from underflowing below.
+    if (month > 11u || tens > 3u || ones > 9u || year < 2024u || year > 2049u) return kRtcMinValidUnix;
+    const unsigned day = tens * 10u + ones;
+    if (day < 1u || day > 31u) return kRtcMinValidUnix;
+    const uint64_t y = (month < 2u) ? year - 1u : year;
+    const uint64_t m = (month < 2u) ? month + 10u : month - 2u;
+    const uint64_t days = 365u * y + y / 4u - y / 100u + y / 400u + (153u * m + 2u) / 5u + day - 1u - 719468u;
+    const uint64_t floorSec = (days - 1u) * 86400u;
+    return (floorSec < kRtcMinValidUnix) ? kRtcMinValidUnix : floorSec;
+}
+
+enum RtcWallSource : uint8_t {
+    kRtcWallHardware      = 0,
+    kRtcWallFloorReadFail = 1, // probe or SPMI read failed
+    kRtcWallFloorBadCell  = 2, // SDAM cell empty or foreign
+    kRtcWallFloorStale    = 3, // valid cell, but earlier than this build
+};
+
+static inline RtcWallSource rtcResolveWallSeconds(bool hwReadOk, uint32_t rtcSec, uint32_t cellVal,
+                                                  uint64_t floorSec, uint64_t &outWall) {
+    outWall = floorSec;
+    if (!hwReadOk) return kRtcWallFloorReadFail;
+    uint64_t wall = 0ULL;
+    if (!rtcComputeWallSeconds(rtcSec, cellVal, &wall)) return kRtcWallFloorBadCell;
+    if (wall < floorSec) return kRtcWallFloorStale;
+    outWall = wall;
+    return kRtcWallHardware;
+}
+
 // ---- A3.3: 80% Charge Limit Hysteresis (SOCCP OUTPUT_SUSPEND prop=70) ----
 constexpr uint32_t kSoccpPropOutputSuspend = 70u; // 0x46: val=0 pause charge, val=1 resume charge
 constexpr uint32_t kChgLimitMinPct         = 60u;
 constexpr uint32_t kChgLimitMaxPct         = 100u;
 constexpr uint32_t kChgLimitHystPct        = 5u;
+constexpr uint32_t kChgAlwaysBelowPct      = 20u;   // an empty battery is charged, whatever was chosen
 
 struct ChargeLimitState {
     bool     enabled;
@@ -77,6 +128,8 @@ struct ChargeLimitState {
     bool     paused;        // true => prop=70 set to 0 (charging paused, USB still powers system)
     uint32_t pauseCount;
     uint32_t resumeCount;
+    bool     bypass;        // the user's "run from the charger": paused at any charge, not only at the limit
+    uint8_t  gapPct;        // charging starts again so far below the limit; 0 = kChgLimitHystPct
 };
 
 enum ChargeLimitAction : uint8_t {
@@ -100,7 +153,7 @@ static inline ChargeLimitAction chargeLimitEval(ChargeLimitState &st,
                                                 uint32_t socPct,
                                                 bool inputSuspActive) {
     // Safety: if disabled, invalid telemetry, unplugged, or input_suspend active -> ensure resumed.
-    if (!st.enabled || !telemetryValid || !usbOnline || inputSuspActive || st.limitPct >= 100u) {
+    if (!(st.enabled || st.bypass) || !telemetryValid || !usbOnline || inputSuspActive || (st.limitPct >= 100u && !st.bypass)) {
         if (st.paused) {
             st.paused = false;
             st.resumeCount++;
@@ -108,7 +161,7 @@ static inline ChargeLimitAction chargeLimitEval(ChargeLimitState &st,
         }
         return kChgActionNone;
     }
-    if (socPct < 20u) {
+    if (socPct < kChgAlwaysBelowPct) {
         if (st.paused) {
             st.paused = false;
             st.resumeCount++;
@@ -116,8 +169,14 @@ static inline ChargeLimitAction chargeLimitEval(ChargeLimitState &st,
         }
         return kChgActionNone;
     }
-    const uint32_t resumeFloor = (st.limitPct > kChgLimitHystPct)
-                               ? (st.limitPct - kChgLimitHystPct) : 50u;
+    if (st.bypass) {
+        if (st.paused || socPct < kChgAlwaysBelowPct + kChgLimitHystPct) return kChgActionNone;
+        st.paused = true;
+        st.pauseCount++;
+        return kChgActionPause;
+    }
+    const uint32_t gap = st.gapPct != 0u ? st.gapPct : kChgLimitHystPct;
+    const uint32_t resumeFloor = (st.limitPct > gap) ? (st.limitPct - gap) : 50u;
     if (!st.paused && socPct >= st.limitPct) {
         st.paused = true;
         st.pauseCount++;

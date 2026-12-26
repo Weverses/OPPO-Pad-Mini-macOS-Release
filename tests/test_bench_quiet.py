@@ -23,6 +23,7 @@ QUIET = """[pm] quiet mask=0x0 window=15042ms idle_exits=963/s
 [pm]   usbcon on=0 armed=0 waits=0 irq=0 stray=0 clock=0
 [pm]   wstick on=0 deferred=0 kicks=0 retries=0
 """
+INACTIVE = "[pm] quiet mask=0x0 idle gaps inactive\n" + QUIET[QUIET.index("[pm]   wifi"):]
 IDLE = ("[pm] idle mode=1 (0=wfi,1=c4,2=cl5,3=ss3) osi=0 wfi=16764836(5%) "
         "c4=32311800(94%) cl5=0(0%) ss3=0(0%) ui_skip=80493 fail=0 err=0")
 SNAP = "[sys] snap: chg_susp=0 gpu_dcvs=1 gpu_ifpc=1/100% cstate=1(95/0/0%) gov=1 press=0 bl_pct=67 smmu_err=0"
@@ -39,6 +40,13 @@ class QuietTests(unittest.TestCase):
                 bench.parse_quiet(QUIET.replace(bad, ""))
         with self.assertRaises(ValueError):
             bench.parse_quiet(QUIET.replace("61%", "96%"))
+
+    def test_inactive_is_status_not_a_measurement(self):
+        self.assertEqual(bench.parse_quiet(INACTIVE, allow_inactive=True)["mask"], 0)
+        with self.assertRaises(ValueError):
+            bench.parse_quiet(INACTIVE)
+        with self.assertRaises(ValueError):
+            bench.parse_quiet(INACTIVE.replace("retries=0", ""), allow_inactive=True)
 
     def test_power_requires_isolated_discharge(self):
         # OPD2515 .310, actual INPUT_SUSPEND sample. Serial mW truncates to an integer.
@@ -70,7 +78,8 @@ class QuietTests(unittest.TestCase):
                 self.commands.append(cmd)
                 if len(self.commands) > 1 and self.commands[-2] == "pm quiet 0x1":
                     raise TimeoutError("interrupted after first switch")
-                reply = {"sys id": "[opd-id] build_id=test boot=ramdisk", "pm quiet": QUIET,
+                reply = {"sys id": "[opd-id] build_id=test boot=ramdisk",
+                         "pm quiet": QUIET if "pm quiet reset" in self.commands else INACTIVE,
                          "sys snap": SNAP, "pm idle status": IDLE,
                          "pm quiet reset": "[pm] quiet mask=0x0, counters reset",
                          "pm quiet 0x1": "[pm] quiet mask=0x1, counters reset",

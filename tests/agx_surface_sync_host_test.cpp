@@ -1,266 +1,331 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host test (ASan+UBSan) of Opd2515AgxSurfaceSync.h: a CPU lock of a surface sees what the GPU wrote, without the writer
-// waiting. IOSurface.kext is modelled after the instructions of the 27.3 (26C5035r) collection:
-//   set_current_device_cache     marks the cache current, under the surface's lock
-//   synchronize_device_caches    takes the mark off, drops the lock, calls operations 0, 2, 3, takes the lock again; with
-//                                no current cache and a lock for writing it calls 2 and 3 on every cache
-//   lockSurface                  refuses (0xe00002cc) an "avoid sync" lock while a device is current
-
-#include "Opd2515AgxSurfaceSync.h"
+// Method 22 and metadata imports share the real table, submit collection and control callback.
+// Only IOSurface and the GPU are simulated. No timers or assumptions about thread scheduling.
+#include "Opd2515AgxSurface.h"
+#include "Opd2515AgxNmFallback.h"
 
 #include <atomic>
 #include <cassert>
-#include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
 
 namespace {
+using namespace opd2515_surface;
 
-// ---- the GPU: one ring, jobs retire in order
-struct Gpu {
-	std::mutex m;
-	std::condition_variable cv;
-	uint32_t issued = 0, retired = 0;
-	bool done(uint32_t f) { std::lock_guard<std::mutex> l(m); return (int32_t)(retired - f) >= 0; }
-	void retire(uint32_t f) { std::lock_guard<std::mutex> l(m); retired = f; cv.notify_all(); }
-	void wait(uint32_t f)
-	{
-		std::unique_lock<std::mutex> l(m);
-		cv.wait(l, [&] { return (int32_t)(retired - f) >= 0; });
-	}
+struct Object {
+    std::atomic<int> refs{1};
+    void retain() { ++refs; }
+    void release() { assert(--refs >= 0); }
+};
+struct Surface : Object {
+    struct Cache : Object {
+        Surface *owner;
+        explicit Cache(Surface *s) : owner(s) {}
+    } cache{this};
+    std::atomic<void *> current{nullptr};
+    uint32_t pixels = 0, valid = 0;
+    ~Surface() { assert(refs == 1 && cache.refs == 1); }
 };
 
-struct Surface;
-struct Cache {
-	Surface * surface;
-	int refs = 1;
+struct Rig {
+    std::vector<Entry> entries = std::vector<Entry>(kTableEntries);
+    Table t{entries.data(), kTableEntries, 0, 0};
+    Stats stats{};
+    std::mutex tableLock;
+    bool cpulock = true;
+    bool locked = false, compositor = false, hung = false, noCache = false;
+    unsigned controls = 0, lastLimit = 0;
+    uint32_t retired = 0, waiting = 0;
+    uint64_t clock = 0, signalled = 0;
+    std::mutex gate;
+    std::condition_variable cv;
+    bool pause = false;
+
+    ~Rig() { assert(!locked && t.used == 0); }
+    void lockTable() { tableLock.lock(); locked = true; }
+    void unlockTable() { locked = false; tableLock.unlock(); }
+    void release(void *o) { assert(!locked); static_cast<Object *>(o)->release(); }
+    void *cacheFor(void *s) {
+        assert(!locked);
+        if (noCache) return nullptr;
+        auto &c = static_cast<Surface *>(s)->cache;
+        c.retain();
+        return &c;
+    }
+    void setControl(void *) { assert(!locked); ++controls; }
+    void *current(void *s) { return static_cast<Surface *>(s)->current.load(); }
+    void setCurrent(void *p) {
+        uint32_t f;
+        assert(!locked && lastWrite(t, p, &f));  // fence visible before the mark
+        static_cast<Surface::Cache *>(p)->owner->current = p;
+    }
+    void markValid(void *p) { assert(!locked); ++static_cast<Surface::Cache *>(p)->owner->valid; }
+    uint64_t now() { return clock; }
+    bool done(uint32_t f) { return static_cast<int32_t>(retired - f) >= 0; }
+    uint32_t limitMs() { return waitLimitMs(compositor); }
+    int wait(uint32_t fence, uint32_t ms) {
+        assert(!locked);
+        std::unique_lock<std::mutex> l(gate);
+        waiting = fence;
+        lastLimit = ms;
+        cv.notify_all();
+        cv.wait(l, [&] { return !pause; });
+        clock += hung ? ms : 1;
+        return done(fence) ? 0 : -1;
+    }
+    void signal(void *, uint64_t v) { signalled = v; }
+    void finish(Surface &s, uint32_t f) {
+        std::lock_guard<std::mutex> l(gate);
+        s.pixels = retired = f;
+        pause = false;
+        cv.notify_all();
+    }
+    void waitStarted(uint32_t f) {
+        std::unique_lock<std::mutex> l(gate);
+        cv.wait(l, [&] { return waiting == f; });
+    }
+    bool cpuLock(Surface &s, bool write, bool avoid = false) {
+        if (avoid) return s.current == nullptr;
+        if (s.current.exchange(nullptr) || write) {
+            s.cache.retain();  // IOSurface owns a callback reference independently of any import
+            control(*this, t, stats, &s.cache, kCacheWait, 0);
+            control(*this, t, stats, &s.cache, kCacheRelease, 0);
+        }
+        return true;
+    }
+    uint32_t acquire(Surface &s) {
+        s.retain();
+        return static_cast<uint32_t>(attach(*this, t, stats, &s) + 1);
+    }
+    void give(uint32_t watch) { if (watch) detach(*this, t, static_cast<int>(watch - 1)); }
 };
 
-Gpu gpu;
-AgxSurfTable table;
-std::mutex table_lock;
-std::atomic<int> waits, giveBacks, waitedWithLock;
-
-struct Surface {
-	std::mutex lock;
-	std::atomic<std::thread::id> owner{};
-	Cache cache{ this };
-	Cache * current = nullptr;
-	std::atomic<int> pixels{ 0 };
-
-	void take() { lock.lock(); owner = std::this_thread::get_id(); }
-	void give() { owner = std::thread::id(); lock.unlock(); }
-	void setCurrent() { take(); current = &cache; give(); }
-	bool cpuLock(bool writes, bool avoidSync = false);
+struct Bo { Binding binding{}; uint32_t fence = 0; };
+struct Access { uint64_t handle; uint32_t offset, flags; };
+struct View { const uint8_t *acc; uint32_t acc_count, acc_stride; bool scoped; };
+struct Client {
+    Rig &r;
+    uint32_t watching = 0, bound = 0;
+    std::vector<Bo> bos;
+    explicit Client(Rig &rig, unsigned n = 1) : r(rig), bos(n) {}
+    ~Client() { close(); }
+    void freeBo(unsigned i) { r.give(remove(bos[i].binding, watching, bound)); }
+    void close() {
+        for (unsigned i = 0; i < bos.size(); ++i) freeBo(i);
+        assert(!watching && !bound);
+    }
+    bool name(unsigned i, Surface &s, uint32_t id, bool bind = true) {
+        uint32_t release = 0;
+        const bool ok = install(&bos[i].binding, r.acquire(s), id, bind, watching, bound, release, r.cpulock);
+        r.give(release);
+        return ok;
+    }
+    Writes collect(uint32_t f, bool scoped, std::initializer_list<Access> accesses, uint32_t stride = 16) {
+        std::vector<uint8_t> bytes(1 + accesses.size() * stride);
+        unsigned i = 1;  // the caller's wire need not be aligned
+        for (auto &a : accesses) { std::memcpy(bytes.data() + i, &a, sizeof(a)); i += stride; }
+        View v{bytes.data() + 1, static_cast<uint32_t>(accesses.size()), stride, scoped};
+        Writes w{};
+        w.collect(r.t, r.stats, bos.data(), static_cast<uint32_t>(bos.size()), bound, v, f,
+                  [&](uint64_t h) -> Bo * { return h && h <= bos.size() ? &bos[h - 1] : nullptr; }, r.cpulock);
+        return w;
+    }
+    void submit(uint32_t f, uint32_t access) {
+        auto w = collect(f, true, {{1, 0, (access << 30) | 1u}});
+        w.publish(r, r.t, r.stats, f);
+    }
 };
 
-// ---- the driver's side, as in Opd2515AgxAccelerator.cpp
-void
-control(Cache * cache, unsigned op)
-{
-	if (op == kAgxSurfWait) {
-		uint32_t fence = 0;
-		bool pending;
-
-		waitedWithLock += cache->surface->owner == std::this_thread::get_id();
-		{
-			std::lock_guard<std::mutex> l(table_lock);
-			pending = agx_surf_fence(&table, cache, &fence);
-		}
-		if (pending && !gpu.done(fence)) {
-			waits++;
-			gpu.wait(fence);
-		}
-	} else if (op == kAgxSurfRelease) {
-		giveBacks++;
-		cache->refs--;
-	}
+void wireAndRefusal() {
+    BindRequest b{}, input{0x100000023ULL, 42, 0};
+    uint8_t data[17];
+    std::memcpy(data + 1, &input, sizeof(input));
+    assert(decodeBind(data + 1, 16, b) && b.handle == input.handle && b.surface_id == 42);
+    assert(!decodeBind(nullptr, 16, b) && !decodeBind(&input, 15, b) && !decodeBind(&input, 17, b));
+    for (BindRequest bad : {BindRequest{0, 42, 0}, BindRequest{1, 0, 0}, BindRequest{1, 42, 1}})
+        assert(!decodeBind(&bad, sizeof(bad), b));
+    for (unsigned mask = 0; mask < 16; ++mask)
+        assert(canBind(mask & 1, mask & 2, mask & 4, mask & 8) == (mask == 15));
+    const Span pages = spanOf(8192, [](uint64_t off) { return 0x8000 + off; });
+    assert(isItsMemory(pages, 8192, [](uint64_t off) { return 0x8000 + off; }));
+    assert(!isItsMemory(pages, 8192, [](uint64_t off) { return off ? 0xb000ULL : 0x8000ULL; }));
+    Rig r;
+    Surface a, b2;
+    Client c(r);
+    r.noCache = true;
+    assert(!c.name(0, a, 7) && r.t.used == 0 && a.refs == 1);
+    r.noCache = false;
+    assert(c.name(0, a, 7) && c.name(0, a, 7));
+    assert(!c.name(0, b2, 8) && !c.name(0, b2, 8, false));
+    assert(c.watching == 1 && c.bound == 1 && r.t.used == 1 && b2.refs == 1);
+    assert(r.t.entries[c.bos[0].binding.watch - 1].refs == 1);
+    uint32_t release = 0;
+    assert(!install(nullptr, r.acquire(b2), 8, true, c.watching, c.bound, release));
+    r.give(release);  // close between lookup and commit
+    assert(b2.refs == 1 && b2.cache.refs == 1);
+    c.freeBo(0);
+    assert(r.t.used == 0 && !c.bound && !c.watching);
+    assert(c.name(0, a, 7, false) && c.name(0, a, 7) && c.bound == 1 && c.watching == 1);
 }
 
-bool
-Surface::cpuLock(bool writes, bool avoidSync)
-{
-	take();
-	if (avoidSync && current != nullptr) {
-		give();
-		return false;
-	}
-	if (Cache * c = current; c != nullptr) {
-		c->refs++;
-		current = nullptr;
-		give();
-		control(c, 0);
-		control(c, kAgxSurfWait);
-		control(c, kAgxSurfRelease);
-		take();
-	} else if (writes) {
-		cache.refs++;
-		give();
-		control(&cache, kAgxSurfWait);
-		control(&cache, kAgxSurfRelease);
-		take();
-	}
-	give();
-	return true;
+void pixelsAndWriterProgress() {
+    Rig r;
+    Surface s;
+    Client c(r);
+    s.pixels = 1;
+    assert(r.cpuLock(s, false) && s.pixels == 1); // without a mark, stale pixels
+    assert(c.name(0, s, 7));
+    for (unsigned f = 1; f <= 100; ++f) c.submit(f, 2);
+    assert(!r.done(100) && !r.stats.waited && s.valid == 100 && !r.cpuLock(s, true, true));
+    r.pause = true;
+    std::thread reader([&] { assert(r.cpuLock(s, false) && s.pixels == 100); });
+    r.waitStarted(100);
+    assert(!s.current && s.pixels == 1);
+    r.finish(s, 100);
+    reader.join();
+    assert(r.cpuLock(s, false) && r.stats.waited == 1 && !r.stats.late);
+    c.submit(101, 3);
+    s.current = nullptr;  // a CPU writer consults the list even after a reader took the mark
+    r.pause = true;
+    std::thread writer([&] { assert(r.cpuLock(s, true) && s.pixels == 101); });
+    r.waitStarted(101);
+    r.finish(s, 101);
+    writer.join();
+    assert(r.stats.waited == 2);
 }
 
-// a submission that writes the surface; the GPU finishes it when retire() says so
-uint32_t
-submit(Surface & s)
-{
-	const uint32_t f = ++gpu.issued;
-
-	{
-		std::lock_guard<std::mutex> l(table_lock);
-		assert(agx_surf_written(&table, &s.cache, f));
-	}
-	s.setCurrent();
-	return f;
+void sharedWritersAndUnscoped() {
+    Rig r;
+    Surface s, own, advisory, other;
+    Client legacy(r), app(r, 4), peer(r);
+    assert(legacy.name(0, s, 1, false) && app.name(0, s, 1) && app.name(1, own, 2));
+    assert(app.name(2, advisory, 3, false) && app.name(3, s, 1) && peer.name(0, other, 4));
+    assert(r.t.used == 4 && s.refs == 2 && s.cache.refs == 2);
+    legacy.submit(1, 2);
+    app.submit(2, 1);
+    assert(!s.current);
+    app.submit(3, 2);
+    legacy.submit(4, 3);
+    uint32_t f = 0;
+    assert(lastWrite(r.t, &s.cache, &f) && f == 4 && !own.current);
+    auto w = app.collect(5, false, {});
+    w.publish(r, r.t, r.stats, 5);
+    assert(lastWrite(r.t, &s.cache, &f) && f == 5 && s.valid == 3); // alias marked once
+    assert(own.current && !advisory.current && !other.current);
+    assert(app.bos[0].fence == 5 && app.bos[1].fence == 5 && app.bos[3].fence == 5);
+    auto partial = app.collect(6, false, {{99, 0, 0xc0000001u}, {3, 0, 0xc0000001u}}, 24);
+    partial.publish(r, r.t, r.stats, 6);
+    assert(advisory.current && !other.current && r.stats.unscoped == 2);
+    assert(lastWrite(r.t, &own.cache, &f) && f == 6);
+    app.close();
+    assert(lastWrite(r.t, &s.cache, &f) && f == 6 && r.t.used == 2);
+    legacy.close();
+    assert(!lastWrite(r.t, &s.cache, &f));
 }
 
-void
-finish(Surface & s, uint32_t f, int pixels, int ms)
-{
-	std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-	s.pixels = pixels;
-	gpu.retire(f);
+void refusalAndRecycling() {
+    Rig r;
+    std::vector<Surface> ss(kTableEntries + 1);
+    Client c(r, kTableEntries + 1);
+    for (unsigned i = 0; i < kTableEntries; ++i) assert(c.name(i, ss[i], i + 1));
+    assert(!c.name(kTableEntries, ss.back(), 5000) && ss.back().refs == 1 && r.t.full == 1);
+    auto w = c.collect(100, false, {});
+    c.close();  // a snapshot holds all slots even when the last connection disappears
+    assert(r.t.used == kTableEntries);
+    w.publish(r, r.t, r.stats, 100);
+    assert(r.t.used == 0);
+    for (unsigned i = 0; i < kTableEntries; ++i) assert(ss[i].valid == 1 && ss[i].refs == 1);
+    assert(c.name(0, ss[0], 1));
+    uint32_t f;
+    assert(!lastWrite(r.t, &ss[0].cache, &f));
+    c.submit(0xfffffff0u, 3);
+    c.submit(5, 3);
+    c.submit(0xfffffff8u, 3);
+    assert(lastWrite(r.t, &ss[0].cache, &f) && f == 5);
 }
 
-// Without the mark a lock returns at once and reads the old picture: the fault this file exists for.
-void
-testOldKernelReadsStalePixels()
-{
-	Surface s;
-
-	s.pixels = 1;
-	const uint32_t f = ++gpu.issued;                /* a submission nobody told IOSurface about */
-	std::thread g(finish, std::ref(s), f, 2, 30);
-	assert(s.cpuLock(false));
-	assert(s.pixels == 1);
-	g.join();
-	assert(s.pixels == 2);
+void limitsAndSignal() {
+    for (bool ws : {false, true}) {
+        Rig r;
+        Surface s;
+        Client c(r);
+        assert(c.name(0, s, 2));
+        c.submit(1, 2);
+        r.compositor = ws;
+        r.hung = true;
+        assert(r.cpuLock(s, false));
+        assert(r.lastLimit == (ws ? 50u : 250u) && r.stats.late == 1 && r.stats.waitedAbs == r.lastLimit);
+        r.finish(s, 1);
+        SignalRequest request{9, 77, &s, -1};
+        control(r, r.t, r.stats, &s.cache, kCacheSignal, reinterpret_cast<uintptr_t>(&request));
+        assert(r.signalled == 77 && request.result == 0 && r.stats.signals == 1);
+    }
 }
 
-void
-testLockWaitsForTheWrite()
-{
-	Surface s;
-	AgxSurfRecord r;
-
-	assert(agx_surf_bind(&table, &s.cache, &r));
-	for (int round = 0; round < 3; round++) {
-		const int before = waits;
-		const uint32_t f = submit(s);
-		std::thread g(finish, std::ref(s), f, 10 + round, 20);
-
-		assert(!s.cpuLock(true, true));         /* "avoid sync" is refused, not answered with old pixels */
-		assert(s.cpuLock(round & 1));
-		assert(s.pixels == 10 + round && waits == before + 1);
-		assert(s.cpuLock(false) && waits == before + 1);        /* nothing new: no wait */
-		g.join();
-	}
-	assert(waitedWithLock == 0 && s.cache.refs == 1);
-	assert(agx_surf_unbind(&table, &s.cache) == &r && table.records == 0);
+void disableAfterBind() {
+    Rig r;
+    Surface s, other, legacy;
+    Client c(r, 3);
+    assert(c.name(0, s, 7) && c.name(1, legacy, 8, false));
+    c.submit(10, 2);
+    r.cpulock = false;
+    assert(!c.name(2, other, 9) && c.bound == 1 && r.t.used == 2);
+    assert(r.cpuLock(s, false) && r.waiting == 10 && r.stats.waited == 1);
+    auto scoped = c.collect(11, true, {{1, 0, 0x80000001u}, {2, 0, 0xc0000001u}});
+    scoped.publish(r, r.t, r.stats, 11);
+    assert(c.bos[0].fence == 11 && !legacy.current);
+    assert(r.cpuLock(s, false) && r.waiting == 11 && r.stats.waited == 2);
+    auto plain = c.collect(12, false, {});
+    plain.publish(r, r.t, r.stats, 12);
+    assert(c.bos[0].fence == 12 && r.cpuLock(s, false) && r.waiting == 12);
+    c.freeBo(0);
+    uint32_t fence;
+    assert(!lastWrite(r.t, &s.cache, &fence) && !c.bound);
 }
 
-// The writer goes on at once: submitting does not wait for the GPU.
-void
-testWriterDoesNotWait()
-{
-	Surface s;
-	AgxSurfRecord r;
-	const int before = waits;
-
-	agx_surf_bind(&table, &s.cache, &r);
-	for (int i = 0; i < 100; i++) {
-		submit(s);
-	}
-	assert(waits == before && !gpu.done(gpu.issued));
-	gpu.retire(gpu.issued);
-	assert(s.cpuLock(false) && waits == before);
-	agx_surf_unbind(&table, &s.cache);
+void closeDuringWaitAndFallback() {
+    assert(agx_selectors_valid(0, true) && agx_selectors_valid(1, false) && !agx_selectors_valid(1, true));
+    Rig r;
+    Surface s;
+    Client c(r);
+    assert(c.name(0, s, 42));
+    c.submit(9, 2);
+    r.pause = true;
+    std::thread reader([&] { assert(r.cpuLock(s, false) && s.pixels == 9); });
+    r.waitStarted(9);
+    agx_nmfb fb{};
+    const bool offered = agx_offer_surface_bind(&fb, true, true);
+    assert(offered && !agx_offer_surface_bind(&fb, false, true) && !agx_offer_surface_bind(&fb, true, false));
+    for (int pid : {11, 12}) {
+        assert(agx_nmfb_told(&fb, pid, 0));
+        agx_nmfb_left(&fb, pid, 0, true);
+    }
+    assert(fb.off && offered && !agx_offer_surface_bind(&fb, true, true) && s.cache.refs == 3);
+    c.close();
+    assert(r.t.used == 0 && s.cache.refs == 2);
+    Client next(r);
+    assert(next.name(0, s, 42, false));
+    next.submit(10, 3);
+    r.finish(s, 9);
+    reader.join();
+    uint32_t f;
+    assert(lastWrite(r.t, &s.cache, &f) && f == 10 && r.stats.waited == 1 && !r.stats.late);
+    next.close();
+    assert(s.cache.refs == 1 && s.refs == 1);
 }
+} // namespace
 
-// A CPU writer waits for the last GPU write too, although a reader took the mark off before.
-void
-testCpuWriterWaitsWithoutMark()
-{
-	Surface s;
-	AgxSurfRecord r;
-
-	agx_surf_bind(&table, &s.cache, &r);
-	const uint32_t f = submit(s);
-	std::thread g(finish, std::ref(s), f, 5, 30);
-	std::thread reader([&] { s.cpuLock(false); });
-	std::this_thread::sleep_for(std::chrono::milliseconds(8));
-	assert(s.cpuLock(true) && s.pixels == 5);
-	reader.join();
-	g.join();
-	agx_surf_unbind(&table, &s.cache);
-}
-
-void
-testSharedAndRecycled()
-{
-	static AgxSurfTable t;
-	std::vector<AgxSurfRecord> pool(300);
-	std::vector<char> keys(300 * 64);
-	uint32_t f = 0;
-
-	for (int i = 0; i < 300; i++) {                 /* every bucket is used many times over */
-		assert(agx_surf_bind(&t, &keys[i * 64], &pool[i]));
-	}
-	assert(t.records == 300);
-	AgxSurfRecord extra;
-	assert(!agx_surf_bind(&t, &keys[64], &extra));  /* a second import of a surface */
-	assert(agx_surf_written(&t, &keys[64], 7) && !agx_surf_fence(&t, &keys[0], &f));
-	assert(agx_surf_unbind(&t, &keys[64]) == nullptr);
-	assert(agx_surf_fence(&t, &keys[64], &f) && f == 7);    /* still known through the first */
-	assert(agx_surf_unbind(&t, &keys[64]) == &pool[1]);
-	assert(!agx_surf_fence(&t, &keys[64], &f) && !agx_surf_written(&t, &keys[64], 8));
-	assert(agx_surf_unbind(&t, &keys[64]) == nullptr);
-	assert(agx_surf_bind(&t, &keys[64], &pool[1]) && !agx_surf_fence(&t, &keys[64], &f));   /* a new surface there */
-	for (int i = 0; i < 300; i++) {
-		assert(agx_surf_unbind(&t, &keys[i * 64]) == &pool[i]);
-	}
-	assert(t.records == 0);
-	for (AgxSurfRecord * b : t.bucket) {
-		assert(b == nullptr);
-	}
-}
-
-void
-testFenceOrder()
-{
-	static AgxSurfTable t;
-	AgxSurfRecord r;
-	int key = 0;
-	uint32_t f = 0;
-
-	agx_surf_bind(&t, &key, &r);
-	agx_surf_written(&t, &key, 0xfffffff0u);
-	agx_surf_written(&t, &key, 5);                  /* the counter wrapped */
-	assert(agx_surf_fence(&t, &key, &f) && f == 5);
-	agx_surf_written(&t, &key, 0xfffffff8u);        /* two connections, reported out of order */
-	assert(agx_surf_fence(&t, &key, &f) && f == 5);
-	assert(agx_surf_unbind(&t, &key) == &r);
-}
-
-}
-
-int
-main()
-{
-	testOldKernelReadsStalePixels();
-	testLockWaitsForTheWrite();
-	testWriterDoesNotWait();
-	testCpuWriterWaitsWithoutMark();
-	testSharedAndRecycled();
-	testFenceOrder();
-	std::printf("agx_surface_sync_host_test: 6/6 passed (%d waits, %d references given back)\n", waits.load(),
-	    giveBacks.load());
-	return 0;
+int main() {
+    wireAndRefusal();
+    pixelsAndWriterProgress();
+    sharedWritersAndUnscoped();
+    refusalAndRecycling();
+    limitsAndSignal();
+    disableAfterBind();
+    closeDuringWaitAndFallback();
+    std::puts("agx_surface_sync_host_test: PASS (bind, pixels, mixed clients, unscoped, recycling, timeout, close/fallback)");
 }

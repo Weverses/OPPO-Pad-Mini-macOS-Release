@@ -45,8 +45,10 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 
+extern "C" int opd2515_sleep_on_its_way(void);   // Opd2515Sleep.cpp
 extern "C" {
 extern void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVol);
+extern int  opd2515_buttons_is_screen_off(void);
 extern void opd2515_gov_wake_on_input(uint64_t nowAbs);
 volatile uint64_t opd2515_ui_touch_abs      = 0;
 volatile uint64_t opd2515_ui_hid_abs        = 0;
@@ -1052,6 +1054,20 @@ static IOReturn handleKbdInjectSetReport(IOMemoryDescriptor *report) {
             }
             return kIOReturnSuccess;
         }
+        case opd2515_kbd::kKbdOpUserInputPing: {
+            // External HID bridge (e.g. Bluetooth trackpad) active-input hint:
+            // refresh ui_hid_abs + wake CPU/GPU governor only while screen is on,
+            // with zero impact on 6KRO keyboard state, direct-touch rects, or idle/video power.
+            if (opd2515_buttons_is_screen_off() == 0) {
+                const uint64_t now = mach_absolute_time();
+                uint64_t ns = 0ULL;
+                absolutetime_to_nanoseconds(now, &ns);
+                __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+                __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
+                opd2515_gov_wake_on_input(now);
+            }
+            return kIOReturnSuccess;
+        }
         default:
             __atomic_fetch_add(&gKbdInjectErrCnt, 1u, __ATOMIC_RELAXED);
             return kIOReturnBadArgument;
@@ -1100,7 +1116,7 @@ void kbdWorkerThread(void *, wait_result_t) {
         if (!haveEv) {
             checkKbdStuckKeyWatchdog(__atomic_load_n(&gKbdDev, __ATOMIC_ACQUIRE));
             const uint32_t kaSec = __atomic_load_n(&gKeepaliveSec, __ATOMIC_ACQUIRE);
-            if (kaSec > 0 && __atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) {
+            if (kaSec > 0 && __atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE) && !opd2515_sleep_on_its_way()) {
                 uint64_t now = mach_absolute_time(), dtNs = 0;
                 if (now > lastKeepaliveAbs) {
                     absolutetime_to_nanoseconds(now - lastKeepaliveAbs, &dtNs);
@@ -1658,12 +1674,12 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
         }
         if (split.emitTrackpadFrame) {
             opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
-                gGesture, mode, split.tpCount, split.tpXs, split.tpYs, split.tpIds, nowMs);
+                gGesture, mode, split.tpCount, split.tpXs, split.tpYs, split.tpIds, nowMs, cancelMask);
             applyGestureOutput(go);
         }
     } else if (mode == opd2515_touch::kModeTouch) {
         opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
-            gGesture, mode, count, xs, ys, ids, nowMs);
+            gGesture, mode, count, xs, ys, ids, nowMs, cancelMask);
         if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
             if (go.cancelDirectTouch) {
                 t->sendTouchCancelFrame(captureAbs);

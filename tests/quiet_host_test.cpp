@@ -172,7 +172,25 @@ static void testInterrupts() {
     }
 }
 
+static void testIrqDrain() {
+    OpdIrqGate gate{};
+    assert(!opd_irq_enter(&gate) && opd_irq_drained(&gate));
+    opd_irq_open(&gate);
+    assert(opd_irq_enter(&gate));
+    opd_irq_close(&gate); // quiet off while the primary is in flight
+    assert(!opd_irq_enter(&gate) && !opd_irq_drained(&gate));
+    opd_irq_leave(&gate);
+    assert(opd_irq_drained(&gate) && !opd_irq_active(&gate));
+    assert(!opd_irq_enter(&gate)); // retained route, polling bring-up
+    opd_irq_open(&gate); // re-enable with a fresh register snapshot
+    assert(opd_irq_enter(&gate));
+    opd_irq_leave(&gate);
+    opd_irq_close(&gate);
+    assert(opd_irq_drained(&gate));
+}
+
 int main() {
+    testIrqDrain();
     testMask();
     testWake();
     testParking();

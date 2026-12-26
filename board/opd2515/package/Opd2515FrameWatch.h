@@ -9,6 +9,7 @@
 // GPU's interrupt and the governor's worker. Nobody waits: a call that finds another one inside gives up its sample.
 #pragma once
 #include "Opd2515PowerProto.h"
+#include "Opd2515FrameGovernor.h"
 
 namespace opd2515_power {
 
@@ -92,6 +93,9 @@ public:
         watch_ = {};
         kick_ = {};
         ended_ = before_ = 0;
+        target_ = retired_ = 0;
+        __atomic_store_n(&lost_, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&changed_, 0ull, __ATOMIC_RELEASE);
         count_ = 0;
         leave();
         return true;
@@ -125,6 +129,23 @@ private:
     uint64_t changed_ = 0;
     FrameRun runs_[kRuns] = {};
     uint32_t count_ = 0, taken_ = 0, lost_ = 0;
+};
+
+// A hardware restart invalidates frame timing even if no sleep or mode
+// change occurred. Commit the new counters only after the watch is drained.
+struct FrameEpoch {
+    uint32_t sleep, restart;
+
+    bool changed(uint32_t epoch, uint32_t restarts) const {
+        return sleep != epoch || restart != restarts;
+    }
+    bool reset(FrameWatch &watch, FrameGovernor &clock, uint32_t epoch, uint32_t restarts) {
+        if (!watch.reset()) return false;
+        clock = {};
+        sleep = epoch;
+        restart = restarts;
+        return true;
+    }
 };
 
 } // namespace opd2515_power

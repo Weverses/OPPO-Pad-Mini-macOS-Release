@@ -24,18 +24,100 @@ static void testOpd2Policies() {
     assert(gpu.step(1060, true, 49, 16, true) == 14);
     assert(gpu.step(1150, true, 50, 16, true) == 0);
     assert(gpu.step(1000, false, 500, 16, true) == 0);
+    BoardCooling steady{};
+    ThermalDomainCap hard{};
+    hard.init(16, 5);
+    for (unsigned i = 0; i < 16; ++i) {
+        steady.stepCpu(hard, 1050, true, false, i % 8 == 0, 1200 + i * 12);
+        assert(hard.effectiveCeiling() == 15);
+    }
+    steady.forgetTrend();
+    steady.stepCpu(hard, 500, true, false, true, 1390, true);
+    assert(hard.effectiveCeiling() == 15 && steady.state == 1);
+    steady.stepCpu(hard, 1120, true, false, false, 1400);
+    assert(hard.capIdx <= 2 && hard.effectiveCeiling() <= 2);
+    steady.stepCpu(hard, 1140, false, false, false, 1401);
+    assert(hard.capIdx == 0);
+    hard.init(16, 5);
+    steady = {};
+    steady.stepCpu(hard, 0, false, true, true, 2000);
+    steady.stepCpu(hard, 600, true, false, false, 2012);
+    assert(hard.effectiveCeiling() == 0);
+    steady.stepCpu(hard, 600, true, false, true, 2100);
+    assert(hard.effectiveCeiling() == 1);
+    hard.forgetTrend();
+    steady.stepCpu(hard, 600, true, false, true, 3099);
+    assert(hard.effectiveCeiling() == 1);
+    steady.stepCpu(hard, 600, true, false, true, 3100);
+    assert(hard.effectiveCeiling() == 2);
+
+    hard.init(16, 5);
+    for (unsigned i = 1; i <= 8; ++i) hard.step20ms(1050, i == 8, 1000 + 12 * i, 800, 860, 920, true);
+    const auto held = hard.pceilIdx;
+    const auto dropped = hard.lastCeilDropMs;
+    hard.forgetTrend(); // announcement
+    hard.forgetTrend(); // cancellation or wake
+    assert(!hard.histCount && !hard.histAt && hard.prevTempDeciC == kTsensInvalidDeciC);
+    assert(hard.capIdx == 0 && hard.pceilIdx == held && hard.lastCeilDropMs == dropped);
+    hard.step20ms(900, false, 1108, 800, 860, 920, true);
+    assert(hard.effectiveCeiling() == 0);
+
     const auto &board = thermalPolicyParams(kThermalProfileBoard);
     const auto &bal = thermalPolicyParams(kThermalProfileBalanced);
     assert(board.shellOffsetDeciC == bal.shellOffsetDeciC);
     for (unsigned i = 0; i < 4; ++i) assert(board.gpuShellCapMhz[i] == bal.gpuShellCapMhz[i]);
     int32_t grid[kTsensCtrlCount][kTsensMaxSensors]{};
+    // Empty hardware answers 0 or -1, including before blind debounce expires.
+    for (const int32_t empty : {0, -1}) {
+        for (auto &ctrl : grid) for (auto &v : ctrl) v = empty;
+        TsensSummary ts{};
+        tsensSummarize(grid, &ts);
+        ThermalBlind blind{};
+        assert(dieUnseen(ts) && blind.step(true, 12) == ThermalBlind::kSees);
+        uint32_t never[kTsensCtrlCount]{};
+        assert(!zoneComplete(grid, 0, 1, never) && !zoneComplete(grid, 2, 3, never));
+        assert(!zoneComplete(grid, 5, 5, never) && !sensorReading(empty));
+        assert(wakeLevel(7, 1, 17, zoneComplete(grid, 5, 5, never)) == 1);
+    }
+    for (auto &ctrl : grid) for (auto &v : ctrl) v = 500;
     assert(zoneComplete(grid, 0, 1));
+    // A console sample while the governor reads the case, four ms after
+    // approval. The fallback temperature is plausible but the GPU is blind.
+    BoostSamples samples{};
+    auto observe = [&] {
+        samples.record(zoneComplete(grid, 0, 1), zoneComplete(grid, 2, 3), zoneComplete(grid, 5, 5));
+        return samples.serial;
+    };
+    samples.approve(observe(), 1000);
+    assert(samples.ready(1004));
+    const auto governor = observe();
+    for (auto &v : grid[5]) v = 0;
+    observe();
+    TsensSummary partial{};
+    tsensSummarize(grid, &partial);
+    assert(!dieUnseen(partial) && groupTempDeciC(partial.gpuMaxDeciC, partial.overallMaxDeciC) == 500);
+    assert(!samples.ready(1004) && wakeLevel(7, 1, 17, samples.ready(1004)) == 1);
+    samples.approve(governor, 1004);
+    assert(!samples.ready(1004));
+    for (auto &v : grid[5]) v = 500;
+    const auto latest = observe();
+    samples.approve(governor, 1004); // same millisecond, not the same sample
+    assert(!samples.ready(1004));
+    samples.approve(latest, 1004);
+    assert(samples.ready(1052) && !samples.ready(1053));
+    for (auto &v : grid[0]) v = -1;
+    observe();
+    assert(!samples.ready(1005));
+    for (auto &v : grid[0]) v = 500;
     grid[1][11] = kTsensInvalidDeciC;
     assert(!zoneComplete(grid, 0, 1) && zoneComplete(grid, 2, 3));
     // A sensor silent since boot does not count, one that went silent does.
     uint32_t seen[kTsensCtrlCount]{};
     for (unsigned c = 0; c < kTsensCtrlCount; ++c) seen[c] = (1u << kTsensCtrls[c].numSensors) - 1u;
-    assert(!zoneComplete(grid, 0, 1, seen));
+    for (int32_t v : {0, -1, kTsensInvalidDeciC}) {
+        grid[1][11] = v;
+        assert(!zoneComplete(grid, 0, 1, seen));
+    }
     seen[1] &= ~(1u << 11);
     assert(zoneComplete(grid, 0, 1, seen));
     for (unsigned i = 0; i < kTsensCtrls[3].numSensors; ++i) grid[3][i] = kTsensInvalidDeciC;
@@ -130,11 +212,51 @@ static void testOpd2Policies() {
     assert(late.khz() == 792000);
     GpuDcvsState dcvs{};
     constexpr uint32_t table[] = {0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891};
+    assert(fastSwapInterval(18000000, 40, false) && !fastSwapInterval(33000000, 40, false));
+    assert(fastSwapInterval(33000000, 40, true) && !fastSwapInterval(33000000, 18, true));
+    auto atLoad = [&](bool input, bool swaps, bool ready) {
+        dcvs.init(1, 11, 5);
+        const bool ui = uiDemand(input, swaps, ready);
+        return gpuDcvsStep(table, dcvs, 14400000, 16000000, true, ui, 0, true, 0, 3000,
+                           ui ? 50 : 85, 860, 810, bal.gpuShellCapMhz);
+    };
+    assert(atLoad(false, true, false) == atLoad(false, false, false));
+    assert(atLoad(false, true, true) == 11 && atLoad(true, true, false) == 11);
+    assert(atLoad(true, false, false) == 11);
     dcvs.init(1, 11, 5);
     assert(gpuDcvsStep(table, dcvs, 16000000, 16000000, true, true, 850, false, 2, 1,
-                       50, 1050, 1000, board.gpuShellCapMhz, 11, 11) == 6);
+                       50, 1050, 1000, board.gpuShellCapMhz, 11, 0, 11) == 6);
     assert(gpuDcvsStep(table, dcvs, 16000000, 16000000, true, true, 850, false, 0, 2,
-                       50, 1050, 1000, board.gpuShellCapMhz, 3, 11) == 3);
+                       50, 1050, 1000, board.gpuShellCapMhz, 3, 0, 11) == 3);
+    // Frame demand changes only the estimate. The low pressure entry is
+    // a real ceiling, even when the owner's floor would ask for more.
+    const uint32_t saver[] = {646, 646, 500, 403};
+    assert(gpuDcvsStep(table, dcvs, 16000000, 16000000, true, true, 850, false, 0, 3,
+                       50, 1050, 1000, saver, 11, 891, 11) == 6);
+    assert(gpuDcvsStep(table, dcvs, 0, 16000000, true, true, 850, false, 0, 4,
+                       50, 1050, 1000, nullptr, 11, 0, 1) == 5);
+    assert(gpuDcvsStep(table, dcvs, 0, 16000000, true, false, 850, false, 0, 5,
+                       50, 1050, 1000, nullptr, 11, 714, 1) == 7);
+    assert(gpuDcvsStep(table, dcvs, 16000000, 16000000, true, true, 850, false, 3, 6,
+                       50, 1050, 1000, kBlindGpuMhz, 11, 891, 11) == 1);
+    dcvs.init(11, 11, 5);
+    BoardCooling gx{};
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto ceiling = 1 + gx.step(1050, true, i * 96, 10, true);
+        assert(gpuDcvsStep(table, dcvs, 16000000, 16000000, true, true, 1050, true, 0, i * 96,
+                           50, 1150, 1000, nullptr, ceiling, 0, 11) == 10);
+    }
+    assert(gpuDcvsStep(table, dcvs, 16000000, 16000000, true, true, 1150, true, 0, 800,
+                       50, 1150, 1000, nullptr, 11, 0, 11) == 1);
+    dcvs.lastThermRiseMs = 750;
+    auto upstream = dcvs;
+    assert(upstream.parkOpp(5, false) == 5 && dcvs.parkOpp(5, true) == 1);
+    upstream.resume(5, 11, 5, false);
+    assert(upstream.curOpp == 5 && upstream.thermalCapOpp == 11 && !upstream.lastThermRiseMs);
+    dcvs.resume(1, 11, 5, true);
+    assert(dcvs.thermalCapOpp == 1 && dcvs.lastThermRiseMs == 750 && !dcvs.fullRunMs);
+    assert(gpuDcvsStep(table, dcvs, 16000000, 16000000, true, true, 840, true, 0, 10000,
+                       50, 860, 810) == 1);
     MemoryDemand memory{};
     assert(!memory.step(UINT64_MAX - 3, true, 0) && !memory.step(3, true, 7));
     assert(memory.step(UINT64_MAX - 1, true, 8) && memory.step(61, false, 0) && !memory.step(62, false, 0));

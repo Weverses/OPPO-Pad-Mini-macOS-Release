@@ -11,9 +11,8 @@
 //       * Volume Down: PM8550  SID 1, pinctrl@8800 gpio6 (PPID 0x18d), INT_RT_STS(0x10) bit 0 (active LOW)
 //
 // Read-Only Bus Architecture:
-//   - Key levels come from the hardware read-only SPMI Observer channel (`obsrvr@0x0c4c0000`, OP_EXT_READL) and nothing else.
-//   - While OPD_QUIET_BTN is off, NEVER touches SPMI write channels (`chnls@0x0c900000`), PDC, or PMIC IRQ config registers.
-//     Once it is on, the two key peripherals' own interrupt registers are programmed as the stock kernel does it (KeyIrq below).
+//   - Never writes to the PMICs itself; the keys' interrupts are set up in Opd2515PmicIrq.cpp.
+//   - Uses ONLY the hardware read-only SPMI Observer channel (`obsrvr@0x0c4c0000`, OP_EXT_READL).
 //   - All MMIO accesses use noinline non-writeback ldr/str (Gunyah EL2 ISV=1 compliant).
 //   - Delivers native macOS Volume Up (0x00E9) / Volume Down (0x00EA) / Wake / Brightness combos
 //     via existing Opd2515TouchHid Consumer Control HID Report ID 4.
@@ -30,9 +29,11 @@
 #include "Opd2515Dp.h"
 #include "Opd2515Sensors.h"
 #include "Opd2515Camera.h"
+#include "Opd2515ButtonsProto.h"
 #include "Opd2515Quiet.h"
 
 extern "C" {
+int  reboot_kernel(int howto, char *message);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void opd2515_hid_consumer_set(uint16_t usage);
@@ -49,9 +50,12 @@ int  opd2515_sensors_get_telemetry(int32_t accel[3], int8_t *orient, uint8_t *al
 }
 
 extern "C" void opd2515_penchg_set_screen_on(int on);
+extern "C" void opd2515_battery_wake_if_slow(void);
 extern "C" void opd2515_flash_set_screen_off(int off);
 extern "C" int  opd2515_lpm_is_sleeping(void);
 extern "C" volatile uint64_t opd2515_ui_touch_abs;
+extern "C" void opd2515_pmic_irq_init(uint32_t volDownPpid, void (*keyDown)(void));
+extern "C" int opd2515_pmic_keys_armed(void);
 
 namespace {
 
@@ -72,7 +76,7 @@ constexpr uint32_t kStatusErrMask  = 0x0eu;
 
 constexpr uint8_t  kRegType        = 0x04u;
 constexpr uint8_t  kRegSubtype     = 0x05u;
-constexpr uint8_t  kRegIntRtSts    = OPD_PMIC_REG_RT_STS;
+constexpr uint8_t  kRegIntRtSts    = 0x10u;
 
 constexpr uint8_t  kBitPower       = 1u << 7; // PON bit 7 (active HIGH)
 constexpr uint8_t  kBitResin       = 1u << 6; // PON bit 6 (active HIGH -> VolUp on OPD2515)
@@ -92,6 +96,15 @@ enum PwrMode : uint32_t {
 volatile uint32_t gScreenOff = 0;
 volatile uint64_t gScreenOffSinceAbs = 0ULL;
 IOLock *gScreenLock = nullptr;
+IOLock *gScreenEventLock = nullptr;   // only for whoever waits for the screen to change
+volatile uint32_t gScreenSeq = 0;
+void screenChanged() {
+    if (!gScreenEventLock) return;
+    IOLockLock(gScreenEventLock);
+    gScreenSeq = gScreenSeq + 1u;
+    IOLockWakeup(gScreenEventLock, const_cast<uint32_t *>(&gScreenSeq), false);
+    IOLockUnlock(gScreenEventLock);
+}
 volatile uint32_t gSavedKeepalive = 45u;
 
 // Low two bits are the mode. Off -> on invalidates old work, including
@@ -174,13 +187,51 @@ struct ButtonState {
     uint32_t pwrCount;
     uint32_t volUpCount;
     uint32_t volDownCount;
+    volatile uint32_t longPressMs;
+    opd2515_buttons::ButtonHoldState hold;
 };
 
 static ButtonState gBtn = {
     false, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0,
     nullptr, nullptr, 0, 0, 0, 1, 0, kPwrToggle, 1,
-    0, 0xff, 0, 0, 0, 0, 0, 0
+    0, 0xff, 0, 0, 0, 0, 0, 0,
+    opd2515_buttons::kDefaultPowerLongPressMs,
+    { 0u, false, false, false, 0ULL }
 };
+
+constexpr int kRbHalt = 0x08; // RB_HALT (bsd/sys/reboot.h)
+volatile uint32_t gLongPressShutdownStarted = 0;
+
+uint64_t btnNowNs() {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+void longPressShutdownThread(void *arg, wait_result_t) {
+    const uint32_t holdMs = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+    sm8845_usbcon_printf("\r\n[btn] Power LONG PRESS (>=%u ms) -> clean macOS shutdown (RB_HALT)...\r\n", holdMs);
+    IOLog("OPD2515-BTN: Power long press (>=%u ms) triggering clean macOS shutdown (RB_HALT)\n", holdMs);
+    int rc = reboot_kernel(kRbHalt, nullptr);
+    if (rc != 0) {
+        sm8845_usbcon_printf("\r\n[btn] reboot_kernel(RB_HALT) returned rc=%d\r\n", rc);
+        __atomic_store_n(&gLongPressShutdownStarted, 0u, __ATOMIC_RELEASE);
+    }
+    thread_terminate(current_thread());
+}
+
+void triggerLongPressShutdown(uint32_t holdMs) {
+    if (__atomic_exchange_n(&gLongPressShutdownStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    thread_t th = nullptr;
+    if (kernel_thread_start(longPressShutdownThread,
+                            reinterpret_cast<void *>(static_cast<uintptr_t>(holdMs)),
+                            &th) == KERN_SUCCESS) {
+        thread_deallocate(th);
+    } else {
+        sm8845_usbcon_printf("\r\n[btn] kernel_thread_start(longPressShutdownThread) failed\r\n");
+        __atomic_store_n(&gLongPressShutdownStarted, 0u, __ATOMIC_RELEASE);
+    }
+}
 
 // Pure read-only discovery (0 MMIO writes). Safe to run automatically at boot.
 void discoverButtonsReadOnly() {
@@ -277,11 +328,12 @@ uint32_t readLiveMask(uint8_t &ponSts, uint8_t &gpioSts, int &rcPon, int &rcGpio
 }
 
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
+extern "C" int opd2515_sleep_screen_later(void);   // Opd2515Sleep.cpp
 extern "C" int  opd2515_buttons_is_screen_off(void);
 extern "C" int  opd2515_buttons_is_sleep_paced(void);
 
-// Caller owns gScreenLock for the entire transition. Only the idle worker
-// has already confirmed a locked session in the daemon.
+// Caller owns gScreenLock for the entire transition. skipLock: the idle worker, for which the daemon
+// has already confirmed a locked session, and a system sleep.
 bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLock) {
     const bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
     if (wantOff == wasOff) return false;
@@ -310,15 +362,18 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         opd2515_flash_set_screen_off(1);   // Force rear torch OFF on display sleep
         opd2515_camera_set_screen_off(1);  // Power down camera rails on display sleep
         opd2515_dp_set_screen_off(1);      // Pause external DP stream & audio cleanly on sleep
+        screenChanged();
         if (gBtn.logEdges) {
             sm8845_usbcon_printf("\r\n[%s] SCREEN OFF (%s + panel sleep requested + touch/IMU paused)\r\n",
-                                 src, skipLock ? "lock confirmed" : usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
+                                 src, skipLock ? "lock left to macOS" : usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
         }
     } else {
+        if (opd2515_sleep_screen_later() != 0) return true;   // its parts are being switched off right now
         uint32_t ka = __atomic_load_n(&gSavedKeepalive, __ATOMIC_ACQUIRE);
         panelOk = opd2515_dpu_panel_transition(false, epoch);
         __atomic_store_n(&gLastWakeAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&gScreenOff, 0u, __ATOMIC_RELEASE);
+        opd2515_battery_wake_if_slow();
         opd2515_kbd_set_keepalive(ka ? ka : 45u);
         opd2515_touch_set_sleep(0);
         opd2515_sensors_set_sleep(0);      // Resume IMU/ALS streams on screen wake
@@ -326,6 +381,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         opd2515_flash_set_screen_off(0);   // Re-allow rear torch when screen is on
         opd2515_dp_set_screen_off(0);      // Resume external DP display if still connected
         opd2515_kbd_send_wake();           // Full macOS display wake
+        screenChanged();
         if (gBtn.logEdges) {
             sm8845_usbcon_printf("\r\n[%s] SCREEN ON (panelOk=%u + IMU resumed + full wake)\r\n", src, panelOk);
         }
@@ -333,12 +389,12 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
     return panelOk;
 }
 
-void applyScreenOffState(bool wantOff, const char *reason) {
+void applyScreenOffState(bool wantOff, const char *reason, bool skipLock = false) {
     if (!gScreenLock) return;
     __atomic_fetch_add(&gManualTransitions, 1u, __ATOMIC_ACQ_REL);
     recordInput(); // invalidate any stale request, including a redundant Hall wake
     IOLockLock(gScreenLock);
-    applyScreenOffHardwareLocked(wantOff, reason, false);
+    applyScreenOffHardwareLocked(wantOff, reason, skipLock);
     IOLockUnlock(gScreenLock);
     __atomic_fetch_sub(&gManualTransitions, 1u, __ATOMIC_RELEASE);
 }
@@ -406,202 +462,120 @@ void idleWorker(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 
-void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
-    recordInput();
-    const uint32_t pressed  = now & ~prev;
-    const uint32_t released = prev & ~now;
-    const bool pwrHeld = (now & 1u) != 0u;
+// Platform sleep (Opd2515Sleep.cpp). sleep_begin and sleep_poll run on the boot core with interrupts masked while every other core is off:
+// one observer read each, no lock, no print. Only a press that begins while asleep wakes; a key that cannot be read for 5 s does too.
+volatile uint32_t gWakeByPower = 0;
+bool gSleepSeenReleased = false;
+uint32_t gSleepReadErrs = 0;
 
-    if (pressed & (1u << 0)) {
-        comboUsed = false;
+// A key's interrupt (Opd2515PmicIrq.cpp, only with platform-sleep=1) wakes the thread below, which then reads the keys until they are all up again.
+volatile uint32_t gKeySeq = 0, gKeyDone = 0;   // interrupts seen; the last one whose keys were read until all were up
+constexpr uint32_t kKeyFallbackMs = 1000u;   // looks this often anyway, should an interrupt ever get lost
+OpdWake gKeyWake;
+void keyDown(void) {
+    __atomic_add_fetch(&gKeySeq, 1u, __ATOMIC_ACQ_REL);
+    if (opd_quiet(OPD_QUIET_BTN)) {
+        opd2515_quiet_count[9].irqs++;
+        opd_wake_kick(&gKeyWake);
+    }
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gKeySeq)));
+}
+void waitForKey(uint32_t seen) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(kKeyFallbackMs, NSEC_PER_MSEC, &deadline);
+    (void)assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gKeySeq)), THREAD_UNINT, deadline);
+    if (__atomic_load_n(&gKeySeq, __ATOMIC_ACQUIRE) != seen) (void)clear_wait(current_thread(), THREAD_AWAKENED);
+    (void)thread_block(THREAD_CONTINUE_NULL);
+}
+
+void handleButtonTransition(uint32_t prev, uint32_t now, opd2515_buttons::ButtonHoldState &hold, uint64_t nowNs) {
+    recordInput();
+    const auto step = opd2515_buttons::stepButtonTransition(hold, prev, now, nowNs);
+
+    if (step.powerPressedEdge) {
         gBtn.pwrCount++;
     }
-    if (pressed & (1u << 1)) {
+    if (step.triggerBrightUp) {
         gBtn.volUpCount++;
-        if (pwrHeld) {
-            comboUsed = true;
-            opd2515_dpu_step_backlight(+15);
-            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] COMBO Power+VolUp -> OLED brightness +15%%\r\n");
-        } else {
-            opd2515_hid_consumer_set(kHidVolUp);
-            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] VolUp DOWN (HID 0x00e9)\r\n");
-        }
+        opd2515_dpu_step_backlight(+15);
+        if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] COMBO Power+VolUp -> OLED brightness +15%%\r\n");
+    } else if (step.triggerVolUpDown) {
+        gBtn.volUpCount++;
+        opd2515_hid_consumer_set(kHidVolUp);
+        if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] VolUp DOWN (HID 0x00e9)\r\n");
     }
-    if (released & (1u << 1)) {
+    if (step.triggerVolUpUp) {
         opd2515_hid_consumer_set(0);
         if (gBtn.logEdges) sm8845_usbcon_printf("[btn] VolUp UP\r\n");
     }
-    if (pressed & (1u << 2)) {
+    if (step.triggerBrightDown) {
         gBtn.volDownCount++;
-        if (pwrHeld) {
-            comboUsed = true;
-            opd2515_dpu_step_backlight(-15);
-            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] COMBO Power+VolDown -> OLED brightness -15%%\r\n");
-        } else {
-            opd2515_hid_consumer_set(kHidVolDown);
-            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] VolDown DOWN (HID 0x00ea)\r\n");
-        }
+        opd2515_dpu_step_backlight(-15);
+        if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] COMBO Power+VolDown -> OLED brightness -15%%\r\n");
+    } else if (step.triggerVolDownDown) {
+        gBtn.volDownCount++;
+        opd2515_hid_consumer_set(kHidVolDown);
+        if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] VolDown DOWN (HID 0x00ea)\r\n");
     }
-    if (released & (1u << 2)) {
+    if (step.triggerVolDownUp) {
         opd2515_hid_consumer_set(0);
         if (gBtn.logEdges) sm8845_usbcon_printf("[btn] VolDown UP\r\n");
     }
-    if (released & (1u << 0)) {
-        if (!comboUsed) {
-            uint32_t pm = __atomic_load_n(&gBtn.pwrMode, __ATOMIC_ACQUIRE);
-            if (pm == kPwrToggle) {
-                bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0);
-                applyScreenOffState(!wasOff, "btn");
-            } else if (pm == kPwrWake) {
-                if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
-                else opd2515_kbd_send_wake();
-                if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> full display wake (PM+F19+nudge+BL)\r\n");
-            } else if (pm == kPwrLock) {
-                opd2515_hid_key_tap(0x09u, 0x14u); // Ctrl+Cmd+Q
-                if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> Lock Screen (Ctrl+Cmd+Q)\r\n");
-            } else if (pm == kPwrHid) {
-                opd2515_hid_consumer_set(kHidPower);
-                IOSleep(25);
-                opd2515_hid_consumer_set(0);
-                if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> HID Power (0x0030)\r\n");
-            } else if (pm == kPwrBl) {
-                static int32_t stepDir = 25;
-                if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
-                opd2515_dpu_step_backlight(stepDir);
-                stepDir = (stepDir > 0) ? -25 : 25;
-                if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> toggle OLED brightness\r\n");
-            }
+    if (step.triggerPowerShortTap) {
+        uint32_t pm = __atomic_load_n(&gBtn.pwrMode, __ATOMIC_ACQUIRE);
+        if (pm == kPwrToggle) {
+            bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0);
+            applyScreenOffState(!wasOff, "btn");
+        } else if (pm == kPwrWake) {
+            if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
+            else opd2515_kbd_send_wake();
+            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> full display wake (PM+F19+nudge+BL)\r\n");
+        } else if (pm == kPwrLock) {
+            opd2515_hid_key_tap(0x09u, 0x14u); // Ctrl+Cmd+Q
+            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> Lock Screen (Ctrl+Cmd+Q)\r\n");
+        } else if (pm == kPwrHid) {
+            opd2515_hid_consumer_set(kHidPower);
+            IOSleep(25);
+            opd2515_hid_consumer_set(0);
+            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> HID Power (0x0030)\r\n");
+        } else if (pm == kPwrBl) {
+            static int32_t stepDir = 25;
+            if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
+            opd2515_dpu_step_backlight(stepDir);
+            stepDir = (stepDir > 0) ? -25 : 25;
+            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> toggle OLED brightness\r\n");
         }
-    }
-}
-
-// ---- The keys' interrupt (OPD_QUIET_BTN) ----
-// A key change latches in its PMIC peripheral, which tells the SPMI arbiter once; the arbiter holds its line (PDC pin 1, SPI 746)
-// until IRQ_CLEAR, and the peripheral says nothing more until LATCHED_CLR. The path is proven once with a trigger on the present
-// level. If that does not arrive, or the line is ever held by something else, the keys are polled as before.
-struct KeyIrq {
-    volatile uint8_t *channel[2]; // 0: PON (power, volume up), 1: GPIO6 (volume down)
-    volatile uint32_t taken;      // peripherals that interrupted since the thread last cleared their latches
-    OpdWake wake;
-    OpdSleepWatch watch;
-    OpdStormGuard storm;
-    uint64_t stormTicks;
-    int state;                    // 0 not tried, 1 in use, -1 given up
-};
-static KeyIrq gKeyIrq = {};
-constexpr uint8_t kKeyBits[2] = { kBitPower | kBitResin, kBitGpio };
-
-static uint32_t keyArbRd(void *, unsigned i, uint32_t off) { return mmioRd32(gKeyIrq.channel[i], off); }
-static void keyArbWr(void *, unsigned i, uint32_t off, uint32_t v) { mmioWr32(gKeyIrq.channel[i], off, v); }
-static int keyRegGet(void *, unsigned i, uint8_t reg, uint8_t *v) {
-    return spmiObsRead8(i == 0u ? gBtn.ponApid : gBtn.volDownApid, reg, *v);
-}
-static int keyRegSet(void *, unsigned i, uint8_t reg, uint8_t v) { // EXT_WRITEL of one byte on the peripheral's own channel
-    mmioWr32(gKeyIrq.channel[i], 0x10u, v);
-    mmioWr32(gKeyIrq.channel[i], 0x00u, static_cast<uint32_t>(reg) << 4);
-    for (uint32_t t = 0; t < 500u; ++t) {
-        const uint32_t st = mmioRd32(gKeyIrq.channel[i], kObsStatusOff);
-        if (st & kStatusDone) return (st & kStatusErrMask) ? -3 : 0;
-        IODelay(2);
-    }
-    return -4;
-}
-constexpr OpdPmicBus kKeyBus = { keyArbRd, keyArbWr, keyRegGet, keyRegSet };
-
-static void keyIrq(void *) {
-    uint32_t taken = 0;
-    for (unsigned i = 0; i < 2u; ++i) {
-        if (opd_pmic_take(&kKeyBus, nullptr, i)) taken |= 1u << i;
-    }
-    if (taken) {
-        __atomic_fetch_or(&gKeyIrq.taken, taken, __ATOMIC_RELEASE);
-        opd2515_quiet_count[9].irqs++;
-        opd_wake_kick(&gKeyIrq.wake);
-    } else if (opd_storm(&gKeyIrq.storm, mach_absolute_time(), gKeyIrq.stormTicks, 2000u)) {
-        (void)armcpu_spi_mask(OPD_PMIC_INTID, true);
-        gKeyIrq.state = -1;
-        opd2515_quiet_count[9].armed = 2u;
-    }
-}
-
-__attribute__((noinline))
-static bool keyIrqSetup() {
-    if (gKeyIrq.state != 0) return gKeyIrq.state > 0;
-    gKeyIrq.state = -1;
-    opd2515_quiet_count[9].armed = 2u;
-    const int32_t apid[2] = { gBtn.ponApid, gBtn.volDownApid };
-    if (apid[0] < 0 || apid[1] < 0 || (gBtn.ponOwner & 7u) != 0u || (gBtn.volDownOwner & 7u) != 0u) return false;
-    volatile uint8_t *pdc = nullptr, *level = nullptr;
-    for (unsigned i = 0; i < 2u; ++i) { // kept mapped, as the interrupt handler uses them
-        const uint64_t pa = OPD_PMIC_CHANNEL_PA + static_cast<uint64_t>(apid[i]) * OPD_PMIC_CHANNEL_STRIDE;
-        if (!mapMmio(pa & ~0xfffULL, 0x1000u, &gKeyIrq.channel[i], false)) return false;
-        gKeyIrq.channel[i] += pa & 0xfffULL;
-    }
-    IOMemoryMap *mPdc = mapMmio(OPD_PDC_PA, 0x1000u, &pdc, false);
-    IOMemoryMap *mLevel = mapMmio(OPD_PDC_SPI_LEVEL_PA & ~0xfffULL, 0x1000u, &level, false);
-    if (!mPdc || !mLevel) {
-        OSSafeReleaseNULL(mPdc); OSSafeReleaseNULL(mLevel);
-        return false;
-    }
-    // The arbiter's line on its way to the GIC: PDC pin 1 as level-high and enabled, its SPI as a level.
-    const uint32_t spi = OPD_PMIC_INTID - 32u;
-    const uint32_t levelOff = static_cast<uint32_t>(OPD_PDC_SPI_LEVEL_PA & 0xfffULL) + 4u * (spi / 32u);
-    const uint32_t levelWas = mmioRd32(level, levelOff), pinWas = mmioRd32(pdc, OPD_PDC_PIN_CFG(OPD_PDC_PIN_PMIC));
-    mmioWr32(level, levelOff, levelWas | (1u << (spi % 32u)));
-    mmioWr32(pdc, OPD_PDC_PIN_CFG(OPD_PDC_PIN_PMIC), (pinWas & ~7u) | OPD_PDC_CFG_LEVEL_HIGH | OPD_PDC_CFG_ENABLE);
-    OSSafeReleaseNULL(mPdc); OSSafeReleaseNULL(mLevel);
-
-    nanoseconds_to_absolutetime(100000000ULL, &gKeyIrq.stormTicks);
-    for (unsigned i = 0; i < 2u; ++i) (void)opd_pmic_disable(&kKeyBus, nullptr, i, kKeyBits[i]);
-    const int kr = armcpu_spi_share(OPD_PMIC_INTID, keyIrq, nullptr);
-    uint32_t proven = 0;
-    int rc = 0;
-    for (unsigned i = 0; kr == 0 && i < 2u; ++i) {
-        const uint32_t seen = opd_wake_gen(&gKeyIrq.wake);
-        rc = opd_pmic_enable(&kKeyBus, nullptr, i, kKeyBits[i], 1);
-        if (rc) break;
-        (void)opd_wake_wait(&gKeyIrq.wake, seen, 100u);
-        if (__atomic_exchange_n(&gKeyIrq.taken, 0u, __ATOMIC_ACQ_REL) & (1u << i)) proven |= 1u << i;
-        (void)opd_pmic_disable(&kKeyBus, nullptr, i, kKeyBits[i]);
-    }
-    if (proven == 3u && rc == 0) {
-        for (unsigned i = 0; i < 2u; ++i) rc |= opd_pmic_enable(&kKeyBus, nullptr, i, kKeyBits[i], 0);
-    }
-    const bool ok = kr == 0 && proven == 3u && rc == 0;
-    if (!ok) {
-        for (unsigned i = 0; i < 2u; ++i) (void)opd_pmic_disable(&kKeyBus, nullptr, i, kKeyBits[i]);
-        if (kr == 0) (void)armcpu_spi_mask(OPD_PMIC_INTID, true);
-    }
-    gKeyIrq.state = ok ? 1 : -1;
-    opd2515_quiet_count[9].armed = ok ? 1u : 2u;
-    sm8845_usbcon_printf("\r\n[btn] PMIC interrupt INTID %u: %s (kr=0x%x proven=%u rc=%d pdc=0x%x lvl=0x%x)\r\n", OPD_PMIC_INTID,
-                         ok ? "in use" : "not in use, polling", static_cast<unsigned>(kr), proven, rc, pinWas, levelWas);
-    return ok;
-}
-
-// Before the levels are read: a change after that read is a new interrupt.
-static void keyIrqRearm() {
-    const uint32_t taken = __atomic_exchange_n(&gKeyIrq.taken, 0u, __ATOMIC_ACQ_REL);
-    for (unsigned i = 0; i < 2u; ++i) {
-        if (taken & (1u << i)) (void)opd_pmic_rearm(&kKeyBus, nullptr, i, kKeyBits[i]);
     }
 }
 
 void buttonPollThread(void *, wait_result_t) {
     discoverButtonsReadOnly();
     uint32_t stableMask = 0, candMask = 0, candCnt = 0;
-    bool comboUsed = false;
-    sm8845_usbcon_printf("\r\n[btn] 40Hz SPMI v8 observer poll STARTED (PON=APID%d VOLDOWN=APID%d)\r\n",
-                         gBtn.ponApid, gBtn.volDownApid);
+    opd2515_buttons::initButtonHoldState(gBtn.hold);
+    const uint32_t initLpMs = __atomic_load_n(&gBtn.longPressMs, __ATOMIC_ACQUIRE);
+    sm8845_usbcon_printf("\r\n[btn] 40Hz SPMI v8 observer poll STARTED (PON=APID%d VOLDOWN=APID%d longPress=%ums)\r\n",
+                         gBtn.ponApid, gBtn.volDownApid, initLpMs);
     while (!__atomic_load_n(&gBtn.stopReq, __ATOMIC_ACQUIRE)) {
         uint8_t pon = 0, gpio = 0xff;
         int rcP = 0, rcG = 0;
-        const uint32_t seen = opd_wake_gen(&gKeyIrq.wake);
-        const bool quiet = opd_quiet(OPD_QUIET_BTN) && keyIrqSetup();
-        if (gKeyIrq.state > 0) keyIrqRearm();
-        uint32_t raw = readLiveMask(pon, gpio, rcP, rcG);
-        gBtn.polls++;
+        const uint32_t seen = opd_wake_gen(&gKeyWake);
         opd2515_quiet_count[9].loops++;
+        const uint32_t keySeq = __atomic_load_n(&gKeySeq, __ATOMIC_ACQUIRE);
+        uint32_t raw = readLiveMask(pon, gpio, rcP, rcG);
+        if (__atomic_exchange_n(&gWakeByPower, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            // The press that ended a system sleep turns the screen on; its release must not turn it off again.
+            // Key not readable: take it as held, or its next good reading would look like a new press.
+            if (rcP != 0) raw |= opd2515_buttons::kBtnPowerBit;
+            candMask = stableMask = raw;
+            candCnt = 2u;
+            opd2515_buttons::initButtonHoldState(gBtn.hold);   // no long press out of it either
+            gBtn.hold.stableMask = raw;
+            gBtn.hold.comboUsed = true;
+            gBtn.pressMask = stableMask;
+            applyScreenOffState(false, "wake");
+        }
+        const uint64_t nowNs = btnNowNs();
+        gBtn.polls++;
         gBtn.lastPonSts = pon;
         gBtn.lastGpioSts = gpio;
         if (rcP != 0 || rcG != 0) {
@@ -623,32 +597,27 @@ void buttonPollThread(void *, wait_result_t) {
             uint32_t prev = stableMask;
             stableMask = candMask;
             gBtn.pressMask = stableMask;
-            handleButtonTransition(prev, stableMask, comboUsed);
+            handleButtonTransition(prev, stableMask, gBtn.hold, nowNs);
+        }
+        const bool screenOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
+        const uint32_t lpMs = __atomic_load_n(&gBtn.longPressMs, __ATOMIC_ACQUIRE);
+        if (opd2515_buttons::checkPowerLongPress(gBtn.hold, nowNs, lpMs, screenOff)) {
+            triggerLongPressShutdown(lpMs);
         }
         const bool lpmSleep = (opd2515_lpm_is_sleeping() != 0);
-        const bool screenOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
-        uint32_t pollMs = 25u;
-        if (candMask != stableMask) {
-            pollMs = 15u; // Fast debounce confirmation once any edge is seen
-        } else if (lpmSleep) {
-            pollMs = 150u; // B5 LPM sleep benchmark backoff
-        } else if (screenOff) {
-            pollMs = 30u; // Responsive enough to catch short ~50-120ms power taps while screen is off
-        }
-        if (quiet && raw == 0u && stableMask == 0u && candMask == 0u && rcP == 0 && rcG == 0) {
-            // Every key is up: the next press interrupts. A key that is down is sampled as before until it is up.
-            const uint32_t ms = opd_sleep_limit(&gKeyIrq.watch, OPD_SLEEP_MAX_MS, 1);
-            const int kicked = opd_wake_wait(&gKeyIrq.wake, seen, ms);
-            uint32_t late = 0u;
-            if (!kicked) {
-                late = readLiveMask(pon, gpio, rcP, rcG);
-                if (late != 0u) IOSleep(1); // its interrupt may still be under way
-            }
-            OpdQuietCount &c = opd2515_quiet_count[9];
-            opd_quiet_count(&c, opd_sleep_judge(&gKeyIrq.watch, c.irqs, kicked, ms, late != 0u ? 1 : 0));
-            continue;
-        }
-        IOSleep(pollMs);
+        const uint32_t pollMs = opd2515_buttons::recommendedButtonPollMs(
+            candMask != stableMask,
+            (stableMask & opd2515_buttons::kBtnPowerBit) != 0u,
+            lpmSleep,
+            screenOff);
+        const bool allUp = raw == 0u && candMask == 0u && stableMask == 0u && rcP == 0 && rcG == 0;
+        if (allUp) __atomic_store_n(&gKeyDone, keySeq, __ATOMIC_RELEASE);
+        if (allUp && opd2515_pmic_keys_armed() && opd_quiet(OPD_QUIET_BTN)) {
+            opd2515_quiet_count[9].armed = 1u;
+            if (!__atomic_load_n(&gBtn.stopReq, __ATOMIC_ACQUIRE) && !opd_wake_wait(&gKeyWake, seen, kKeyFallbackMs))
+                opd2515_quiet_count[9].timeouts++;
+        } else if (allUp && opd2515_pmic_keys_armed()) waitForKey(keySeq);
+        else IOSleep(pollMs);
     }
     opd2515_hid_consumer_set(0);
     __atomic_store_n(&gBtn.running, 0u, __ATOMIC_RELEASE);
@@ -683,12 +652,13 @@ void btnCmdWorker(void *, wait_result_t) {
         uint32_t pm = gBtn.pwrMode < 5u ? gBtn.pwrMode : 0u;
         sm8845_usbcon_printf(
             "\r\n[btn] SPMI ver=0x%08x feat=0x%08x maxApids=%u valid=%u | PON=APID%d(map=0x%08x own=0x%x) VOLDOWN=APID%d(map=0x%08x own=0x%x)\r\n"
-            "[btn] poll=%u polls=%u errs=%u raw=(pon=0x%02x gpio=0x%02x) mask=0x%x cnt=(pwr=%u up=%u dn=%u) pwrMode=%s screenOff=%u swap=%u dynVol=%u rot=%u\r\n",
+            "[btn] poll=%u polls=%u errs=%u raw=(pon=0x%02x gpio=0x%02x) mask=0x%x cnt=(pwr=%u up=%u dn=%u) pwrMode=%s longPressMs=%u screenOff=%u swap=%u dynVol=%u rot=%u\r\n",
             gBtn.spmiVer, gBtn.spmiFeat, gBtn.maxApids, gBtn.validApids,
             gBtn.ponApid, gBtn.ponMap, gBtn.ponOwner,
             gBtn.volDownApid, gBtn.volDownMap, gBtn.volDownOwner,
             gBtn.running, gBtn.polls, gBtn.readErrs, gBtn.lastPonSts, gBtn.lastGpioSts, gBtn.pressMask,
             gBtn.pwrCount, gBtn.volUpCount, gBtn.volDownCount, kPmNames[pm],
+            __atomic_load_n(&gBtn.longPressMs, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE), gBtn.swapVol, gBtn.dynamicVol, gBtn.displayRot * 90u);
     } else if (mode == kCmdScan) {
         // Dump all SID 0 and SID 1 APIDs matching PON/GPIO ranges purely read-only
@@ -748,10 +718,12 @@ void btnCmdWorker(void *, wait_result_t) {
         }
         sm8845_usbcon_printf("[btn] Watch finished.\r\n");
     } else if (mode == kCmdTapPwr) {
-        bool combo = false;
-        handleButtonTransition(0u, 1u, combo);
+        opd2515_buttons::ButtonHoldState simHold = {};
+        opd2515_buttons::initButtonHoldState(simHold);
+        const uint64_t t0 = btnNowNs();
+        handleButtonTransition(0u, 1u, simHold, t0);
         IOSleep(40);
-        handleButtonTransition(1u, 0u, combo);
+        handleButtonTransition(1u, 0u, simHold, t0 + 40000000ULL);
     } else if (mode == kCmdRtcRo) {
         // Pure read-only SPMI v8 probe of pmk8550@0/rtc@6100 (PPID 0x061) & sdam@7100 (PPID 0x071)
         volatile uint8_t *cmap = nullptr, *own = nullptr;
@@ -855,6 +827,7 @@ int opd2515BtnUsbconCmd(const char *line) {
             "  btn watch        - live-print physical key presses for 8 seconds\r\n"
             "  btn start | stop - start/stop 40Hz native HID Volume/Power/Brightness polling\r\n"
             "  btn pwr <toggle|wake|lock|power|bl> - set Power short-press action (default: toggle)\r\n"
+            "  btn longpress <0|ms> - set screen-on Power long-press RB_HALT ms (default: 0 off, 1000..10000)\r\n"
             "  btn tap          - simulate a physical Power short-press\r\n"
             "  btn swap <0|1>   - swap VolUp/VolDown mapping\r\n");
         return 1;
@@ -867,7 +840,7 @@ int opd2515BtnUsbconCmd(const char *line) {
     if (strcmp(arg, "start") == 0) { startPolling();       return 1; }
     if (strcmp(arg, "stop") == 0)  {
         __atomic_store_n(&gBtn.stopReq, 1u, __ATOMIC_RELEASE);
-        opd_wake_kick(&gKeyIrq.wake);
+        if (opd_quiet(OPD_QUIET_BTN)) opd2515_buttons_kick();
         sm8845_usbcon_printf("\r\n[btn] stop requested\r\n");
         return 1;
     }
@@ -897,6 +870,23 @@ int opd2515BtnUsbconCmd(const char *line) {
         sm8845_usbcon_printf("\r\n[btn] pwrMode=%s\r\n", m);
         return 1;
     }
+    if (strncmp(arg, "longpress ", 10) == 0) {
+        const char *m = arg + 10;
+        while (*m == ' ') ++m;
+        uint32_t v = 0u;
+        if (*m < '0' || *m > '9') {
+            sm8845_usbcon_printf("\r\n[btn] usage: btn longpress <0|1000..10000>\r\n");
+            return 1;
+        }
+        while (*m >= '0' && *m <= '9') {
+            if (v < 100000u) v = v * 10u + static_cast<uint32_t>(*m - '0');
+            ++m;
+        }
+        const uint32_t clamped = opd2515_buttons::clampPowerLongPressMs(v);
+        __atomic_store_n(&gBtn.longPressMs, clamped, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[btn] longPressMs=%u\r\n", clamped);
+        return 1;
+    }
     sm8845_usbcon_printf("\r\n[btn] unknown subcommand; try 'btn help'\r\n");
     return 1;
 }
@@ -907,6 +897,7 @@ void btnAutoInitThread(void *, wait_result_t) {
     IOLog("OPD2515-BTN: SPMI v8.0 RO scan: ver=0x%08x maxApids=%u valid=%u PON=APID%d VOLDOWN=APID%d\n",
           gBtn.spmiVer, gBtn.maxApids, gBtn.validApids, gBtn.ponApid, gBtn.volDownApid);
     unsigned autoStart = 0;
+    if (gBtn.ponApid >= 0) opd2515_pmic_irq_init(gBtn.volDownApid >= 0 ? gBtn.volDownMap : 0u, keyDown);
     if (PE_parse_boot_argn("buttons", &autoStart, sizeof(autoStart)) && autoStart != 0 &&
         (gBtn.ponApid >= 0 || gBtn.volDownApid >= 0)) {
         startPolling();
@@ -916,14 +907,57 @@ void btnAutoInitThread(void *, wait_result_t) {
 
 }  // namespace
 
-extern "C" void opd2515_buttons_kick(void) {
-    opd_wake_kick(&gKeyIrq.wake);
-}
-
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
     applyScreenOffState(off != 0, reason);
 }
 
+// macOS has switched the display off for a sleep and locked the session as its settings say. Our own lock is a key or a switch to the login window:
+// both count as somebody's activity and would end the sleep.
+extern "C" void opd2515_buttons_screen_off_for_sleep(void) {
+    applyScreenOffState(true, "sleep", true);
+}
+
+extern "C" void opd2515_buttons_sleep_begin(void) {
+    gSleepSeenReleased = false;
+    gSleepReadErrs = 0;
+}
+
+// The last core asks before it waits: a key whose interrupt came, but whose thread did not get to run any more.
+extern "C" int opd2515_buttons_sleep_pending(void) {
+    return opd2515_pmic_keys_armed() && __atomic_load_n(&gKeySeq, __ATOMIC_ACQUIRE) != __atomic_load_n(&gKeyDone, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+extern "C" int opd2515_buttons_sleep_poll(void) {
+    if (gBtn.ponApid < 0 || !gBtn.obsVa) return 0;
+    uint8_t sts = 0;
+    if (spmiObsRead8(gBtn.ponApid, kRegIntRtSts, sts) != 0) return ++gSleepReadErrs >= 50u ? 2 : 0;
+    gSleepReadErrs = 0;
+    if ((sts & kBitPower) == 0u) { gSleepSeenReleased = true; return 0; }
+    return gSleepSeenReleased ? 1 : 0;
+}
+
+extern "C" void opd2515_buttons_wake_by_power(void) {
+    __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
+    keyDown();
+}
+
+// *now and seen: bit 0 = off, above it a count of changes. Returns when that differs from seen, or after timeoutMs (0 = never).
+extern "C" int opd2515_buttons_screen_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *now) {
+    if (!gScreenEventLock) return ENXIO;
+    int err = 0;
+    AbsoluteTime deadline = 0;
+    if (timeoutMs != 0u) clock_interval_to_deadline(timeoutMs, NSEC_PER_MSEC, &deadline);
+    IOLockLock(gScreenEventLock);
+    while (((gScreenSeq & 0x7fffffffu) << 1 | (gScreenOff ? 1u : 0u)) == seen) {
+        void *event = const_cast<uint32_t *>(&gScreenSeq);
+        const int rc = timeoutMs != 0u ? IOLockSleepDeadline(gScreenEventLock, event, deadline, THREAD_ABORTSAFE) : IOLockSleep(gScreenEventLock, event, THREAD_ABORTSAFE);
+        if (rc == THREAD_TIMED_OUT) break;
+        if (rc != THREAD_AWAKENED) { err = EINTR; break; }
+    }
+    *now = (gScreenSeq & 0x7fffffffu) << 1 | (gScreenOff ? 1u : 0u);
+    IOLockUnlock(gScreenEventLock);
+    return err;
+}
 extern "C" int opd2515_buttons_is_screen_off(void) {
     return __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
@@ -961,6 +995,7 @@ extern "C" void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVo
 
 extern "C" void opd2515_buttons_init(void) {
     if (!gScreenLock) gScreenLock = IOLockAlloc();
+    if (!gScreenEventLock) gScreenEventLock = IOLockAlloc();
     __atomic_store_n(&gLastWakeAbs, mach_absolute_time(), __ATOMIC_RELEASE);
     sm8845_usbcon_register_cmd(opd2515BtnUsbconCmd);
     thread_t th = nullptr;
@@ -1028,4 +1063,9 @@ extern "C" void opd2515_idle_status(char *buf, uint32_t size) {
         p.enterCount, p.exitCount, p.lastFailure, p.epoch, __atomic_load_n(&gEnqueued, __ATOMIC_RELAXED),
         __atomic_load_n(&gApplied, __ATOMIC_RELAXED), __atomic_load_n(&gFailed, __ATOMIC_RELAXED),
         __atomic_load_n(&gRejected, __ATOMIC_RELAXED), reason);
+}
+
+extern "C" void opd2515_buttons_kick(void) {
+    opd_wake_kick(&gKeyWake);
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gKeySeq)));
 }

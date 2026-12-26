@@ -20,6 +20,22 @@ static void testFrameWatch() {
         return n ? got[n - 1] : FrameRun{};
     };
 
+    // A hang at full load and an outstanding fence, without a sleep or toggle.
+    FrameEpoch epoch{};
+    FrameGovernor estimator{};
+    FrameWatch stale;
+    estimator.window(100000000, 975000, 1000);
+    assert(estimator.khz() == 1950000);
+    stale.kick(17, t0 + ms, 975);
+    stale.frame(17, latch, 120);
+    assert(!epoch.changed(0, 0) && epoch.changed(0, 1));
+    assert(epoch.reset(stale, estimator, 0, 1));
+    assert(!epoch.changed(0, 1) && epoch.changed(1, 1));
+    stale.retired(17, t0 + 3 * ms);
+    expect(stale, {});
+    estimator.window(6400000000ull, 589000, 0);
+    assert(estimator.khz() == 0);
+
     // WindowServer waits for its job before the display hears of the frame: still a sample.
     FrameWatch w;
     w.kick(1, t0 + ms, 500);

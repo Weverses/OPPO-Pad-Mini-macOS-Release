@@ -10,6 +10,7 @@
 // via OSMetaClass::preModLoad / postModLoad after loading com.apple.driver.usb.AppleUSBXHCI.
 #include "OriginalUsbXhciABI.h"
 #include "Opd2515Usb.h"
+#include "Opd2515UsbProto.h"
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOInterrupts.h>
@@ -146,6 +147,7 @@ namespace {
 
 Opd2515UsbHostNub *volatile gActiveNub = nullptr;
 bool gLineAttached = false;
+opd2515_usb::DeviceIrqGate gDeviceIrq = {};
 thread_call_t gPollCall = nullptr;
 
 void armPollMs(uint32_t ms) {
@@ -197,13 +199,16 @@ void Opd2515UsbHostNub::secondary() {
 // The core has one interrupt line for both roles: the events of the serial console and en1 while it is a device (OPD_QUIET_USB),
 // the xHCI driver's while it is a host.
 void Opd2515UsbHostNub::primary(void *) {
-    const int device = sm8845_usbcon_irq();
-    if (device >= 0) {
+    if (gDeviceIrq.enter()) {
+        const int device = opd_quiet(OPD_QUIET_USB) ? sm8845_usbcon_irq() : -1;
         if (device == 0 && opd_storm(&gLineStrays, mach_absolute_time(), gLineStrayTicks, 2000u)) {
             (void)armcpu_spi_mask(kUsbCoreIntid, true);
             sm8845_usbcon_irq_ready(0); // the console polls again
         }
-        return;
+        gDeviceIrq.leave();
+        if (device >= 0) return;
+    } else if (!gActiveNub) {
+        return; // handing over: neither role may touch the controller
     }
     Opd2515UsbHostNub *self = gActiveNub;
     gIrqs = gIrqs + 1u;
@@ -216,12 +221,13 @@ void Opd2515UsbHostNub::primary(void *) {
 }
 
 bool Opd2515UsbHostNub::attachLine() {
-    if (gLineAttached) return true;
+    if (__atomic_load_n(&gLineAttached, __ATOMIC_ACQUIRE)) return true;
     uint32_t rb = 0u;
     uint64_t rt = 0u;
     nanoseconds_to_absolutetime(100000000ULL, &gLineStrayTicks);
-    gLineAttached = armcpu_spi_attach(kUsbCoreIntid, false, primary, nullptr, &rb, &rt) == kIOReturnSuccess;
-    return gLineAttached;
+    const bool ok = armcpu_spi_attach(kUsbCoreIntid, false, primary, nullptr, &rb, &rt) == kIOReturnSuccess;
+    __atomic_store_n(&gLineAttached, ok, __ATOMIC_RELEASE);
+    return ok;
 }
 
 IOReturn Opd2515UsbHostNub::registerInterrupt(int source, OSObject *owner, IOInterruptAction handler, void *context) {
@@ -338,14 +344,34 @@ int ensureClasses() {
 } // namespace
 
 extern "C" void opd2515_usb_line_init(void) {
-    const bool ok = Opd2515UsbHostNub::attachLine();
-    sm8845_usbcon_irq_ready(ok ? 1 : 0);
-    if (!ok) sm8845_usbcon_printf("[usb] INTID %u not attached: the console polls\r\n", kUsbCoreIntid);
+    if (!gDeviceIrq.enter()) return; // a quiet toggle during handoff is applied on return
+    if (!opd_quiet(OPD_QUIET_USB)) {
+        sm8845_usbcon_irq_ready(0);
+        if (gLineAttached) (void)armcpu_spi_mask(kUsbCoreIntid, true);
+    } else {
+        const bool ok = Opd2515UsbHostNub::attachLine();
+        if (ok) (void)armcpu_spi_mask(kUsbCoreIntid, false);
+        sm8845_usbcon_irq_ready(ok ? 1 : 0);
+        if (!ok) sm8845_usbcon_printf("[usb] INTID %u not attached: the console polls\r\n", kUsbCoreIntid);
+    }
+    gDeviceIrq.leave();
 }
 
-// The console has the controller again; the host driver left the line masked.
+// hostBusy serializes the two role transitions. A toggle admitted before
+// close may have unmasked the line, so mask it again after draining.
+extern "C" int opd2515_usb_line_close(void) {
+    gDeviceIrq.close();
+    if (__atomic_load_n(&gLineAttached, __ATOMIC_ACQUIRE)) (void)armcpu_spi_mask(kUsbCoreIntid, true);
+    for (unsigned i = 0; i < 100u && !gDeviceIrq.drained(); ++i) IOSleep(1);
+    if (!gDeviceIrq.drained()) return -16;
+    if (gLineAttached && armcpu_spi_mask(kUsbCoreIntid, true) != kIOReturnSuccess) return -16;
+    return sm8845_usbcon_irq_quiesce();
+}
+
 extern "C" void opd2515_usb_line_device(void) {
-    if (gLineAttached) (void)armcpu_spi_mask(kUsbCoreIntid, false);
+    sm8845_usbcon_irq_reopen();
+    gDeviceIrq.reopen();
+    if (gLineAttached || opd_quiet(OPD_QUIET_USB)) opd2515_usb_line_init();
 }
 
 extern "C" int opd2515_xhci_enter(void) {

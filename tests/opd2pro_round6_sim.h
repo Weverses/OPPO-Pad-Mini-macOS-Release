@@ -79,26 +79,27 @@ static void round6Simulation() {
                     const auto util = uint32_t(fmin(1000., scene.primeWork * 1000000. / old));
                     const auto shellKhz = gear >= 0 ? kShellCpuCap100Khz[1][gear] * 100u : 0;
                     const auto shellCap = shellKhz ? scmiLevelAtMostKhz(levels, 25, shellKhz) : 20u;
-                    if (!port) cap.step20ms(temp, ms % 96 == 0, ms, 800, 860, 920, kLookAheadBounded);
-                    const auto limit = port ? trip.step(temp, true, ms, 20) : cap.effectiveCeiling();
+                    if (!port) cap.step20ms(temp, ms % 96 == 0, ms, 800, 860, 920, true);
+                    else trip.stepCpu(cap, temp, true, false, ms % 96 == 0, ms);
+                    const auto limit = cap.effectiveCeiling();
                     cpuGovStep(levels, 25, cfg, cpu, util, temp, limit, shellCap,
                                pressure > shell ? pressure : shell, false, false);
                 }
                 if (ms % 16 == 0) {
                     const uint32_t mhz = kGpuOppsMhz[gpu.curOpp];
                     const auto load = uint32_t(fmin(1000., 1000. * scene.gpuWork / mhz));
-                    uint32_t requested = 0;
+                    uint32_t requested = 0, boardLimit = 0;
                     if (port) {
                         const uint64_t start = 1000000000ull + uint64_t(ms) * 1000000;
                         const auto duration = uint64_t(scene.gpuWork * 16666667 / mhz);
                         governor.frame(mhz * 1000, 1225000, start, start + duration, start + 6944444, 6944444);
                         governor.window(start + duration, mhz * 1000, load);
                         requested = gpuOppForMhz(kGpuOppsMhz, 17, (governor.khz() + 999) / 1000);
-                        gpu.thermalCapOpp = 1 + gpuTrip.step(temp, true, ms, 16, true);
+                        boardLimit = 1 + gpuTrip.step(temp, true, ms, 16, true);
                     }
                     gpuDcvsStep(kGpuOppsMhz, gpu, uint64_t(load) * 16000, 16000000, true, false, temp,
-                                !port && ms % 96 == 0, shell, ms, 85, pol.gpuPassiveDeciC, pol.gpuCoolDeciC,
-                                pol.gpuShellCapMhz, 0, requested);
+                                port || ms % 96 == 0, shell, ms, 85, port ? 1150 : pol.gpuPassiveDeciC, pol.gpuCoolDeciC,
+                                pol.gpuShellCapMhz, boardLimit, 0, requested);
                     assert(gpu.curOpp <= gpu.thermalCapOpp);
                 }
                 const double mhz = prime[cpu.curIdx] / 1000., gx = kGpuOppsMhz[gpu.curOpp];

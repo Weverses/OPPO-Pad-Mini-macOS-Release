@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
-index 3bd590c..97cd06d 100644
+index 34e994a..de96a9b 100644
 --- a/bsd/dev/sm8845_usbcon.c
 +++ b/bsd/dev/sm8845_usbcon.c
 @@ -180,6 +180,20 @@ static uint32_t run_head;       /* total bytes ever written to run_ring */
@@ -23,10 +23,18 @@ index 3bd590c..97cd06d 100644
  static uint32_t in_op;
  static void (*volatile fb_status_hook)(void);
  #define MAX_RESET_HOOKS 8u
-@@ -306,6 +320,30 @@ ring_lock_release(boolean_t istate, bool locked)
+@@ -306,6 +320,38 @@ ring_lock_release(boolean_t istate, bool locked)
  	ml_set_interrupts_enabled(istate);
  }
  
++void sm8845_usbnet_rx_kick(void);
++void
++sm8845_usbnet_rx_kick(void)
++{
++	os_atomic_inc(&ecm_rx_wake, release);
++	thread_wakeup((event_t)&ecm_rx_wake);
++}
++
 +static void
 +usb_kick(void)
 +{
@@ -54,7 +62,7 @@ index 3bd590c..97cd06d 100644
  void sm8845_usbcon_write_atomic(const char *buf, uint32_t len);
  void
  sm8845_usbcon_write_atomic(const char *buf, uint32_t len)
-@@ -332,6 +370,9 @@ sm8845_usbcon_write_atomic(const char *buf, uint32_t len)
+@@ -332,6 +378,9 @@ sm8845_usbcon_write_atomic(const char *buf, uint32_t len)
  		os_atomic_store(&early_head, eh + len, release);
  	}
  	ring_lock_release(istate, locked);
@@ -64,7 +72,7 @@ index 3bd590c..97cd06d 100644
  }
  
  void
-@@ -558,6 +599,7 @@ dma_sync(uint32_t off, uint32_t len)
+@@ -558,6 +607,7 @@ dma_sync(uint32_t off, uint32_t len)
  
  static uint32_t poll_events(void);
  static uint32_t pump(void);
@@ -72,24 +80,56 @@ index 3bd590c..97cd06d 100644
  
  static int64_t
  psci_smc(uint64_t fn, uint64_t a, uint64_t b, uint64_t c)
-@@ -1359,6 +1401,8 @@ bulk_complete(uint32_t phys)
+@@ -1373,6 +1423,9 @@ bulk_complete(uint32_t phys)
  				os_atomic_store(&ecm_rx_head, head + 1u, release);
  				ecm_rx_ok++;
  				ecm_rx_bytes += got;
-+				os_atomic_inc(&ecm_rx_wake, release);
-+				thread_wakeup((event_t)&ecm_rx_wake);
++				if (opd2515_quiet_mask & OPD_QUIET_USB) {
++					sm8845_usbnet_rx_kick();
++				}
  			} else {
  				ecm_rx_drop++;
  			}
-@@ -1985,6 +2029,7 @@ sm8845_usbcon_resume_from_host(void)
+@@ -1965,11 +2018,17 @@ sm8845_usbcon_suspend_for_host(void)
+ 		os_atomic_store(&in_op, 0u, release);
+ 	}
+ 	os_atomic_store(&u.state, S_HOST, release);
++	if (opd2515_quiet_mask & OPD_QUIET_USB) {
++		sm8845_usbnet_rx_kick();
++	}
+ 	for (uint32_t i = 0; i < 100u && os_atomic_load(&in_op, acquire) != 0u; i++) {
+ 		delay_for_interval(1, NSEC_PER_MSEC);
+ 	}
+ 	if (os_atomic_load(&in_op, acquire) != 0u) {
+ 		os_atomic_store(&u.state, S_RUN, release);
++		if (opd2515_quiet_mask & OPD_QUIET_USB) {
++			sm8845_usbnet_rx_kick();
++		}
+ 		return -16;
+ 	}
+ 	set_bits(DWC(DCTL), RUN_STOP, 0);
+@@ -1999,6 +2058,10 @@ sm8845_usbcon_resume_from_host(void)
  	dma_sync(0, DMA_BYTES);
  	bool ok = device_core_init((u.snpsid >> 16) != 0x5533);
  	os_atomic_store(&u.state, ok ? S_RUN : S_FAIL, release);
 +	usb_kick();
++	if (opd2515_quiet_mask & OPD_QUIET_USB) {
++		sm8845_usbnet_rx_kick();
++	}
  	return ok ? 0 : -5;
  }
  
-@@ -2068,6 +2113,7 @@ sysctl_opd2515_reboot_gbl SYSCTL_HANDLER_ARGS
+@@ -2014,6 +2077,9 @@ usbcon_soft_reconnect(const char *why)
+ 
+ 	os_atomic_store(&in_op, 1, release);
+ 	bus_reset(false);
++	if (opd2515_quiet_mask & OPD_QUIET_USB) {
++		sm8845_usbnet_rx_kick();
++	}
+ 	if (rd(DWC(DCTL)) & RUN_STOP) {
+ 		set_bits(DWC(DCTL), RUN_STOP, 0);
+ 		(void)wait_bits(DWC(DSTS), DEVCTRLHLT, DEVCTRLHLT, 100000, 100);
+@@ -2085,6 +2151,7 @@ sysctl_opd2515_reboot_gbl SYSCTL_HANDLER_ARGS
  	if (st == S_RUN || st == S_HOST) {
  		os_atomic_store(&usbcon_quiet_until, 0ull, release);
  		os_atomic_store(&usbcon_sysctl_req, mapped, release);
@@ -97,7 +137,7 @@ index 3bd590c..97cd06d 100644
  		return 0;
  	}
  	delay_for_interval(80, NSEC_PER_MSEC);
-@@ -2105,6 +2151,7 @@ sysctl_opd2515_usbcon_reconnect SYSCTL_HANDLER_ARGS
+@@ -2122,6 +2189,7 @@ sysctl_opd2515_usbcon_reconnect SYSCTL_HANDLER_ARGS
  	}
  	os_atomic_store(&usbcon_quiet_until, 0ull, release);
  	os_atomic_store(&usbcon_sysctl_req, 3u, release);
@@ -105,7 +145,7 @@ index 3bd590c..97cd06d 100644
  	return 0;
  }
  SYSCTL_PROC(_kern, OID_AUTO, opd2515_usbcon_reconnect,
-@@ -2112,6 +2159,103 @@ SYSCTL_PROC(_kern, OID_AUTO, opd2515_usbcon_reconnect,
+@@ -2129,6 +2197,167 @@ SYSCTL_PROC(_kern, OID_AUTO, opd2515_usbcon_reconnect,
      0, 0, sysctl_opd2515_usbcon_reconnect, "I",
      "OPD2515 DWC3 USB console soft-reconnect trigger (1=reconnect)");
  
@@ -117,6 +157,62 @@ index 3bd590c..97cd06d 100644
 +}
 +
 +/*
++ * The board masks and drains the shared SPI first. Close admission and
++ * count users in one word: neither an IRQ nor a sleeping worker can slip
++ * a GEVNTSIZ write between the drain and the change of controller role.
++ */
++#define USB_IRQ_CLOSED (1u << 31)
++static uint32_t usb_irq_gate;
++static bool usb_events_unmasked; /* worker writes; handoff reads after drain */
++
++static bool
++usb_irq_enter(void)
++{
++	uint32_t gate;
++	do {
++		gate = os_atomic_load(&usb_irq_gate, acquire);
++		if (gate & USB_IRQ_CLOSED) {
++			return false;
++		}
++	} while (!os_atomic_cmpxchg(&usb_irq_gate, gate, gate + 1u, acquire));
++	return true;
++}
++
++static void
++usb_irq_leave(void)
++{
++	os_atomic_dec(&usb_irq_gate, release);
++}
++
++int sm8845_usbcon_irq_quiesce(void);
++int
++sm8845_usbcon_irq_quiesce(void)
++{
++	os_atomic_or(&usb_irq_gate, USB_IRQ_CLOSED, acq_rel);
++	for (uint32_t i = 0; os_atomic_load(&usb_irq_gate, acquire) != USB_IRQ_CLOSED; i++) {
++		if (i == 100u) {
++			return -16;
++		}
++		delay_for_interval(1, NSEC_PER_MSEC);
++	}
++	if (usb_events_unmasked && os_atomic_load(&u.state, acquire) == S_RUN) {
++		wr(DWC(GEVNTSIZ), (1u << 31) | EV_BYTES);
++		dsb();
++		usb_events_unmasked = false;
++	}
++	return 0;
++}
++
++/* Abort (including a drain timeout), or successful return to device mode. */
++void sm8845_usbcon_irq_reopen(void);
++void
++sm8845_usbcon_irq_reopen(void)
++{
++	os_atomic_andnot(&usb_irq_gate, USB_IRQ_CLOSED, release);
++	usb_kick();
++}
++
++/*
 + * DWC3 "dwc_usb3" interrupt (SPI 133, level), shared with the xHCI host driver. Primary interrupt context.
 + * 1: taken, 0: the controller is a device but has nothing for us, -1: not a device now.
 + */
@@ -124,17 +220,23 @@ index 3bd590c..97cd06d 100644
 +int
 +sm8845_usbcon_irq(void)
 +{
++	if (!usb_irq_enter()) {
++		return -1;
++	}
 +	if (os_atomic_load(&u.state, acquire) != S_RUN || u.dwc == 0) {
++		usb_irq_leave();
 +		return -1;
 +	}
 +	if ((rd(DWC(GEVNTSIZ)) & (1u << 31)) != 0 || (rd(DWC(GEVNTCOUNT)) & 0xfffc) == 0) {
 +		usb_n_stray++;
++		usb_irq_leave();
 +		return 0;
 +	}
 +	wr(DWC(GEVNTSIZ), (1u << 31) | EV_BYTES);
 +	dsb();
 +	usb_n_irq++;
 +	usb_kick();
++	usb_irq_leave();
 +	return 1;
 +}
 +
@@ -157,16 +259,18 @@ index 3bd590c..97cd06d 100644
 +	*ready = os_atomic_load(&usb_irq_ready, acquire);
 +}
 +
-+/* The event interrupt's mask, unless the controller was handed to the host driver meanwhile (it waits for in_op). */
 +static void
 +usb_mask_events(bool masked)
 +{
-+	os_atomic_store(&in_op, 1u, seq_cst);
-+	if (os_atomic_load(&u.state, seq_cst) == S_RUN) {
++	if (!usb_irq_enter()) {
++		return;
++	}
++	if (os_atomic_load(&u.state, acquire) == S_RUN) {
 +		wr(DWC(GEVNTSIZ), (masked ? 1u << 31 : 0u) | EV_BYTES);
 +		dsb();
++		usb_events_unmasked = !masked;
 +	}
-+	os_atomic_store(&in_op, 0u, release);
++	usb_irq_leave();
 +}
 +
 +/* Sleep until an event, a kick after `seen`, or `ms`. */
@@ -209,7 +313,7 @@ index 3bd590c..97cd06d 100644
  static void
  usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
  {
-@@ -2123,6 +2267,7 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+@@ -2144,6 +2373,7 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
  	while (os_atomic_load(&u.state, acquire) == S_RUN ||
  	    os_atomic_load(&u.state, acquire) == S_HOST) {
  		if (os_atomic_load(&u.state, acquire) == S_HOST) {
@@ -217,7 +321,7 @@ index 3bd590c..97cd06d 100644
  			uint32_t sreq = os_atomic_xchg(&usbcon_sysctl_req, 0u, acq_rel);
  			if (sreq == 1u) {
  				delay_for_interval(80, NSEC_PER_MSEC);
-@@ -2139,15 +2284,32 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+@@ -2160,15 +2390,32 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
  			}
  			uncfg_since = 0;
  			susp_since = 0;
@@ -237,21 +341,21 @@ index 3bd590c..97cd06d 100644
  			continue;
  		}
 +		const uint32_t seen = os_atomic_load(&usb_wake, seq_cst);
-+		const uint8_t net_before = (uint8_t)sm8845_usbnet_active();
++		const bool watch_net = (opd2515_quiet_mask & OPD_QUIET_USB) != 0;
++		const bool net_before = watch_net && sm8845_usbnet_active();
  		os_atomic_store(&in_op, 1, release);
  		uint32_t n = poll_events();
  		ep0_watchdog();
  		uint32_t moved = pump();
  		os_atomic_store(&in_op, 0, release);
  		run_monitor_cmd();
-+		if (net_before != (uint8_t)sm8845_usbnet_active()) {
-+			os_atomic_inc(&ecm_rx_wake, release);
-+			thread_wakeup((event_t)&ecm_rx_wake);
++		if (watch_net && net_before != (sm8845_usbnet_active() != 0)) {
++			sm8845_usbnet_rx_kick();
 +		}
  
  		uint32_t sreq = os_atomic_xchg(&usbcon_sysctl_req, 0u, acq_rel);
  		if (sreq == 1u) {
-@@ -2226,6 +2388,13 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+@@ -2270,6 +2517,13 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
  				}
  			}
  		}
@@ -265,7 +369,7 @@ index 3bd590c..97cd06d 100644
  		delay_for_interval(ms, NSEC_PER_MSEC);
  	}
  	thread_terminate(current_thread());
-@@ -2323,9 +2492,28 @@ sm8845_usbnet_tx(const void *buf, uint32_t len)
+@@ -2367,9 +2621,32 @@ sm8845_usbnet_tx(const void *buf, uint32_t len)
  	sl->len = len;
  	memcpy(sl->data, buf, len);
  	os_atomic_store(&ecm_tx_head, head + 1u, release);
@@ -278,8 +382,12 @@ index 3bd590c..97cd06d 100644
 +void
 +sm8845_usbnet_rx_wait(uint32_t ms)
 +{
++	/* One RX worker. A link or disable kick can precede the call after an empty drain. */
++	static uint32_t consumed;
 +	const uint32_t seen = os_atomic_load(&ecm_rx_wake, acquire);
-+	if (os_atomic_load(&ecm_rx_head, acquire) != os_atomic_load(&ecm_rx_tail, relaxed)) {
++	if (os_atomic_xchg(&consumed, seen, relaxed) != seen ||
++	    !(opd2515_quiet_mask & OPD_QUIET_USB) || !sm8845_usbnet_active() ||
++	    os_atomic_load(&ecm_rx_head, acquire) != os_atomic_load(&ecm_rx_tail, relaxed)) {
 +		return;
 +	}
 +	assert_wait_timeout((event_t)&ecm_rx_wake, THREAD_UNINT, ms, NSEC_PER_MSEC);
@@ -295,10 +403,10 @@ index 3bd590c..97cd06d 100644
  uint32_t
  sm8845_usbnet_rx(void *buf, uint32_t cap)
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
-index db89960..facf137 100644
+index 8f47feb..f48d292 100644
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -1505,9 +1505,8 @@ opd2515_psci_idle_get_ext(uint64_t *cl5_denied, uint64_t *ss3_denied, uint64_t *
+@@ -1520,9 +1520,8 @@ opd2515_psci_idle_get_ext(uint64_t *cl5_denied, uint64_t *ss3_denied, uint64_t *
  	if (cl1_mask)    *cl1_mask    = __atomic_load_n(&opd_psci_cl_mask[1], __ATOMIC_RELAXED);
  }
  
@@ -310,7 +418,7 @@ index db89960..facf137 100644
  {
  	const uint32_t mode = __atomic_load_n(&opd_psci_mode, __ATOMIC_ACQUIRE);
  	const uint64_t now = mach_absolute_time();
-@@ -1578,3 +1577,125 @@ opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop)
+@@ -1593,3 +1592,139 @@ opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop)
  		opd_psci_wfi_time[cpu] += mach_absolute_time() - now;
  	}
  }
@@ -329,6 +437,7 @@ index db89960..facf137 100644
 +volatile uint64_t opd2515_running_timer_ticks;
 +
 +static const uint32_t opd_gap_cpus[3] = { 0x3fu, 0xc0u, 0xffu };
++static uint32_t opd_gap_active;
 +static uint32_t opd_gap_idle;                    /* cores idle now */
 +static uint64_t opd_gap_entry[OPD_PSCI_CPUS];    /* when each core last went idle */
 +static uint64_t opd_gap_total[3], opd_gap_long[3], opd_gap_max[3], opd_gap_count[3];
@@ -374,13 +483,25 @@ index db89960..facf137 100644
 +	}
 +}
 +
-+/* Group 0: 6 cores, 1: 2 cores, 2: all. Times in ns since the last reset; exits: idle exits of all cores. */
++int opd2515_idle_gaps_active(void);
++int
++opd2515_idle_gaps_active(void)
++{
++	return __atomic_load_n(&opd_gap_active, __ATOMIC_ACQUIRE) != 0;
++}
++
++/* reset: -1 stops counting, 1 starts a fresh window, 0 reads it.
++ * Group 0: 6 cores, 1: 2 cores, 2: all. Times in ns; exits: idle exits of all cores. */
 +void opd2515_idle_gaps(int reset, uint64_t *window, uint64_t *exits, uint64_t total[3], uint64_t eligible[3],
 +    uint64_t longest[3], uint64_t count[3]);
 +void
 +opd2515_idle_gaps(int reset, uint64_t *window, uint64_t *exits, uint64_t total[3], uint64_t eligible[3],
 +    uint64_t longest[3], uint64_t count[3])
 +{
++	if (reset < 0) {
++		__atomic_store_n(&opd_gap_active, 0u, __ATOMIC_RELEASE);
++		return;
++	}
 +	const uint64_t now = mach_absolute_time();
 +	if (reset) {
 +		uint64_t cl5, ss3;
@@ -395,6 +516,7 @@ index db89960..facf137 100644
 +			__atomic_store_n(&opd_gap_count[g], 0, __ATOMIC_RELAXED);
 +		}
 +		for (unsigned c = 0; c < OPD_PSCI_CPUS; ++c) __atomic_store_n(&opd_gap_exits[c], 0, __ATOMIC_RELAXED);
++		__atomic_store_n(&opd_gap_active, 1u, __ATOMIC_RELEASE);
 +		return;
 +	}
 +	uint64_t e = 0;
@@ -427,8 +549,8 @@ index db89960..facf137 100644
 +void
 +opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop)
 +{
-+	if (cpu >= OPD_PSCI_CPUS) {
-+		__builtin_arm_wfi();
++	if (!opd2515_idle_gaps_active() || cpu >= OPD_PSCI_CPUS) {
++		opd_psci_idle_enter(cpu, pop);
 +		return;
 +	}
 +	__atomic_store_n(&opd_gap_entry[cpu], mach_absolute_time(), __ATOMIC_RELAXED);
@@ -437,7 +559,7 @@ index db89960..facf137 100644
 +	opd_gap_leave(cpu, mach_absolute_time());
 +}
 diff --git a/osfmk/kern/mk_timer.c b/osfmk/kern/mk_timer.c
-index fc9d9a7..24d311b 100644
+index fc9d9a7..8e373d4 100644
 --- a/osfmk/kern/mk_timer.c
 +++ b/osfmk/kern/mk_timer.c
 @@ -46,6 +46,11 @@
@@ -452,7 +574,7 @@ index fc9d9a7..24d311b 100644
  
  struct mk_timer {
  	decl_simple_lock_data(, lock);
-@@ -62,6 +67,209 @@ static ZONE_DEFINE_TYPE(mk_timer_zone, "mk_timer",
+@@ -62,6 +67,205 @@ static ZONE_DEFINE_TYPE(mk_timer_zone, "mk_timer",
  
  static void mk_timer_expire(void *p0, void *p1);
  
@@ -533,7 +655,7 @@ index fc9d9a7..24d311b 100644
 +	return i;
 +}
 +
-+/* The timer fired, was cancelled or dies. Caller holds the timer's lock. */
++/* The timer fired, was cancelled, is being rearmed or dies. Caller holds the timer's lock. */
 +static void
 +opd_ws_forget(struct mk_timer *timer)
 +{
@@ -649,10 +771,6 @@ index fc9d9a7..24d311b 100644
 +		opd2515_ws_defers++;
 +	} else {
 +		later = expire;
-+		if (opd_ws.timer[i] == timer) {
-+			opd_ws.timer[i] = NULL;
-+			os_atomic_andnot(&opd2515_ws_deferred, 1u << i, relaxed);
-+		}
 +	}
 +	simple_unlock(&opd_ws_lock);
 +	splx(spl);
@@ -662,7 +780,7 @@ index fc9d9a7..24d311b 100644
  mach_port_name_t
  mk_timer_create_trap(
  	__unused struct mk_timer_create_trap_args *args)
-@@ -128,6 +336,7 @@ mk_timer_port_label_dealloc(
+@@ -128,6 +332,7 @@ mk_timer_port_label_dealloc(
  		timer->active--;
  	}
  	timer->is_armed = false;
@@ -670,7 +788,7 @@ index fc9d9a7..24d311b 100644
  
  	timer->is_dead = true;
  	if (timer->active == 0) {
-@@ -155,6 +364,7 @@ mk_timer_expire(
+@@ -155,6 +360,7 @@ mk_timer_expire(
  
  	while (timer->is_armed && timer->active == 1) {
  		timer->is_armed = false;
@@ -678,10 +796,11 @@ index fc9d9a7..24d311b 100644
  		simple_unlock(&timer->lock);
  
  		if (ipc_kmsg_keep_alive_try_reusing(kmsg)) {
-@@ -281,6 +491,10 @@ mk_timer_arm_trap_internal(mach_port_name_t name, uint64_t expire_time, uint64_t
+@@ -281,6 +487,11 @@ mk_timer_arm_trap_internal(mach_port_name_t name, uint64_t expire_time, uint64_t
  				now = mach_absolute_time();
  			}
  
++			opd_ws_forget(timer);
 +			if (expire_time > now && (mk_timer_flags & MK_TIMER_CONTINUOUS) == 0) {
 +				expire_time = opd_ws_defer(timer, expire_time, now);
 +			}
@@ -689,7 +808,7 @@ index fc9d9a7..24d311b 100644
  			if (expire_time > now) {
  				uint32_t tcflags = THREAD_CALL_DELAY_USER_NORMAL;
  
-@@ -379,6 +593,7 @@ mk_timer_cancel_trap(
+@@ -379,6 +590,7 @@ mk_timer_cancel_trap(
  				timer->active--;
  			}
  			timer->is_armed = false;

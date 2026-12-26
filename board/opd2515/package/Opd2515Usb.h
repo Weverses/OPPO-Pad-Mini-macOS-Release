@@ -56,13 +56,19 @@ void     opd2515_xhci_dump_status(void);
 uint32_t opd2515_xhci_get_dev_count(void);
 // The core's interrupt line, shared by the serial console / en1 (device mode) and AppleUSBXHCI (host mode).
 void     opd2515_usb_line_init(void);
+int      opd2515_usb_line_close(void);
 void     opd2515_usb_line_device(void);
+int      sm8845_usbcon_irq_quiesce(void);
+void     sm8845_usbcon_irq_reopen(void);
 
 // XNU patch 0032 hooks (bsd/dev/sm8845_usbcon.c & iokit/Kernel/IOServicePM.cpp).
 int  sm8845_usbcon_suspend_for_host(void);
 int  sm8845_usbcon_resume_from_host(void);
 int  sm8845_usbcon_is_configured(void);
 void opd2515_pm_set_usb_host_active(int active);
+
+// Platform sleep: 1 stops and disconnects the serial console's USB device, 0 brings it back. Nothing happens in host mode.
+int  opd2515_usb_console_sleep(int rest);
 
 #ifdef __cplusplus
 }

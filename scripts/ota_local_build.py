@@ -25,6 +25,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -172,11 +173,22 @@ def discover_dtc(workspace: Path) -> Path | None:
     return None
 
 
+def _sized_data_seed(directory: Path) -> Path | None:
+    """Use the final seed produced by prepare_runtime_inputs, never guess between sizes."""
+    names = ("data-306g.dbr", "data-128g.dbr", "data-96g.dbr")
+    seeds = [directory / name for name in names if (directory / name).is_file()]
+    if len(seeds) > 1:
+        raise ValueError(f"Multiple Data seeds in {directory}. Provide only the intended size.")
+    return seeds[0] if seeds else None
+
+
 def find_runtime_payloads(workspace: Path) -> dict[str, Path | None]:
     rt = workspace / "work" / "UniXNU" / RUNTIME_REL
     gpu = rt / "opd2515-gpu-addon.bin"
     tc = rt / "opd2515-owner-trust-gpu.bundle"
-    data = next((rt / n for n in ("data-306g.dbr", "data-ram2g.dbr", "scratch-data.img") if (rt / n).is_file()), None)
+    data = _sized_data_seed(rt) or next(
+        (rt / n for n in ("data-ram2g.dbr", "scratch-data.img") if (rt / n).is_file()), None
+    )
     return {
         "gpu_addon": gpu if gpu.is_file() else None,
         "owner_trust_cache": tc if tc.is_file() else None,
@@ -284,10 +296,14 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
     _, fw_missing = verify_workspace_firmware(workspace, pins_dir)
     missing.extend(fw_missing)
 
-    rt = find_runtime_payloads(workspace)
-    for rk in ("gpu_addon", "owner_trust_cache", "data_ramdisk"):
-        if rt[rk] is None:
-            missing.append(f"runtime:{rk}")
+    try:
+        rt = find_runtime_payloads(workspace)
+    except ValueError as exc:
+        missing.append(f"runtime:data_ramdisk ({exc})")
+    else:
+        for rk in ("gpu_addon", "owner_trust_cache", "data_ramdisk"):
+            if rt[rk] is None:
+                missing.append(f"runtime:{rk}")
 
     ready = len(missing) == 0
     if ready:
@@ -296,9 +312,15 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
     else:
         detail = "缺少本地增量构建所需依赖：" + ", ".join(missing[:6])
         remediation = (
-            f"在平板终端执行 `sudo opd-updater init-builder --workspace \"{workspace}\"` "
+            f"在平板终端执行 `sudo opd-updater init-builder --workspace {shlex.quote(str(workspace))}` "
             "以初始化本机 UniXNU 工作区、LLVM/dtc 工具链、Apple KernelCache、本机固件与 p17 运行时载荷（仅需执行一次）。"
         )
+        if any(item.startswith("runtime:") for item in missing):
+            remediation += (
+                "请在上述命令后加 `--runtime-dir <目录>`（本机 GPU 插件、信任缓存和一份匹配容量的 Data 种子）"
+                "或 `--esp-dir <目录>`（本机已有的 ESP 目录备份或只读挂载根目录）。"
+                "`--fw-dir` 只导入固件。"
+            )
     return {
         "ready": ready,
         "workspace": str(workspace),
@@ -717,9 +739,23 @@ def ensure_defconfig(
                          encoding="utf-8")
 
 
+_C_LOCALE_STAMP = re.compile(
+    rb"Kernel Version [0-9.]+: (?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) "
+    rb"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ 0-9][0-9] [0-9:]{8} [^ ]+ [0-9]{4};"
+)
+
+
+def drop_localized_version_stamp(unixnu_dir: Path) -> None:
+    """make never refreshes version.c for a locale change; ArmDTPlatform parses only the C-locale date."""
+    for path in (unixnu_dir / RUNTIME_REL.parent / "tree/build/xnu/ios-obj").glob("*/version.c"):
+        if not _C_LOCALE_STAMP.search(path.read_bytes()):
+            path.unlink()
+
+
 def build_from_source_tarball(
     *,
     source_tarball: Path,
+    camera_kit: Path | None = None,
     workspace: Path,
     out_dir: Path,
     unixnu_commit: str = "",
@@ -789,7 +825,8 @@ def build_from_source_tarball(
                 if not has_local:
                     subprocess.run(["git", "-C", str(unixnu_dir), "fetch", "origin", "opd2515"], check=True)
                 subprocess.run(["git", "-C", str(unixnu_dir), "checkout", unixnu_commit], check=True)
-                subprocess.run(["git", "-C", str(unixnu_dir), "submodule", "update", "--init", "--recursive"], check=True)
+            # An interrupted checkout may already have moved HEAD without updating gitlinks.
+            subprocess.run(["git", "-C", str(unixnu_dir), "submodule", "update", "--init", "--recursive"], check=True)
 
         # Ensure unixnu.local.toml points at this extracted src_root + detected LLVM + local runtime payloads,
         # and Apple 26C5035r kernelcache.decompressed is linked where UniXNU expects it.
@@ -801,6 +838,7 @@ def build_from_source_tarball(
 
         env = dict(os.environ)
         env.pop("SDKROOT", None)
+        env["LC_ALL"] = "C"
         path_parts = [str(llvm_bin), str(dtc_bin.parent), env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")]
         env["PATH"] = ":".join(dict.fromkeys(p for p in path_parts if p))
         if release:
@@ -809,11 +847,23 @@ def build_from_source_tarball(
             env["OPD_BUILD_SHA"] = git_sha[:8]
 
         ensure_defconfig(unixnu_dir, source_tarball, local_toml, env, progress)
+        emit_progress(progress, "local_build", "核对图形驱动版本，按需重建 AdrenoMetal 与信任缓存…", 0.41)
+        gpu_stage = out_dir.resolve() / "runtime"
+        gpu_stage.mkdir(exist_ok=True)
+        gpu_args = [sys.executable, str(Path(__file__).with_name("prepare_runtime_inputs.py")),
+                    "--unixnu", str(unixnu_dir), "ota-gpu", "--stage", str(gpu_stage),
+                    "--board", str(src_root / "board/opd2515")]
+        if camera_kit:
+            gpu_args.extend(["--camera-kit", str(camera_kit)])
+        subprocess.run(gpu_args, env=env, check=True)
+        drop_localized_version_stamp(unixnu_dir)
 
         emit_progress(progress, "local_build", "本机 8 核增量编译驱动并执行纯 Python XnuPrelink…", 0.45)
         subprocess.run(["./unixnu", "kernel"], cwd=str(unixnu_dir), env=env, check=True)
         emit_progress(progress, "local_build", "打包 FAT32 载荷并执行 Gate A 二进制安全审计…", 0.56)
-        subprocess.run(["./unixnu", "payload"], cwd=str(unixnu_dir), env=env, check=True)
+        subprocess.run(["./unixnu", "payload", "--gpu-addon", str(gpu_stage / "gpu.bin"),
+                        "--owner-trust-cache", str(gpu_stage / "trust.bundle")],
+                       cwd=str(unixnu_dir), env=env, check=True)
 
         audit_py = src_root / "scripts" / "preflight_audit.py"
         if audit_py.is_file():
@@ -899,10 +949,17 @@ def init_builder(
     rt_dst = workspace / "work" / "UniXNU" / RUNTIME_REL
     rt_dst.mkdir(parents=True, exist_ok=True)
     imported_runtime: list[str] = []
+    # Reuse an installed seed. For a new workspace preserve the selected runtime filename.
+    seed = _sized_data_seed(rt_dst)
+    if seed is None and runtime_dir is not None:
+        seed = _sized_data_seed(runtime_dir)
+    data_entry = (seed.name, (seed.name,)) if seed else (
+        "data-306g.dbr", ("data-306g.dbr", "data-ram2g.dbr", "EFI/UniXNU/Payloads/scratch-data.img", "Payloads/scratch-data.img")
+    )
     rt_map = [
         ("opd2515-gpu-addon.bin", ("opd2515-gpu-addon.bin", "EFI/UniXNU/Payloads/kernel-stable.macho.gpuaddon", "Payloads/kernel-stable.macho.gpuaddon")),
         ("opd2515-owner-trust-gpu.bundle", ("opd2515-owner-trust-gpu.bundle", "EFI/UniXNU/Payloads/kernel-stable.macho.trustcache", "Payloads/kernel-stable.macho.trustcache")),
-        ("data-306g.dbr", ("data-306g.dbr", "data-ram2g.dbr", "EFI/UniXNU/Payloads/scratch-data.img", "Payloads/scratch-data.img")),
+        data_entry,
     ]
     rt_sources = [d for d in (runtime_dir, esp_dir) if d and d.is_dir()]
     for dst_name, rel_cands in rt_map:
@@ -983,6 +1040,7 @@ def main() -> int:
     p_init.add_argument("--json", action="store_true")
 
     p_bld = sub.add_parser("build", help="Extract verified source tarball and build local ESP kernel payloads")
+    p_bld.add_argument("--camera-kit", type=Path)
     p_bld.add_argument("--source-tarball", type=Path, required=True)
     p_bld.add_argument("--workspace", type=Path, default=Path(os.environ.get("OPD_OTA_BUILDER_ROOT") or str(DEFAULT_WORKSPACE)))
     p_bld.add_argument("--out-dir", type=Path, required=True)
@@ -1030,6 +1088,7 @@ def main() -> int:
     if args.cmd == "build":
         res = build_from_source_tarball(
             source_tarball=args.source_tarball,
+            camera_kit=args.camera_kit,
             workspace=args.workspace,
             out_dir=args.out_dir,
             unixnu_commit=args.unixnu_commit,

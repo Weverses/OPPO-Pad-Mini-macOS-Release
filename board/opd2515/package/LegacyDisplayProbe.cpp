@@ -49,8 +49,10 @@ extern "C" void opd2515_crash_dump_init(void);
 extern "C" void opd2515_hw_survey_init(void);
 extern "C" void opd2515_buttons_init(void);
 extern "C" void opd2515_rproc_init(void);
+extern "C" void opd2515_dog_init(void);
 extern "C" void opd2515_audio_init(void);
 extern "C" void opd2515_kbd_send_wake(void);
+extern "C" int opd2515_sleep_wakes_blank_screen(int wanted);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_dump_ws_crash(int force);
 extern "C" volatile int opd2515_ethernet_state;
@@ -199,7 +201,7 @@ volatile uint32_t opd2515_fb_blank_suppressed = 0;
 static uint64_t opd2515_last_wake_abs = 0;
 
 void opd2515_fb_notify_blank_suppressed(void) {
-    if (!opd2515_fb_auto_wake || opd2515_buttons_is_screen_off()) return;
+    if (!opd2515_sleep_wakes_blank_screen(opd2515_fb_auto_wake != 0u)) return;   // off already, or macOS is going to sleep
     uint64_t now = mach_absolute_time();
     uint64_t dt_ns = 0;
     if (opd2515_last_wake_abs && now > opd2515_last_wake_abs) {
@@ -312,6 +314,8 @@ extern "C" uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs) {
 }
 extern "C" void opd2515_psci_idle_set_ui_until(uint64_t abs_deadline);
 extern "C" void opd2515_dpu_swap_activity(void);
+extern "C" uint32_t opd2515_optional_epoch(void);
+extern "C" bool opd2515_power_gpu_ready(void);
 
 void native_legacy_vsync_observed(unsigned event, unsigned hz) {
     if (event < 6) native_legacy_vsync_events[event] = native_legacy_vsync_events[event] + 1;
@@ -323,19 +327,28 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
         opd2515_dpu_swap_activity();
         native_legacy_swap_accepted_count = native_legacy_swap_accepted_count + 1;
         // Keep swap accounting below, but never signal UI activity while asleep.
-        if (!opd2515_buttons_is_screen_off()) {
+        const uint32_t epoch = opd2515_optional_epoch();
+        if (!(epoch & 1u) && !opd2515_buttons_is_screen_off()) {
             const uint64_t nowAbs = mach_absolute_time();
             __atomic_store_n(&opd2515_ui_swap_abs, nowAbs, __ATOMIC_RELEASE);
             // Only mark fast-swap / suppress PSCI C4 on sustained high-cadence swaps (>= ~55 Hz, e.g. scrolling/120Hz bench),
             // so low-rate background animations (4-30 Hz Electron/cursor) never mask all 8 cores' C4 residency.
             static uint64_t sPrevSwapAbs = 0ULL;
             static uint32_t sFastSwapStreak = 0u;
+            static uint32_t sEpoch;
+            if (epoch != sEpoch) {
+                sPrevSwapAbs = 0;
+                sFastSwapStreak = 0;
+                sEpoch = epoch;
+            }
             uint64_t deltaNs = 0ULL;
             if (sPrevSwapAbs != 0ULL && nowAbs > sPrevSwapAbs) {
                 absolutetime_to_nanoseconds(nowAbs - sPrevSwapAbs, &deltaNs);
             }
             sPrevSwapAbs = nowAbs;
-            if (deltaNs > 0ULL && deltaNs <= __atomic_load_n(&opd2515_ui_swap_ms, __ATOMIC_RELAXED) * NSEC_PER_MSEC) {
+            const uint32_t windowMs = __atomic_load_n(&opd2515_ui_swap_ms, __ATOMIC_RELAXED);
+            if (opd2515_power::fastSwapInterval(deltaNs, windowMs,
+                    windowMs <= opd2515_power::kNormalSwapMs || opd2515_power_gpu_ready())) {
                 if (sFastSwapStreak < 16u) sFastSwapStreak++;
                 if (sFastSwapStreak >= 3u) {
                     __atomic_store_n(&opd2515_ui_fast_swap_abs, nowAbs, __ATOMIC_RELEASE);
@@ -1188,6 +1201,7 @@ void logEfiMemoryMap(void) {
 }
 
 void native_legacy_display_late_probe(void) {
+    opd2515_dog_init();   // first: the watchdog may be running since the kernel's first instructions
     sm8845_usbcon_register_fb_status(opd2515_fb_usbcon_report);
     sm8845_usbcon_register_cmd(opd2515FbUsbconCmd);
     opd2515_dpu_probe_init();

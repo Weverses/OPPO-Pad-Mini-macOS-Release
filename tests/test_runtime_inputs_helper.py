@@ -4,6 +4,7 @@
 """Host unit tests for scripts/prepare_runtime_inputs.py (zero external deps, zero device I/O)."""
 from __future__ import annotations
 
+import errno
 import importlib.util
 import io
 import plistlib
@@ -24,8 +25,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts/prepare_runtime_inputs.py"
 
 
-def load_mod():
-    spec = importlib.util.spec_from_file_location("prepare_runtime_inputs", SCRIPT)
+def load_mod(script: Path = SCRIPT):
+    spec = importlib.util.spec_from_file_location(script.stem, script)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -94,6 +95,31 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.mod.validate_gpu_addon(bad)
 
+    def test_cold_gpu_build_reports_missing_daemon_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shutil, "which", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "rustup.*rust-src"):
+                self.mod.gpu_build_environment({"PATH": tmp, "HOME": tmp})
+
+    def test_ota_gpu_refresh_preserves_non_graphics_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original, rebuilt, result = (root / x for x in ("old", "built", "new"))
+            metadata = "GPUBundles/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json"
+            local = [("sbin/BlueTool", 0o755, b"local"), ("Library/AutoLogin/user", 0o600, b"owner")]
+            make_synthetic_addon(original, [(metadata, 0o644, b'{"component":"old"}'), *local,
+                                            ("Applications/Shader Cache.app/obsolete", 0o755, b"stale")])
+            make_synthetic_addon(rebuilt, [(metadata, 0o644, b'{"component":"new"}')])
+            self.mod.merge_gpu_addon(original, rebuilt, result)
+            self.assertEqual(self.mod.gpu_component(result), "new")
+            self.assertEqual(self.mod.validate_gpu_addon(result)["entries"],
+                             ["sbin/BlueTool", "Library/AutoLogin/user", metadata])
+            expected = root / "expected"
+            make_synthetic_addon(expected, local + [(metadata, 0o644, b'{"component":"new"}')])
+            self.assertEqual(result.read_bytes(), expected.read_bytes())
+            make_synthetic_addon(rebuilt, [("sbin/BlueTool", 0o755, b"unexpected")])
+            with self.assertRaises(ValueError):
+                self.mod.merge_gpu_addon(original, rebuilt, result)
+
     def test_validate_trust_bundle_and_reject_unsorted(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "trust.bundle"
@@ -129,6 +155,53 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             make_synthetic_dbr(wrong, 128, "11111111-2222-3333-4444-555555555555")
             with self.assertRaises(ValueError):
                 self.mod.validate_dbr_seed(wrong)
+
+    def test_sparse_data_seed_scan_must_not_drop_later_pages(self) -> None:
+        grow = load_mod(SCRIPT.with_name("grow_data_seed.py"))
+        with tempfile.TemporaryDirectory() as td:
+            raw = Path(td) / "seed.raw"
+            out = Path(td) / "data.dbr"
+            # The first page passes the volume UUID check even if the last page is lost.
+            first = bytearray(4096)
+            first[32:36] = b"APSB"
+            first[240:256] = uuid.UUID(grow.DEFAULT_VOLUME_UUID).bytes
+            offset = 4 * 1024**2
+            last = b"Z" * 4096
+            logical = 3 * 1024**3
+            with raw.open("wb") as f:
+                f.write(first)
+                f.seek(offset)
+                f.write(last)
+                f.truncate(logical)
+
+            # Per Apple's lseek(2), only ENXIO ends a SEEK_DATA scan.
+            # Script the extent map independently of the host filesystem.
+            for code in (errno.EIO, errno.EINVAL, errno.EOVERFLOW):
+                failed = Path(td) / f"error-{code}.dbr"
+                with self.subTest(code=code), patch.object(
+                    grow.os, "lseek", side_effect=[0, 4096, OSError(code, "seek failed")]
+                ):
+                    with self.assertRaises(OSError) as caught:
+                        grow.dbr_pack(raw, failed)
+                    self.assertEqual(caught.exception.errno, code)
+                    self.assertFalse(failed.exists())
+
+            seeks = [0, 4096, offset, offset + 4096, OSError(errno.ENXIO, "trailing hole")]
+            with patch.object(grow.os, "lseek", side_effect=seeks):
+                grow.dbr_pack(raw, out)
+            expected = struct.pack("<8sIIQQQQQQ", b"DBRDISK1", 1, 4096, logical, 2, 0, 4096, offset, 4096)
+            self.assertEqual(out.read_bytes(), expected + first + last)
+
+            def shrink(_fd, _pos, _whence):
+                with raw.open("r+b") as f:
+                    f.truncate(4096)
+                raise OSError(errno.ENXIO, "past new EOF")
+
+            short = Path(td) / "truncated.dbr"
+            with patch.object(grow.os, "lseek", side_effect=shrink):
+                with self.assertRaisesRegex(ValueError, "Raw input changed"):
+                    grow.dbr_pack(raw, short)
+            self.assertFalse(short.exists())
 
     def test_import_from_esp_dir_updates_toml_for_256gb_seed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -181,6 +254,23 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             updated = local_toml.read_text(encoding="utf-8")
             self.assertIn("data-128g.dbr", updated)
             self.assertNotIn("data-306g.dbr", updated)
+
+    def test_turnipmetal_trial_cannot_replace_runtime_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            payload = root / "esp/EFI/UniXNU/Payloads"
+            payload.mkdir(parents=True)
+            make_synthetic_addon(payload / "kernel-stable.macho.gpuaddon", [
+                ("GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal", 0o755, b"base"),
+                ("GPUBundles/TurnipMetal.bundle/Contents/MacOS/TurnipMetal", 0o755, b"trial"),
+            ])
+            make_synthetic_trust_bundle(payload / "kernel-stable.macho.trustcache", [[b"x" * 20]])
+            make_synthetic_dbr(payload / "scratch-data.img", 128, self.mod.DEFAULT_VOLUME_UUID)
+            args = SimpleNamespace(esp_dir=root / "esp", esp_img=None, boot_img=None,
+                                   unixnu=root / "UniXNU", slot="stable")
+            with self.assertRaisesRegex(SystemExit, "RAM only"):
+                self.mod.cmd_import_from_esp(args)
+            self.assertEqual(list((args.unixnu / self.mod.RUNTIME_REL).iterdir()), [])
 
     def test_failed_import_preparation_preserves_previous_runtime_and_config(self) -> None:
         for failure in ("root policy", "configuration"):
@@ -410,6 +500,36 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                 mut[0][off] ^= 0x01
                 mb = pack_bundle([bytes(h) for h in mut])
                 self.assertNotEqual(self.mod.compute_root_content_sha256_from_bundle(mb), expected_hex)
+
+    def test_extract_addon_macho_cdhashes_covers_reused_boot_shims(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            addon = td_p / "gpu-addon.bin"
+            make_synthetic_addon(
+                addon,
+                [
+                    ("bootshim/apfs_boot_util", 0o755, b"\xcf\xfa\xed\xfe" + b"APFS"),
+                    ("bin/unixnu-absentd", 0o755, b"\xcf\xfa\xed\xfe" + b"ABSD"),
+                    ("bin/unixnu-session-restorer", 0o755, b"\xca\xfe\xba\xbe" + b"SESS"),
+                    ("Library/LaunchDaemons/org.unixnu.autologin.plist", 0o644, b"<plist/>"),
+                    ("Library/Application Support/UniXNU/AutoLogin/install.sh", 0o755, b"#!/bin/sh\n"),
+                ],
+            )
+            fake_map = {
+                b"\xcf\xfa\xed\xfeAPFS": "14fbc14990b434e9bcccd0d3040849fa80e9b592",
+                b"\xcf\xfa\xed\xfeABSD": "f3bdc369ceab5851eca9a317296661e2fc4d2d7d",
+                b"\xca\xfe\xba\xbeSESS": "2f352da1869794e2efdf81ebc9ae0473a807ef77",
+            }
+            with patch.object(self.mod, "_codesign_cdhash", side_effect=lambda p: fake_map[p.read_bytes()]):
+                got = self.mod._extract_addon_macho_cdhashes(addon, td_p)
+            self.assertEqual(
+                got,
+                {
+                    "bootshim/apfs_boot_util": "14fbc14990b434e9bcccd0d3040849fa80e9b592",
+                    "bin/unixnu-absentd": "f3bdc369ceab5851eca9a317296661e2fc4d2d7d",
+                    "bin/unixnu-session-restorer": "2f352da1869794e2efdf81ebc9ae0473a807ef77",
+                },
+            )
 
 
 if __name__ == "__main__":

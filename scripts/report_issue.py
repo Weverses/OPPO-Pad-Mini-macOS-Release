@@ -119,6 +119,15 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_GPU_MEMORY_FILES = ("gpu-memory-repro.json", "gpu-memory.json")
+
+
+def _safe_gpu_memory_text(filename: str, text: str) -> str:
+    if not text:
+        return ""
+    return collect_logs.sanitize_gpu_memory_json(text, repro=filename == "gpu-memory-repro.json")
+
+
 def load_bundle_zip(zip_path: Path) -> tuple[dict[str, str], list[str], dict[str, Any]]:
     """Read text files and member list from a sanitized diagnostic .zip archive."""
     files: dict[str, str] = {}
@@ -135,10 +144,12 @@ def load_bundle_zip(zip_path: Path) -> tuple[dict[str, str], list[str], dict[str
             ext = Path(rel).suffix.lower()
             if ext in FORBIDDEN_BUNDLE_EXTS:
                 continue
-            # Bound per-file read to 2 MiB in memory.
-            raw = zf.read(info)[: 2 * 1024 * 1024]
+            # Read only the 2 MiB prefix. ZipFile.read() would inflate the
+            # entire member before slicing and can exhaust memory on large logs.
+            with zf.open(info, "r") as member:
+                raw = member.read(2 * 1024 * 1024)
             text = raw.decode("utf-8", errors="replace")
-            files[rel] = text
+            files[rel] = _safe_gpu_memory_text(rel, text) if rel in _GPU_MEMORY_FILES else text
             if rel == "manifest.json":
                 try:
                     parsed = json.loads(text)
@@ -200,6 +211,12 @@ def _extract_build_info(files: dict[str, str], manifest: dict[str, Any]) -> str:
     return ""
 
 
+def _has_panic(files: dict[str, str]) -> bool:
+    reports = _get_file(files, "reports-summary.txt", "ips-summary.txt")
+    serial = files.get("serial-console.log", "")
+    return "KERNEL_PANIC" in reports or collect_logs.serial_has_panic(serial)
+
+
 def infer_topic(explicit_topic: str, files: dict[str, str], title: str, actual: str) -> str:
     if explicit_topic and explicit_topic != "auto":
         return explicit_topic
@@ -217,7 +234,7 @@ def infer_topic(explicit_topic: str, files: dict[str, str], title: str, actual: 
     ).lower()
     if "build-log-tail.txt" in files or "mismatch" in files.get("build-env.txt", "").lower():
         return "build"
-    if "kernel_panic" in blob or "panic(" in blob or "smmu_err=" in blob and "smmu_err=0" not in blob:
+    if "kernel_panic" in blob or "panic(" in blob or _has_panic(files):
         return "crash"
     if any(k in blob for k in ("native-metal", "nativeadrenometal", "impeller", "metal", "shader", "白屏", "掉帧", "gpu")):
         return "gpu"
@@ -333,9 +350,7 @@ def run_local_triage(files: dict[str, str], manifest: dict[str, Any]) -> list[di
         )
 
     # 5. Kernel panic
-    reports = _get_file(files, "reports-summary.txt", "ips-summary.txt")
-    serial = files.get("serial-console.log", "")
-    if "KERNEL_PANIC" in reports or "PANIC" in serial or "panic(" in serial:
+    if _has_panic(files):
         findings.append(
             {
                 "code": "kernel_panic",
@@ -347,16 +362,17 @@ def run_local_triage(files: dict[str, str], manifest: dict[str, Any]) -> list[di
         )
 
     # 6. SMMU fault
-    smmu_hits = re.findall(r"smmu_err=(\d+)", serial + "\n" + files.get("SUMMARY.md", "") + "\n" + files.get("repro-diff.txt", ""))
-    smmu_max = max((int(x) for x in smmu_hits), default=0)
+    smmu_max = collect_logs.smmu_peak(
+        files.get("serial-console.log", ""), diag_txt, files.get("repro-diff.txt", ""), files.get("SUMMARY.md", "")
+    )
     if smmu_max > 0:
         findings.append(
             {
                 "code": "smmu_fault",
                 "severity": "warning",
                 "suppress_new_issue": False,
-                "summary": f"检测到 SMMU 硬件错误计数 `smmu_err={smmu_max}`。",
-                "remediation": "已保留 SMMU 现场状态与内核日志。",
+                "summary": f"SMMU 异常通道数采样峰值 `smmu_err={smmu_max}`。",
+                "remediation": "请结合对应采样时刻的 CB 状态和内核日志排查。",
             }
         )
 
@@ -373,7 +389,15 @@ def run_local_triage(files: dict[str, str], manifest: dict[str, Any]) -> list[di
             }
         )
 
-    # 8. Repro window new crashes
+    # 8. A missing report list or log is not a zero delta.
+    if meta.get("repro_incomplete"):
+        findings.append({
+            "code": "repro_incomplete",
+            "severity": "warning",
+            "suppress_new_issue": False,
+            "summary": "复现窗口采样不完整，部分增量不可用。",
+            "remediation": "请查看 repro-diff.txt 和诊断摘要中的缺失项。",
+        })
     repro_cnt = int(str(meta.get("repro_new_reports_count") or "0") or "0")
     if repro_cnt > 0:
         findings.append(
@@ -382,7 +406,7 @@ def run_local_triage(files: dict[str, str], manifest: dict[str, Any]) -> list[di
                 "severity": "warning",
                 "suppress_new_issue": False,
                 "summary": f"复现录制窗口 `[T0, T1]` 内新产生 {repro_cnt} 份崩溃/卡死报告：`{meta.get('repro_new_reports', '')}`。",
-                "remediation": "高价值现场！已优先提取新增崩溃栈与 `[T0, T1]` 增量日志。",
+                "remediation": "请按新增文件名核对对应报告和可用日志。",
             }
         )
 
@@ -582,14 +606,6 @@ def _aggregate_metal_errors(gpu_text: str, limit: int = 30) -> str:
     return "\n".join(lines)
 
 
-def _extract_hw_check_section(diag_txt: str) -> str:
-    if "=== opd-hw-check --doctor ===" not in diag_txt:
-        return ""
-    sec = diag_txt.split("=== opd-hw-check --doctor ===", 1)[1]
-    sec = sec.split("\n=== ", 1)[0]
-    return sec.strip()
-
-
 def render_issue_markdown(
     *,
     title: str,
@@ -700,6 +716,16 @@ def render_issue_markdown(
     if files.get("klog-delta.log", "").strip():
         evidence_sections.append(("复现窗口 `[T0, T1]` 内核增量日志 (`klog-delta.log`)", files["klog-delta.log"], 5000, True))
 
+    # Like the Gist helper, this entry point can receive a mapping directly.
+    for name in _GPU_MEMORY_FILES:
+        gpu_memory = _safe_gpu_memory_text(name, files.get(name, ""))
+        if gpu_memory:
+            evidence_sections.append(("GPU 内存采样（IOKit 全局计数与 VM 状态；非泄漏结论）", gpu_memory, 4500, False))
+            break
+    else:
+        if any(name in files for name in _GPU_MEMORY_FILES):
+            evidence_sections.append(("GPU 内存采样", "GPU 内存 JSON 无法识别，已省略。", 4500, False))
+
     reports_txt = _get_file(files, "reports-summary.txt", "ips-summary.txt")
     if reports_txt and "(no .ips crash reports found)" not in reports_txt:
         evidence_sections.append(("崩溃 / 内核 Panic 现场 (`reports-summary.txt`)", reports_txt, 6000, False))
@@ -714,7 +740,7 @@ def render_issue_markdown(
         evidence_sections.append(("构建 / 审计失败日志尾部 (`build-log-tail.txt`)", files["build-log-tail.txt"], 4500, True))
 
     diag_txt = _get_file(files, "ssh-diag.txt", "local-diag.txt")
-    hw_sec = _extract_hw_check_section(diag_txt)
+    hw_sec = collect_logs.hw_check_section(diag_txt)
     if hw_sec:
         evidence_sections.append(("硬件体检 (`opd-hw-check --doctor`)", hw_sec, 2500, False))
 
@@ -902,6 +928,7 @@ def _create_secret_gist(files: dict[str, str], bundle_name: str) -> tuple[str | 
         "hang-summary.txt",
         "build-env.txt",
         "build-log-tail.txt",
+        *_GPU_MEMORY_FILES,
         "gpu-metal-log-repro.txt",
         "gpu-metal-log.txt",
         "unified-log-repro.txt",
@@ -914,6 +941,8 @@ def _create_secret_gist(files: dict[str, str], bundle_name: str) -> tuple[str | 
         paths: list[str] = []
         for fname in wanted:
             content = files.get(fname, "").strip()
+            if fname in _GPU_MEMORY_FILES:
+                content = _safe_gpu_memory_text(fname, content)
             if not content:
                 continue
             clean = collect_logs.sanitize_text(content)[:512 * 1024]

@@ -28,6 +28,7 @@ import Foundation
 public struct OPDEngineKeyRect: Equatable, Sendable {
     public let id: String
     public let primaryChar: String     // lowercase ASCII or label (e.g. "a", " ", "backspace")
+    public let shiftedChar: String?
     public let flickChar: String?      // secondary downward-flick char (e.g. "1", "@")
     public let isLetter: Bool
     public let isSpace: Bool
@@ -41,6 +42,7 @@ public struct OPDEngineKeyRect: Equatable, Sendable {
     public init(
         id: String,
         primaryChar: String,
+        shiftedChar: String? = nil,
         flickChar: String? = nil,
         isLetter: Bool = false,
         isSpace: Bool = false,
@@ -53,6 +55,7 @@ public struct OPDEngineKeyRect: Equatable, Sendable {
     ) {
         self.id = id
         self.primaryChar = primaryChar
+        self.shiftedChar = shiftedChar
         self.flickChar = flickChar
         self.isLetter = isLetter
         self.isSpace = isSpace
@@ -225,15 +228,34 @@ public final class OPDKeyStrokeStateMachine {
     public private(set) var typedBuffer: String = ""
     public private(set) var isOnSymbolsOrNumbersLayer: Bool = false
     public var shiftEngaged: Bool = false
+    var capsLockEngaged = false
+
+    // Shift also selects symbols and alternate scripts. Caps Lock only selects case pairs.
+    static func supportsCapsLock(_ plain: String, shifted: String?) -> Bool {
+        plain.first?.isLowercase == true && (shifted?.first?.isUppercase ?? true)
+    }
     public var contextAllowsAutoCap: Bool = true
     /// Chinese / Terminal / Password guards (prevent double-space period & auto-cap corruption!)
     public var isChineseActive: Bool = false
     public var isTerminalOrCode: Bool = false
-    public var isPasswordField: Bool = false
+    public var isPasswordField: Bool = false {
+        didSet {
+            if oldValue != isPasswordField { clearContext() }
+        }
+    }
 
     private var lastSpaceCommitTime: Double = -10.0
     private var lastCommittedWasWordChar: Bool = false
     private var backspaceHoldStart: Double?
+    private var skipNextWordRepeat = false
+
+    // Defer the keystrokes themselves so cancelling Return leaves the text
+    // and capitalization of the next letter intact.
+    private enum Stroke {
+        case key(OPDEngineKeyRect, isFlick: Bool, timestamp: Double)
+        case backspace(wordLevel: Bool)
+    }
+    private var pending: [(waitingForReturn: Int?, stroke: Stroke)] = []
 
     public init(config: OPDEngineConfig = OPDEngineConfig()) {
         self.config = config
@@ -254,6 +276,7 @@ public final class OPDKeyStrokeStateMachine {
     }
 
     public func setExternalContext(_ text: String) {
+        guard !isPasswordField else { return }
         typedBuffer = String(text.suffix(64))
         if let last = typedBuffer.last {
             lastCommittedWasWordChar = last.isLetter || last.isNumber
@@ -263,6 +286,7 @@ public final class OPDKeyStrokeStateMachine {
     }
 
     public func replaceTrailingContext(deleteCount: Int, replacement: String) {
+        guard !isPasswordField else { return }
         let n = min(max(0, deleteCount), typedBuffer.count)
         if n > 0 {
             typedBuffer.removeLast(n)
@@ -278,6 +302,7 @@ public final class OPDKeyStrokeStateMachine {
 
     public func reset() {
         activeTouches.removeAll()
+        pending.removeAll()
         backspaceHoldStart = nil
     }
 
@@ -289,15 +314,15 @@ public final class OPDKeyStrokeStateMachine {
         activeTouches[touchID] = t
     }
 
-    public func handleTouchCancel(touchID: Int) {
-        if let t = activeTouches.removeValue(forKey: touchID), t.key.isBackspace {
-            backspaceHoldStart = nil
-        }
+    @discardableResult
+    public func handleTouchCancel(touchID: Int) -> [OPDEngineAction] {
+        guard let t = activeTouches.removeValue(forKey: touchID) else { return [] }
+        if t.key.isBackspace { backspaceHoldStart = nil }
+        return t.key.isReturn ? resolveReturn(touchID, cancelled: true) : []
     }
 
-    /// Touch-Down: implements true iPadOS Rollover commit — if another uncommitted touch
-    /// (including Spacebar!) is already active when this finger lands, IMMEDIATELY commit
-    /// the earlier touch first in arrival order!
+    /// Rollover commits earlier character/space touches in arrival order.
+    /// Return reserves its place until that finger actually lifts.
     public func handleTouchDown(
         touchID: Int,
         point: CGPoint,
@@ -309,19 +334,20 @@ public final class OPDKeyStrokeStateMachine {
 
         let hitOpt = preResolvedKey ?? OPDDynamicHitTester.hitTest(point: point, keys: keys, recentContext: typedBuffer, config: config)
 
-        // Rollover: when a new non-modifier key lands, commit any earlier uncommitted
-        // character/space/return touch in arrival order so fast typing NEVER swaps "the cat" -> "thec at"!
         let newIsModifier = hitOpt?.isModifier ?? false
         if config.enableRolloverCommit && !activeTouches.isEmpty && !newIsModifier {
             let earlierIDs = activeTouches.values
-                .filter { !$0.committed && !$0.cancelledByGesture && !$0.key.isModifier && !$0.key.isBackspace }
+                .filter {
+                    !$0.committed && !$0.cancelledByGesture &&
+                    !$0.key.isModifier && !$0.key.isBackspace && !$0.key.isReturn
+                }
                 .sorted { $0.downTime < $1.downTime }
                 .map { $0.touchID }
             for eid in earlierIDs {
                 if var prev = activeTouches[eid] {
                     prev.committed = true
                     activeTouches[eid] = prev
-                    actions.append(contentsOf: commitKey(prev.key, isFlick: prev.previewingFlick, timestamp: timestamp))
+                    actions.append(contentsOf: submit(.key(prev.key, isFlick: prev.previewingFlick, timestamp: timestamp)))
                 }
             }
         }
@@ -336,12 +362,13 @@ public final class OPDKeyStrokeStateMachine {
             downTime: timestamp,
             swipeDeleteLastX: point.x
         )
-        if hit.isBackspace {
+        if hit.isReturn && config.enableRolloverCommit {
+            pending.append((touchID, .key(hit, isFlick: false, timestamp: timestamp)))
+        } else if hit.isBackspace {
             touch.committed = true
             backspaceHoldStart = timestamp
-            actions.append(.emitBackspace(wordLevel: false))
-            if !typedBuffer.isEmpty { typedBuffer.removeLast() }
-            lastCommittedWasWordChar = typedBuffer.last.map { $0.isLetter || $0.isNumber } ?? false
+            skipNextWordRepeat = false
+            actions.append(contentsOf: submit(.backspace(wordLevel: false)))
         } else if hit.isShift {
             touch.committed = true
             shiftEngaged = true
@@ -365,18 +392,21 @@ public final class OPDKeyStrokeStateMachine {
         t.currentPoint = point
         var actions: [OPDEngineAction] = []
 
-        // Backspace left-swipe batch word deletion
+        // Backspace left-swipe batch word deletion (stay char-level in password fields because
+        // macOS NSSecureTextField ignores Option+Backspace word-boundary deletion).
         if t.key.isBackspace && !t.cancelledByGesture {
-            let stepDx = point.x - t.swipeDeleteLastX
-            t.swipeDeleteLastX = point.x
-            if stepDx < 0 && abs(point.y - t.downPoint.y) < 36.0 {
-                t.swipeDeleteAccumX += -stepDx
+            // Count only new leftward travel. Retracing the same few points
+            // (or returning from a vertical excursion) must not delete words.
+            let advance = t.swipeDeleteLastX - point.x
+            t.swipeDeleteLastX = min(t.swipeDeleteLastX, point.x)
+            if advance > 0 && abs(point.y - t.downPoint.y) < 36.0 && config.backspaceSwipeWordStepPt > 0 {
+                t.swipeDeleteAccumX += advance
                 while t.swipeDeleteAccumX >= config.backspaceSwipeWordStepPt {
                     t.swipeDeleteAccumX -= config.backspaceSwipeWordStepPt
                     t.didSwipeDelete = true
                     backspaceHoldStart = nil // pause auto-repeat while actively swiping
-                    deleteWordFromBuffer()
-                    actions.append(.emitBackspace(wordLevel: true))
+                    // Stay char-level in password fields because macOS NSSecureTextField ignores Option+Backspace.
+                    actions.append(contentsOf: submit(.backspace(wordLevel: !isPasswordField)))
                 }
             }
             activeTouches[touchID] = t
@@ -395,7 +425,7 @@ public final class OPDKeyStrokeStateMachine {
                     if allowFlickCommitOnMove {
                         t.committedFlick = true
                         t.committed = true
-                        actions.append(contentsOf: commitKey(t.key, isFlick: true, timestamp: timestamp))
+                        actions.append(contentsOf: submit(.key(t.key, isFlick: true, timestamp: timestamp)))
                     }
                 } else if dy >= config.flickPreviewDyPt && dy >= absDx * (config.flickMinVerticalRatio * 0.82) {
                     t.previewingFlick = true
@@ -429,39 +459,86 @@ public final class OPDKeyStrokeStateMachine {
             return []
         }
         if t.key.isModifier || t.committed || t.cancelledByGesture {
-            return []
+            return t.key.isReturn ? resolveReturn(touchID, cancelled: true) : []
         }
 
         let dx = point.x - t.downPoint.x
         let dy = point.y - t.downPoint.y
+        let distance = hypot(dx, dy)
         let dt = timestamp - t.downTime
         let isFlick = (t.key.flickChar != nil) &&
                       (dy >= config.flickCommitDyPt || (t.previewingFlick && dy >= config.flickPreviewDyPt + 3.0)) &&
                       dy >= abs(dx) * (config.flickMinVerticalRatio * 0.85) &&
                       dt <= config.flickMaxDurationSec + 0.14
 
-        // If finger slid far outside the entire keyplane (e.g. > 58 pt from any key), treat as cancel!
-        if !isFlick && !t.key.isSpace {
-            let distFromDown = hypot(dx, dy)
-            if distFromDown > 78.0 {
-                return []
-            }
+        // On a compact keyboard the next row can be well within 78 pt.
+        // Reuse the same hit test (including gaps) as the original press.
+        let leftReturn = t.key.isReturn && OPDDynamicHitTester.hitTest(
+            point: point, keys: keys, recentContext: typedBuffer, config: config
+        )?.id != t.key.id
+        let cancelled = leftReturn || (!isFlick && !t.key.isSpace && distance > 78.0)
+        if t.key.isReturn && !pending.isEmpty {
+            return resolveReturn(touchID, cancelled: cancelled)
         }
+        if cancelled { return [] }
 
         var finalKey = t.key
-        if !isFlick && t.key.isLetter && hypot(dx, dy) > 8.0 && hypot(dx, dy) < 46.0 {
+        if !isFlick && t.key.isLetter && distance > 8.0 && distance < 46.0 {
             if let rehit = OPDDynamicHitTester.hitTest(point: point, keys: keys, recentContext: typedBuffer, config: config),
                rehit.isLetter {
                 finalKey = rehit
             }
         }
-        return commitKey(finalKey, isFlick: isFlick, timestamp: timestamp)
+        return submit(.key(finalKey, isFlick: isFlick, timestamp: timestamp))
+    }
+
+    private func submit(_ stroke: Stroke) -> [OPDEngineAction] {
+        if pending.isEmpty { return commit(stroke) }
+        pending.append((nil, stroke))
+        return []
+    }
+
+    private func resolveReturn(_ id: Int, cancelled: Bool) -> [OPDEngineAction] {
+        guard let index = pending.firstIndex(where: { $0.waitingForReturn == id }) else { return [] }
+        if cancelled {
+            pending.remove(at: index)
+        } else {
+            pending[index].waitingForReturn = nil
+        }
+        // A second Return can still be held, even when fingers lift out of order.
+        let ready = pending.firstIndex { $0.waitingForReturn != nil } ?? pending.count
+        let actions = pending.prefix(ready).flatMap { commit($0.stroke) }
+        pending.removeFirst(ready)
+        return actions
+    }
+
+    private func commit(_ stroke: Stroke) -> [OPDEngineAction] {
+        switch stroke {
+        case let .key(key, isFlick, timestamp):
+            return commitKey(key, isFlick: isFlick, timestamp: timestamp)
+        case let .backspace(wordLevel):
+            return [commitBackspace(wordLevel: wordLevel)]
+        }
     }
 
     /// Called by Backspace auto-repeat timer: char-level initially, then word-level after delay.
-    public func handleBackspaceRepeatTick(timestamp: Double) -> OPDEngineAction {
-        let elapsed = backspaceHoldStart.map { timestamp - $0 } ?? 0.0
-        let wordLevel = elapsed >= config.backspaceWordAccelDelaySec
+    public func handleBackspaceRepeatTick(timestamp: Double) -> OPDEngineAction? {
+        guard let start = backspaceHoldStart else { return nil }
+        guard pending.isEmpty else {
+            // Neither queue a burst of deletes nor count the wait toward acceleration.
+            backspaceHoldStart = timestamp
+            return nil
+        }
+        let wordLevel = !isPasswordField && (timestamp - start >= config.backspaceWordAccelDelaySec)
+        if wordLevel {
+            // Throttle before editing the buffer so it follows the HID reports.
+            defer { skipNextWordRepeat.toggle() }
+            if skipNextWordRepeat { return nil }
+        }
+        return commitBackspace(wordLevel: wordLevel)
+    }
+
+    private func commitBackspace(wordLevel: Bool) -> OPDEngineAction {
         if wordLevel {
             deleteWordFromBuffer()
         } else if !typedBuffer.isEmpty {
@@ -495,7 +572,7 @@ public final class OPDKeyStrokeStateMachine {
                     actions.append(.requestAutoCapitalize(true))
                 }
             } else {
-                typedBuffer.append(" ")
+                if !isPasswordField { typedBuffer.append(" ") }
                 lastSpaceCommitTime = timestamp
                 actions.append(.emitSpace)
                 if config.enableAutoReturnToLetters && isOnSymbolsOrNumbersLayer {
@@ -508,7 +585,7 @@ public final class OPDKeyStrokeStateMachine {
         }
 
         if key.isReturn {
-            typedBuffer.append("\n")
+            if !isPasswordField { typedBuffer.append("\n") }
             lastCommittedWasWordChar = false
             lastSpaceCommitTime = -10.0
             actions.append(.emitReturn)
@@ -521,7 +598,7 @@ public final class OPDKeyStrokeStateMachine {
         }
 
         if isFlick, let fc = key.flickChar {
-            typedBuffer.append(fc)
+            if !isPasswordField { typedBuffer.append(fc) }
             lastCommittedWasWordChar = fc.first?.isLetter == true || fc.first?.isNumber == true
             lastSpaceCommitTime = -10.0
             actions.append(.emitChar(keyID: key.id, char: fc, isFlick: true, uppercase: false))
@@ -529,9 +606,11 @@ public final class OPDKeyStrokeStateMachine {
             return actions
         }
 
-        let upper = key.isLetter && shiftEngaged && !isChineseActive
-        let emitted = upper ? key.primaryChar.uppercased() : key.primaryChar
-        typedBuffer.append(emitted)
+        let locked = capsLockEngaged && Self.supportsCapsLock(key.primaryChar, shifted: key.shiftedChar)
+        let upper = shiftEngaged && (key.shiftedChar != nil || (key.isLetter && !isChineseActive))
+        // macOS already applies Caps Lock to the HID report. Only explicit Shift needs a modifier.
+        let emitted = locked || upper ? (key.shiftedChar ?? key.primaryChar.uppercased()) : key.primaryChar
+        if !isPasswordField { typedBuffer.append(emitted) }
         lastCommittedWasWordChar = key.isLetter || (key.primaryChar.first?.isNumber == true)
         lastSpaceCommitTime = -10.0
         actions.append(.emitChar(keyID: key.id, char: emitted, isFlick: false, uppercase: upper))
@@ -622,12 +701,12 @@ public enum OPDModifierState: Int, Equatable, Sendable {
 
 public struct OPDModifierTracker: Sendable {
     public static let cmdShortcutHints: [String: String] = [
-        "c": "复制",
-        "v": "粘贴",
-        "x": "剪切",
-        "z": "撤销",
-        "a": "全选",
-        "s": "保存",
+        "c": OPDL10n.s(en: "Copy", zh: "复制"),
+        "v": OPDL10n.s(en: "Paste", zh: "粘贴"),
+        "x": OPDL10n.s(en: "Cut", zh: "剪切"),
+        "z": OPDL10n.s(en: "Undo", zh: "撤销"),
+        "a": OPDL10n.s(en: "Select All", zh: "全选"),
+        "s": OPDL10n.s(en: "Save", zh: "保存"),
     ]
 
     public private(set) var states: [UInt8: OPDModifierState] = [:]
@@ -777,14 +856,14 @@ public struct OPDKeyboardPalette: Equatable, Sendable {
     /// Guaranteed >= 4.5:1 WCAG contrast on ALL key tiers even over extreme #FFFFFF / #000000 / saturated backdrops!
     public static func resolve(isDark: Bool, isFloating: Bool) -> OPDKeyboardPalette {
         if isDark {
-            // Floating dark mode uses a stronger luminance-stabilizing tint so white Safari pages never bleed through!
-            let tintAlpha = isFloating ? 0.88 : 0.78
+            // 24B8117 neutral black/white samples: plate 32...55, key 68...87.
+            let tintAlpha = isFloating ? 0.92 : 0.91
             return OPDKeyboardPalette(
-                backdropTint: OPDRGBA(0.09, 0.095, 0.11, tintAlpha),
+                backdropTint: OPDRGBA(0.138, 0.138, 0.14, tintAlpha),
                 backdropStroke: OPDRGBA(1.0, 1.0, 1.0, 0.22),
-                standardKeyBg: OPDRGBA(0.32, 0.33, 0.36, 0.94),
-                standardKeyPressedBg: OPDRGBA(0.56, 0.58, 0.63, 0.98),
-                functionKeyBg: OPDRGBA(0.19, 0.20, 0.23, 0.94),
+                standardKeyBg: OPDRGBA(1, 1, 1, 0.16),
+                standardKeyPressedBg: OPDRGBA(1, 1, 1, 0.32),
+                functionKeyBg: OPDRGBA(0.12, 0.12, 0.13, 1),
                 functionKeyPressedBg: OPDRGBA(0.42, 0.44, 0.49, 0.98),
                 accentKeyBg: OPDRGBA(0.03, 0.42, 0.88, 0.99),
                 accentKeyPressedBg: OPDRGBA(0.02, 0.32, 0.74, 1.0),
@@ -792,21 +871,21 @@ public struct OPDKeyboardPalette: Equatable, Sendable {
                 primaryFg: OPDRGBA(0.99, 0.99, 1.0, 1.0),
                 secondaryFg: OPDRGBA(0.76, 0.78, 0.82, 1.0),
                 accentFg: OPDRGBA(1.0, 1.0, 1.0, 1.0),
-                grabberFill: OPDRGBA(1.0, 1.0, 1.0, 0.56)
+                grabberFill: OPDRGBA(1, 1, 1, 0.33)
             )
         } else {
-            let tintAlpha = isFloating ? 0.88 : 0.78
+            let tintAlpha = isFloating ? 0.88 : 0.87
             return OPDKeyboardPalette(
-                backdropTint: OPDRGBA(0.84, 0.85, 0.88, tintAlpha),
+                backdropTint: OPDRGBA(0.87, 0.879, 0.897, tintAlpha),
                 backdropStroke: OPDRGBA(1.0, 1.0, 1.0, 0.78),
-                standardKeyBg: OPDRGBA(0.99, 0.99, 1.0, 0.97),
-                standardKeyPressedBg: OPDRGBA(0.76, 0.80, 0.87, 0.99),
+                standardKeyBg: OPDRGBA(1, 1, 1, 0.86),
+                standardKeyPressedBg: OPDRGBA(0, 0, 0, 0.12),
                 functionKeyBg: OPDRGBA(0.70, 0.73, 0.78, 0.94),
                 functionKeyPressedBg: OPDRGBA(0.98, 0.98, 0.99, 0.99),
                 accentKeyBg: OPDRGBA(0.03, 0.42, 0.88, 0.98),
                 accentKeyPressedBg: OPDRGBA(0.02, 0.32, 0.74, 1.0),
                 shortcutKeyBg: OPDRGBA(0.94, 0.95, 0.97, 0.92),
-                primaryFg: OPDRGBA(0.07, 0.08, 0.10, 1.0),
+                primaryFg: OPDRGBA(0, 0, 0, 1),
                 secondaryFg: OPDRGBA(0.28, 0.30, 0.34, 1.0),
                 accentFg: OPDRGBA(1.0, 1.0, 1.0, 1.0),
                 grabberFill: OPDRGBA(0.18, 0.20, 0.24, 0.48)

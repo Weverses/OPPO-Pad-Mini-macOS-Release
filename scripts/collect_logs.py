@@ -24,6 +24,7 @@ import ipaddress
 import json
 import os
 import platform
+import plistlib
 import re
 import select
 import shutil
@@ -32,6 +33,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from xml.parsers.expat import ExpatError
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -76,11 +78,19 @@ _SANITIZE_RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "<REDACTED_GH_TOKEN>"),
     (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-+/=]{16,}"), r"\1<REDACTED>"),
     (re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_\-]{20,}\b"), "<REDACTED_API_KEY>"),
+    # The console prints up to 32 SSID bytes verbatim, including punctuation and newlines.
+    # Match the final driver fields. On a clipped record, stop at the line boundary.
+    (re.compile(r"(4-WAY COMPLETE! Link UP \()(?:[\s\S]{0,32}(?=, \d+ MHz, bw=\d+ he=\d+ pmf=\d+ igtk=\d+ AID=)|[^\r\n]*)"), r"\1<SSID>"),
+    (re.compile(r"(\boffCh=\d+\) ssid=)'(?:[\s\S]{0,32}'(?= freq=\d+ bw=\d+ he=\d+ akm=\d+ pmf=\d+ igtk=)|[^\r\n]*)"), r"\1<REDACTED>"),
+    (re.compile(r"(\bconnId=\d+ ssid=)(?:'|<REDACTED>(?! freq=\d+\)(?:[\r\n]|$)))(?:[\s\S]{0,32}'(?= freq=\d+\)(?:[\r\n]|$))|[^\r\n]*)"), r"\1<REDACTED>"),
+    # Scan rows end in a raw SSID and CRLF. Older bundles already mask the BSSID.
+    (re.compile(r"(\[wifi\][ \t]+\d+[ \t]+-?\d+[ \t]+\d+[ \t]+\d+[ \t]+[A-Z0-9/-]+[ \t]+)(?:(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|<MAC>)[ \t]+(?:[\s\S]{0,32}?(?=\r\n)|[^\r\n]*)"), r"\1<MAC>  <SSID>"),
+    # Redact wifi_diag history before a key like token= in an SSID can consume its closing quote.
+    (re.compile(r"(#\d+:[A-Z_]+/\d+@\d+\([^)\r\n]*\)')[^'\r\n]*"), r"\1<SSID>"),
     (re.compile(r'(?i)\b(psk|passphrase|password|passwd|secret|token|apikey|api_key)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),
     (re.compile(r'(?i)\b(ssid|bssid)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),
-    (re.compile(r"(#\d+:[A-Z]+/\d+@\d+\([^)]*\))'[^']*'"), r"\1'<SSID>'"),
     (re.compile(r"(\bJOIN:?\s+)'[^']*'"), r"\1'<SSID>'"),
-    (re.compile(r"(\bLink UP \()([^,\)]+)(,\s*\d+\s*MHz)"), r"\1<SSID>\3"),
+    (re.compile(r"(?<!4-WAY COMPLETE! )(\bLink UP \()([^,\)]+)(,\s*\d+\s*MHz)"), r"\1<SSID>\3"),
     (re.compile(r'(?i)\b(serialno|serial-number|ro\.serialno|ro\.boot\.serialno|uniquechipid|unique-chip-id|ecid|mlbsn|mlb-serial-number)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),
     (re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"), "<EMAIL>"),
     (re.compile(r"(?i)(\b[A-Z]:[\\/]Users[\\/])[^\\/\r\n<>\"']+(?=[\\/\r\n]|$)"), r"\1<user>"),
@@ -286,39 +296,35 @@ def compute_klog_delta(
     after_text: str,
     before_head: int | None = None,
     after_head: int | None = None,
-) -> str:
-    """Compute newly appended klog bytes/lines between T0 and T1.
+) -> str | None:
+    """Return the observed text delta, or None if the boundary is unknown.
 
-    Uses `klog_head` byte delta when available and trustworthy, falling back to
-    longest suffix/prefix overlap on the captured ring buffer text.
+    klog_head counts raw ring bytes and is read separately. Text-mode capture
+    folds CRLF and may replace invalid UTF-8. Slicing by the cursor difference
+    can expose part of an old record without its redaction context.
     """
-    if not after_text:
-        return ""
-    if not before_text:
-        return after_text
-    if before_head is not None and after_head is not None and after_head >= before_head:
-        delta_bytes = after_head - before_head
-        if delta_bytes == 0:
-            return ""
-        raw_after = after_text.encode("utf-8", "replace")
-        if delta_bytes < len(raw_after):
-            return raw_after[-delta_bytes:].decode("utf-8", "replace")
-        return after_text
-
+    # copy_at can skip overwritten bytes after sysctlKlog sizes its read.
+    # Even an exact prefix may end inside an SSID. Never export a fragment.
+    if any(text and not text.endswith("\n") for text in (before_text, after_text)):
+        return None
+    if before_head is not None and after_head is not None:
+        if after_head < before_head or (after_head > before_head and after_text == before_text):
+            return None
     if after_text.startswith(before_text):
         return after_text[len(before_text):]
 
-    b_lines = before_text.splitlines(keepends=True)
-    a_lines = after_text.splitlines(keepends=True)
-    # Match the trailing anchor window of T0 inside T1 to handle ring wraparound.
-    anchor_len = min(8, len(b_lines))
-    while anchor_len > 0:
-        anchor = b_lines[-anchor_len:]
-        for idx in range(len(a_lines) - anchor_len, -1, -1):
-            if a_lines[idx : idx + anchor_len] == anchor:
-                return "".join(a_lines[idx + anchor_len :])
-        anchor_len -= 1
-    return after_text
+    # After wrap, a unique trailing anchor must also match the entire retained
+    # prefix of T1. Do not label the whole ring as new if overlap was lost.
+    lines = before_text.splitlines(keepends=True)
+    for count in range(min(8, len(lines)), 0, -1):
+        anchor = "".join(lines[-count:])
+        pos = after_text.find(anchor)
+        if pos < 0:
+            continue
+        end = pos + len(anchor)
+        if before_text.endswith(after_text[:end]) and after_text.find(anchor, pos + 1) < 0:
+            return after_text[end:]
+    return None
 
 
 def _topic_shell_script(topic: str) -> str:
@@ -333,7 +339,9 @@ def _topic_shell_script(topic: str) -> str:
         )
     if topic == "wifi":
         return (
-            "echo '=== ifconfig en0 awdl0 ==='; ifconfig en0 awdl0 2>&1; "
+            # On macOS a second argument can be parsed as an address, not another interface.
+            "echo '=== ifconfig en0 ==='; ifconfig en0 2>&1 || :; "
+            "echo '=== ifconfig awdl0 ==='; ifconfig awdl0 2>&1 || :; "
             "echo '=== wifi_diag ==='; sysctl -n kern.opd2515.wifi_diag 2>&1"
         )
     if topic == "bluetooth":
@@ -362,6 +370,14 @@ def _topic_shell_script(topic: str) -> str:
     return ""
 
 
+# Installed in ~/bin by FIRST_TIME_INSTALL.md. Exit 1 means UNHEALTHY, not missing.
+_HW_PATH = 'PATH="$PATH:/usr/local/bin:$HOME/bin"'
+_DOCTOR = (
+    f"({_HW_PATH}; if command -v opd-hw-check >/dev/null 2>&1; then "
+    "opd-hw-check --doctor --no-color; else echo '(opd-hw-check not installed)'; fi) 2>&1; "
+)
+
+
 def _parse_int_or_none(text: str) -> int | None:
     m = re.search(r"-?\d+", text or "")
     return int(m.group(0)) if m else None
@@ -373,22 +389,246 @@ def _run_remote_or_local(cmd_str: str, base_cmd: list[str] | None, timeout: floa
     return run_cmd(base_cmd + [cmd_str], timeout=timeout)
 
 
+# XNU IOKitDiagnostics::serialize (IOKitDebug.cpp) publishes global byte
+# counters, and OSMetaClass::serializeClassDictionary publishes instance counts.
+# Neither is a per-process allocation ledger; never label their total as GPU RAM.
+_GPU_IOKIT_ALLOCATIONS = {
+    "Instance allocation": "iokit_instance_allocation_bytes",
+    "Container allocation": "iokit_container_allocation_bytes",
+    "IOMalloc allocation": "iokit_iomalloc_allocation_bytes",
+    "Pageable allocation": "iokit_pageable_allocation_bytes",
+}
+_GPU_IOKIT_CLASSES = (
+    "AGXDeviceUserClient", "AGXBoView", "IOBufferMemoryDescriptor",
+    "IOMemoryMap", "IOGeneralMemoryDescriptor", "IOSurface", "IOSurfaceClient",
+)
+_GPU_MEMORY_IDENTITY = ("build_id", "boot_time_seconds", "reported_metal_plugin")
+_GPU_BUILD_ID_PATTERN = r"[0-9a-f]{7,40}(?:-(?:clean|dirty|[0-9a-f]{7,40}))*"
+_GPU_PLUGINS = {"NativeAdrenoMetal", "NMAdrenoMetal"}
+_GPU_SYSCTL_METRICS = {
+    "hw.memsize": "physical_memory_bytes",
+    "kern.memorystatus_level": "memorystatus_level",
+    "kern.memorystatus_vm_pressure_level": "memorystatus_vm_pressure_level",
+}
+_GPU_VM_PAGES = {
+    "Pages wired down": "wired_bytes",
+    "Pages free": "free_page_bytes",
+    "Pages occupied by compressor": "compressor_page_bytes",
+}
+_GPU_MEMORY_METRICS = {
+    "vm_page_size_bytes", *_GPU_SYSCTL_METRICS.values(), *_GPU_VM_PAGES.values(),
+    *_GPU_IOKIT_ALLOCATIONS.values(), *(f"class_{key}" for key in _GPU_IOKIT_CLASSES),
+}
+_GPU_MEMORY_SOURCES = ("sysctl", "vm_stat", "iokit", "metal_plugin")
+
+
+def _gpu_count(value: object) -> bool:
+    # JSON booleans are not counts, even though bool subclasses int.
+    return type(value) is int and 0 <= value < 2**64
+
+
+def _plist_entries(text: str) -> list[dict]:
+    """Accept ioreg's XML plist archive; never retain arbitrary registry data."""
+    try:
+        value = plistlib.loads(text.encode("utf-8"))
+    except (ValueError, TypeError, OverflowError, AttributeError, LookupError, RecursionError,
+            plistlib.InvalidFileException, ExpatError):
+        return []
+    # Apple's ordinary archive_scan returns a root dict; the -r branch
+    # archive_search returns an array of matched root dictionaries.
+    if isinstance(value, dict):
+        return [value]
+    return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
+
+
+def _capture_gpu_memory(base_cmd: list[str] | None) -> dict:
+    """Collect opt-in, bounded, read-only GPU memory evidence on the tablet.
+
+    All retained fields are allowlisted integers or fixed-format identity
+    values. Unavailable observations are omitted, not converted to zero.
+    The Metal plugin read by ioreg describes that caller, not every process.
+    """
+    identity: dict[str, object] = {}
+    metrics: dict[str, int] = {}
+    sources: dict[str, dict] = {}
+
+    def query(name: str, command: str) -> tuple[int, str]:
+        rc, out, _ = _run_remote_or_local(command, base_cmd, timeout=5.0)
+        sources[name] = {"rc": rc, "status": "unavailable"}
+        return rc, out
+
+    keys = ("kern.opd2515.build_info", "kern.boottime", *_GPU_SYSCTL_METRICS)
+    rc, out = query("sysctl", "sysctl " + " ".join(keys))
+    # Apple sysctl sums per-key failures. Keep independent successes, but
+    # reject total failure, signals, timeouts (124) and SSH errors (255).
+    if 0 <= rc < len(keys):
+        build = re.search(r"(?m)^kern\.opd2515\.build_info: .*?\bbuild_id="
+                          rf"({_GPU_BUILD_ID_PATTERN})(?=\s|$)", out)
+        if build and len(build.group(1)) <= 128:
+            identity["build_id"] = build.group(1)
+        boot = re.search(r"(?m)^kern\.boottime: \{\s*sec\s*=\s*(\d+)\s*,", out)
+        if boot:
+            identity["boot_time_seconds"] = int(boot.group(1))
+        for key, label in _GPU_SYSCTL_METRICS.items():
+            match = re.search(rf"(?m)^{re.escape(key)}:[ \t]*(\d+)[ \t]*$", out)
+            if match:
+                metrics[label] = int(match.group(1))
+        if identity or metrics:
+            sources["sysctl"]["status"] = "ok" if rc == 0 else "partial"
+
+    rc, out = query("vm_stat", "vm_stat")
+    if rc == 0:
+        page_size = re.search(r"page size of (\d+) bytes", out)
+        if page_size and int(page_size.group(1)) > 0:
+            size = int(page_size.group(1))
+            metrics["vm_page_size_bytes"] = size
+            for label, output_key in _GPU_VM_PAGES.items():
+                match = re.search(rf"(?m)^{re.escape(label)}:[ \t]*(\d+)\.[ \t]*$", out)
+                if match:
+                    metrics[output_key] = int(match.group(1)) * size
+            sources["vm_stat"]["status"] = "ok" if "wired_bytes" in metrics else "partial"
+
+    rc, out = query("iokit", "ioreg -a -l -d 1 -p IOService")
+    if rc == 0:
+        diags = [entry["IOKitDiagnostics"] for entry in _plist_entries(out)
+                 if isinstance(entry.get("IOKitDiagnostics"), dict)]
+        if len(diags) == 1:
+            diag = diags[0]
+            for key, label in _GPU_IOKIT_ALLOCATIONS.items():
+                value = diag.get(key)
+                if _gpu_count(value):
+                    metrics[label] = value
+            classes = diag.get("Classes")
+            if isinstance(classes, dict):
+                for key in _GPU_IOKIT_CLASSES:
+                    value = classes.get(key)
+                    if _gpu_count(value):
+                        metrics[f"class_{key}"] = value
+            if any(key.startswith(("iokit_", "class_")) for key in metrics):
+                sources["iokit"]["status"] = "ok"
+
+    rc, out = query("metal_plugin", "ioreg -a -l -r -c IOAccelerator -d 1")
+    if rc == 0:
+        plugins = {entry.get("MetalPluginName") for entry in _plist_entries(out)
+                   if isinstance(entry.get("MetalPluginName"), str)}
+        # Per-process routing may answer a different name to other callers.
+        # Record the observed label, never infer the backend from boot args.
+        if len(plugins) == 1 and plugins <= _GPU_PLUGINS:
+            identity["reported_metal_plugin"] = plugins.pop()
+            sources["metal_plugin"]["status"] = "ok"
+
+    return {"identity": identity, "metrics": metrics, "sources": sources}
+
+
+def _compare_gpu_memory(before: dict, after: dict) -> dict:
+    """Compare matched observation identities, not a proof of a GPU leak."""
+    a, b = before["identity"], after["identity"]
+    if any(key not in a or key not in b for key in _GPU_MEMORY_IDENTITY):
+        return {"status": "identity_unavailable"}
+    if any(a[key] != b[key] for key in _GPU_MEMORY_IDENTITY):
+        return {"status": "identity_mismatch"}
+    first, last = before["metrics"], after["metrics"]
+    # Pressure state and memory capacity describe the two samples, not
+    # additive memory changes. Leave them in the individual snapshots.
+    excluded = {"vm_page_size_bytes", *_GPU_SYSCTL_METRICS.values()}
+    delta = {key: last[key] - first[key] for key in sorted((first.keys() & last.keys()) - excluded)}
+    return {"status": "matched_sample_identity", "delta": delta}
+
+
+def _filter_gpu_memory_snapshot(value: object) -> dict | None:
+    """Keep only known counters and fixed-format source and identity fields."""
+    if not isinstance(value, dict) or not isinstance(value.get("metrics"), dict):
+        return None
+
+    identity: dict[str, object] = {}
+    raw_identity = value.get("identity")
+    if isinstance(raw_identity, dict):
+        build_id = raw_identity.get("build_id")
+        if isinstance(build_id, str) and len(build_id) <= 128 and re.fullmatch(_GPU_BUILD_ID_PATTERN, build_id):
+            identity["build_id"] = build_id
+        boot = raw_identity.get("boot_time_seconds")
+        if _gpu_count(boot):
+            identity["boot_time_seconds"] = boot
+        plugin = raw_identity.get("reported_metal_plugin")
+        if isinstance(plugin, str) and plugin in _GPU_PLUGINS:
+            identity["reported_metal_plugin"] = plugin
+
+    metrics = {key: count for key, count in value["metrics"].items()
+               if key in _GPU_MEMORY_METRICS and _gpu_count(count)}
+    sources: dict[str, dict] = {}
+    raw_sources = value.get("sources")
+    if isinstance(raw_sources, dict):
+        for name in _GPU_MEMORY_SOURCES:
+            source = raw_sources.get(name)
+            if not isinstance(source, dict):
+                continue
+            status, rc = source.get("status"), source.get("rc")
+            if (isinstance(status, str) and status in {"ok", "partial", "unavailable"}
+                    and type(rc) is int and -255 <= rc <= 255):
+                sources[name] = {"rc": rc, "status": status}
+    return {"identity": identity, "metrics": metrics, "sources": sources}
+
+
+def sanitize_gpu_memory_json(text: str, *, repro: bool = False) -> str:
+    """Rebuild shareable evidence from the same field names used by capture."""
+    try:
+        value = json.loads(text)
+    except (ValueError, TypeError, RecursionError):
+        return ""
+    if repro:
+        if not isinstance(value, dict):
+            return ""
+        before = _filter_gpu_memory_snapshot(value.get("before"))
+        after = _filter_gpu_memory_snapshot(value.get("after"))
+        if before is None or after is None:
+            return ""
+        # Do not trust a supplied delta or comparison status: recompute using
+        # the filtered values and the same identity checks as local capture.
+        clean = {"before": before, "after": after, "comparison": _compare_gpu_memory(before, after)}
+    else:
+        clean = _filter_gpu_memory_snapshot(value)
+        if clean is None:
+            return ""
+    return json.dumps(clean, indent=2) + "\n"
+
+
+def _write_gpu_memory(stage: Path, base_cmd: list[str] | None) -> None:
+    # JSON contains only explicitly selected counters; no raw ioreg output.
+    sample = _capture_gpu_memory(base_cmd)
+    (stage / "gpu-memory.json").write_text(json.dumps(sample, indent=2) + "\n", encoding="utf-8")
+
+
 def _capture_repro_state(base_cmd: list[str] | None) -> dict[str, object]:
     """Capture a lightweight T0/T1 marker snapshot on the tablet (SSH or local)."""
     script = (
         "echo '@@ISO='$(date '+%Y-%m-%d %H:%M:%S'); "
         "echo '@@EPOCH='$(date +%s); "
-        "echo '@@KLOG_HEAD='$(sysctl -n kern.opd2515.klog_head 2>/dev/null || echo ''); "
-        "echo '@@SMMU='$(sysctl -n kern.opd2515.smmu_err 2>/dev/null || echo ''); "
-        "echo '@@WIFI_BEGIN@@'; sysctl -n kern.opd2515.wifi_diag 2>/dev/null | head -n 20; echo '@@WIFI_END@@'; "
-        "echo '@@USB_BEGIN@@'; sysctl -n kern.opd2515.usb_status 2>/dev/null | head -n 20; echo '@@USB_END@@'; "
+        'if v=$(sysctl -n kern.opd2515.klog_head 2>/dev/null); then echo "@@KLOG_HEAD=$v"; fi; '
+        # sysctl can fail with partial output. Check its status before truncating.
+        'if v=$(sysctl -n kern.opd2515.wifi_diag 2>/dev/null); then '
+        'echo "@@WIFI_BEGIN@@"; printf "%s\\n" "$v" | head -n 20 && echo "@@WIFI_END@@"; fi; '
+        'if v=$(sysctl -n kern.opd2515.usb_status 2>/dev/null); then '
+        'echo "@@USB_BEGIN@@"; printf "%s\\n" "$v" | head -n 20 && echo "@@USB_END@@"; fi; '
         "echo '@@REPORTS_BEGIN@@'; "
-        "ls -1 /Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports/Retired "
-        "~/Library/Logs/DiagnosticReports ~/Library/Logs/DiagnosticReports/Retired 2>/dev/null | sort -u; "
-        "echo '@@REPORTS_END@@'"
+        # Missing optional roots are normal. A failed listing must not look empty.
+        '(found=0; for d in /Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports/Retired '
+        '"$HOME/Library/Logs/DiagnosticReports" "$HOME/Library/Logs/DiagnosticReports/Retired"; do '
+        '[ -d "$d" ] || continue; found=1; ls -1p "$d" 2>/dev/null || exit 1; '
+        "done; [ $found = 1 ]) && echo '@@REPORTS_END@@'; "
+        # Mainline exposes the ledger through telemetry. Honor a scalar OID where present.
+        "echo '@@HEALTH_BEGIN@@'; "
+        'if n=$(sysctl -n kern.opd2515.smmu_err 2>/dev/null) && [ -n "$n" ]; then '
+        'echo "@@SMMU=$n"; '
+        # A missing/failed optional helper must not invalidate the report list.
+        f'elif hw=$({_HW_PATH} opd-hw-check --json 2>/dev/null); then printf "%s\\n" "$hw"; fi'
     )
-    _, out, _ = _run_remote_or_local(script, base_cmd, timeout=10.0)
-    _, klog_text, _ = _run_remote_or_local("sysctl -n kern.opd2515.klog 2>/dev/null", base_cmd, timeout=10.0)
+    rc, out, _ = _run_remote_or_local(script, base_cmd, timeout=10.0)
+    klog_rc, klog_text, _ = _run_remote_or_local("sysctl -n kern.opd2515.klog 2>/dev/null", base_cmd, timeout=10.0)
+
+    # Keep even malformed helper output out of the other diagnostic sections.
+    out, boundary, snapshot = out.partition("\n@@HEALTH_BEGIN@@\n")
+    if rc != 0 or not boundary:
+        out = snapshot = ""  # SSH and timeout failures can still return partial stdout.
 
     def _grab(prefix: str) -> str:
         for ln in out.splitlines():
@@ -396,24 +636,41 @@ def _capture_repro_state(base_cmd: list[str] | None) -> dict[str, object]:
                 return ln[len(prefix):].strip()
         return ""
 
-    def _section(tag: str) -> str:
+    def _section(tag: str) -> str | None:
         m = re.search(rf"@@{tag}_BEGIN@@\n(.*?)@@{tag}_END@@", out, re.S)
-        return m.group(1).strip() if m else ""
+        return m.group(1).strip() if m else None
 
-    reports = {
-        ln.strip()
-        for ln in _section("REPORTS").splitlines()
-        if ln.strip() and not ln.endswith(":")
+    # Keep only the uint32 sample. Never save the full JSON or turn errors into zero.
+    smmu = None
+    scalar = re.fullmatch(r"@@SMMU=([0-9]{1,10})", snapshot.strip())
+    if scalar:
+        smmu = int(scalar[1])
+    elif snapshot:
+        try:
+            data = json.loads(snapshot)
+            health = data.get("health") if isinstance(data, dict) else None
+            if isinstance(health, dict):
+                smmu = health.get("smmuErrCount")
+        except (ValueError, RecursionError):
+            pass
+    listing = _section("REPORTS")
+    reports = None if listing is None else {
+        name for name in listing.splitlines()
+        if name.endswith((".ips", ".spin", ".hang", ".diag", ".crash", ".panic"))
     }
+    epoch = _parse_int_or_none(_grab("@@EPOCH="))
     return {
-        "iso": _grab("@@ISO="),
-        "epoch": _parse_int_or_none(_grab("@@EPOCH=")) or int(time.time()),
+        # Expose a timestamp only when both representations came from the target.
+        "iso": (_grab("@@ISO=") or None) if epoch is not None else None,
+        "epoch": epoch if epoch is not None else 0,
         "klog_head": _parse_int_or_none(_grab("@@KLOG_HEAD=")),
-        "smmu_err": _parse_int_or_none(_grab("@@SMMU=")),
+        "smmu_err": smmu if type(smmu) is int and 0 <= smmu <= 0xFFFFFFFF else None,
         "wifi_diag": _section("WIFI"),
         "usb_status": _section("USB"),
         "reports": reports,
-        "klog": klog_text,
+        # Apple sysctl -n appends one LF even to an empty string. A failed
+        # show_var can return status 0 without printing anything.
+        "klog": klog_text[:-1] if klog_rc == 0 and klog_text.endswith("\n") else None,
     }
 
 
@@ -423,12 +680,14 @@ def _collect_repro_window(
     sanitizer: Callable[[str], str],
     repro_wait: float,
     repro_cmd: str,
+    topic: str = "auto",
 ) -> dict[str, str]:
     """Run Before (T0) -> Action -> After (T1) differential capture on tablet."""
     info: dict[str, str] = {"repro_mode": "ssh" if base_cmd is not None else "local"}
     print("[repro] Capturing T0 baseline on tablet...")
     t0 = _capture_repro_state(base_cmd)
     info["repro_t0"] = str(t0["iso"] or "")
+    gpu_t0 = _capture_gpu_memory(base_cmd) if topic == "gpu" else None
 
     if repro_cmd:
         print(f"[repro] Running trigger command between T0 and T1...")
@@ -454,24 +713,40 @@ def _collect_repro_window(
     print("[repro] Capturing T1 delta on tablet...")
     t1 = _capture_repro_state(base_cmd)
     info["repro_t1"] = str(t1["iso"] or "")
+    if gpu_t0 is not None:
+        gpu_t1 = _capture_gpu_memory(base_cmd)
+        comparison = _compare_gpu_memory(gpu_t0, gpu_t1)
+        (stage / "gpu-memory-repro.json").write_text(
+            json.dumps({"before": gpu_t0, "after": gpu_t1, "comparison": comparison}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        info["gpu_memory_comparison"] = comparison["status"]
     dur = max(0, int(t1["epoch"]) - int(t0["epoch"]))  # type: ignore[arg-type]
-    info["repro_duration_sec"] = str(dur)
+    if info["repro_t0"] and info["repro_t1"]:
+        info["repro_duration_sec"] = str(dur)
 
-    delta_klog = compute_klog_delta(
-        str(t0["klog"]),
-        str(t1["klog"]),
-        t0["klog_head"],  # type: ignore[arg-type]
-        t1["klog_head"],  # type: ignore[arg-type]
-    )
-    (stage / "klog-delta.log").write_text(sanitizer(delta_klog), encoding="utf-8")
-    info["repro_klog_delta_bytes"] = str(len(delta_klog))
+    # Each source needs both endpoints. A successful empty read is still a sample.
+    missing = [f"{label} {field}" for label, state in (("T0", t0), ("T1", t1))
+               for field in ("iso", "reports", "klog") if state[field] is None]
+    if isinstance(t0["klog"], str) and isinstance(t1["klog"], str):
+        delta_klog = compute_klog_delta(
+            t0["klog"], t1["klog"],
+            t0["klog_head"],  # type: ignore[arg-type]
+            t1["klog_head"],  # type: ignore[arg-type]
+        )
+        if delta_klog is None:
+            missing.append("klog boundary")
+        else:
+            (stage / "klog-delta.log").write_text(sanitizer(delta_klog), encoding="utf-8")
+            info["repro_klog_delta_bytes"] = str(len(delta_klog.encode("utf-8")))
 
-    t0_reports: set[str] = t0["reports"]  # type: ignore[assignment]
-    t1_reports: set[str] = t1["reports"]  # type: ignore[assignment]
-    new_reports = sorted(t1_reports - t0_reports)
-    info["repro_new_reports_count"] = str(len(new_reports))
-    if new_reports:
-        info["repro_new_reports"] = ", ".join(new_reports[:10])
+    reports_line = "New DiagnosticReports: unavailable"
+    if isinstance(t0["reports"], set) and isinstance(t1["reports"], set):
+        new_reports = sorted(t1["reports"] - t0["reports"])
+        info["repro_new_reports_count"] = str(len(new_reports))
+        if new_reports:
+            info["repro_new_reports"] = sanitizer(", ".join(new_reports[:10]))
+        reports_line = f"New DiagnosticReports ({len(new_reports)}): " + (", ".join(new_reports) or "(none)")
 
     # Extract focused unified & GPU/Metal logs strictly for the [T0, T1] window.
     t0_iso = str(t0["iso"] or "")
@@ -503,14 +778,20 @@ def _collect_repro_window(
         f"=== Repro Capture Window (T0 -> T1) ===",
         f"T0: {t0_iso or 'unknown'} (klog_head={t0['klog_head']}, smmu_err={t0['smmu_err']})",
         f"T1: {t1_iso or 'unknown'} (klog_head={t1['klog_head']}, smmu_err={t1['smmu_err']})",
-        f"Duration: {dur}s",
-        f"klog_delta_bytes: {len(delta_klog)}",
-        f"New DiagnosticReports ({len(new_reports)}): " + (", ".join(new_reports) if new_reports else "(none)"),
+        f"Duration: {dur}s" if t0_iso and t1_iso else "Duration: unavailable",
+        f"klog_delta_bytes: {info.get('repro_klog_delta_bytes', 'unavailable')}",
+        reports_line,
     ]
-    if t0["wifi_diag"] != t1["wifi_diag"]:
-        diff_lines += ["", "--- wifi_diag changed ---", "[T0]", str(t0["wifi_diag"]), "[T1]", str(t1["wifi_diag"])]
-    if t0["usb_status"] != t1["usb_status"]:
-        diff_lines += ["", "--- usb_status changed ---", "[T0]", str(t0["usb_status"]), "[T1]", str(t1["usb_status"])]
+    for field in ("wifi_diag", "usb_status"):
+        if t0[field] == t1[field]:
+            continue
+        if t0[field] is None or t1[field] is None:
+            missing.append(("T0 " if t0[field] is None else "T1 ") + field)
+            diff_lines.append(f"{field}: unavailable")
+        else:
+            diff_lines += ["", f"--- {field} changed ---", "[T0]", str(t0[field]), "[T1]", str(t1[field])]
+    if missing:
+        info["repro_incomplete"] = ", ".join(missing)
     (stage / "repro-diff.txt").write_text(sanitizer("\n".join(diff_lines) + "\n"), encoding="utf-8")
     return info
 
@@ -523,8 +804,7 @@ def collect_local(stage: Path, topic: str = "auto") -> dict[str, str]:
         "echo '=== build_info ==='; sysctl -n kern.opd2515.build_info 2>&1; "
         "echo '=== kern.version ==='; sysctl -n kern.version 2>&1; "
         "echo '=== kern.bootargs ==='; sysctl -n kern.bootargs 2>&1; "
-        "echo '=== opd-hw-check --doctor ==='; "
-        "(command -v opd-hw-check >/dev/null 2>&1 && opd-hw-check --doctor --no-color || echo '(opd-hw-check not installed)') 2>&1; "
+        f"echo '=== opd-hw-check --doctor ==='; {_DOCTOR}"
         "echo '=== wifi_diag ==='; sysctl -n kern.opd2515.wifi_diag 2>&1; "
         "echo '=== usb_status ==='; sysctl -n kern.opd2515.usb_status 2>&1; "
         "echo '=== fastchg_log ==='; sysctl -n kern.opd2515_fastchg_log 2>&1; "
@@ -606,6 +886,9 @@ def collect_local(stage: Path, topic: str = "auto") -> dict[str, str]:
         except Exception:
             (stage / "reports-summary.txt").write_text(sanitize_text(rout), encoding="utf-8")
 
+    if topic == "gpu" and not (stage / "gpu-memory-repro.json").exists():
+        _write_gpu_memory(stage, None)
+        info["gpu_memory_snapshot"] = "gpu-memory.json"
     t_script = _topic_shell_script(topic)
     if t_script:
         _, tout, terr = run_cmd(["/bin/sh", "-c", t_script], timeout=12.0)
@@ -1218,8 +1501,7 @@ def collect_ssh(target: str, stage: Path, topic: str = "auto") -> dict[str, str]
         "echo '=== build_info ==='; sysctl -n kern.opd2515.build_info 2>&1; "
         "echo '=== kern.version ==='; sysctl -n kern.version 2>&1; "
         "echo '=== kern.bootargs ==='; sysctl -n kern.bootargs 2>&1; "
-        "echo '=== opd-hw-check --doctor ==='; "
-        "(command -v opd-hw-check >/dev/null 2>&1 && opd-hw-check --doctor --no-color || echo '(opd-hw-check not installed)') 2>&1; "
+        f"echo '=== opd-hw-check --doctor ==='; {_DOCTOR}"
         "echo '=== wifi_diag ==='; sysctl -n kern.opd2515.wifi_diag 2>&1; "
         "echo '=== fastchg_log ==='; sysctl -n kern.opd2515_fastchg_log 2>&1; "
         "echo '=== penchg_status ==='; sysctl -n kern.opd2515_penchg_status 2>&1; "
@@ -1294,6 +1576,9 @@ def collect_ssh(target: str, stage: Path, topic: str = "auto") -> dict[str, str]
                     info["raw_crashes_count"] = str(len(raw_crashes))
             except Exception:
                 (stage / "reports-summary.txt").write_text(_sanitize_ssh_text(rout, target), encoding="utf-8")
+        if topic == "gpu" and not (stage / "gpu-memory-repro.json").exists():
+            _write_gpu_memory(stage, base_cmd)
+            info["gpu_memory_snapshot"] = "gpu-memory.json"
         t_script = _topic_shell_script(topic)
         if t_script:
             _, tout, terr = run_cmd(base_cmd + [t_script], timeout=12.0)
@@ -1354,6 +1639,36 @@ def collect_adb(stage: Path) -> dict[str, str]:
     return info
 
 
+def hw_check_section(diag_txt: str) -> str:
+    if "=== opd-hw-check --doctor ===" not in diag_txt:
+        return ""
+    sec = diag_txt.split("=== opd-hw-check --doctor ===", 1)[1]
+    sec = sec.split("\n=== ", 1)[0]
+    return sec.strip()
+
+
+def smmu_peak(serial: str, diag: str, repro: str, summary: str = "") -> int:
+    """Peak observed faulting channel count, not cumulative errors or a panic."""
+    token = re.compile(r"(?:^|[\s(,`])smmu_err=([0-9]{1,10})(?=$|[\s),`])", re.I)
+    ledger = re.compile(r"^[ \t]*\[FAIL\] SMMU error ledger == ([0-9]{1,10})[ \t\r]*$", re.M)
+
+    def peak(pattern: re.Pattern[str], text: str) -> int:
+        return max((n for m in pattern.finditer(text) if (n := int(m[1])) <= 0xFFFFFFFF), default=0)
+
+    highest = max(peak(token, serial), peak(ledger, hw_check_section(diag)))
+    for line in repro.splitlines():
+        if line.startswith(("T0:", "T1:")):
+            highest = max(highest, peak(token, line))
+    for line in summary.splitlines():
+        if line.startswith(("- **健康标记**", "- **自动分诊标记**")) or line.lstrip(" `").lower().startswith("smmu_err="):
+            highest = max(highest, peak(token, line))
+    return highest
+
+
+def serial_has_panic(serial: str) -> bool:
+    return bool(re.search(r"\b(?:KERNEL_)?PANIC\b|\bpanic\(", serial))
+
+
 def _extract_triage_flags(mode: str, meta: dict[str, str], stage: Path) -> list[str]:
     flags: list[str] = []
     prod = meta.get("fastboot_product")
@@ -1361,26 +1676,29 @@ def _extract_triage_flags(mode: str, meta: dict[str, str], stage: Path) -> list[
         flags.append(f"Fastboot `product={prod}`（不是 `canoe`，误进了原厂 ABL Fastboot）")
 
     serial_p = stage / "serial-console.log"
-    if serial_p.is_file():
-        st = serial_p.read_text(encoding="utf-8", errors="replace")
-        if "PANIC" in st or "panic(" in st:
-            flags.append("串口日志检测到 **PANIC**")
-        m = re.search(r"smmu_err=(\d+)", st)
-        if m and int(m.group(1)) > 0:
-            flags.append(f"`smmu_err={m.group(1)}`")
+    serial = serial_p.read_text(encoding="utf-8", errors="replace") if serial_p.is_file() else ""
+    if serial_has_panic(serial):
+        flags.append("串口日志检测到 **PANIC**")
+    repro_p = stage / "repro-diff.txt"
+    repro = repro_p.read_text(encoding="utf-8", errors="replace") if repro_p.is_file() else ""
+    diag = ""
 
     for diag_name in ("ssh-diag.txt", "local-diag.txt"):
         diag_p = stage / diag_name
         if diag_p.is_file():
-            st = diag_p.read_text(encoding="utf-8", errors="replace")
-            if "[FAIL]" in st:
+            diag = diag_p.read_text(encoding="utf-8", errors="replace")
+            if "[FAIL]" in diag:
                 flags.append("`opd-hw-check --doctor` 存在 `[FAIL]` 项")
             for fw in ("vpu40_1v.mbn", "sensors_registry.bin"):
-                if fw not in st:
+                if fw not in diag:
                     flags.append(f"可能缺少外置固件 `{fw}`")
-            if "dirty=1" in st or "-dirty" in st:
+            if "dirty=1" in diag or "-dirty" in diag:
                 flags.append("检测到本地未提交改动构建（`dirty build`）")
             break
+
+    peak = smmu_peak(serial, diag, repro)
+    if peak:
+        flags.append(f"`smmu_err={peak}`（采样峰值）")
 
     rep_p = stage / "reports-summary.txt"
     if rep_p.is_file():
@@ -1390,6 +1708,8 @@ def _extract_triage_flags(mode: str, meta: dict[str, str], stage: Path) -> list[
 
     if meta.get("pins_mismatch"):
         flags.append(f"本地固件与 `.pins` 校验不一致：`{meta['pins_mismatch']}`")
+    if meta.get("repro_incomplete"):
+        flags.append("复现窗口采样不完整，部分增量不可用")
     if meta.get("repro_new_reports_count") and int(meta["repro_new_reports_count"]) > 0:
         flags.append(f"复现窗口 `[T0, T1]` 新增崩溃/卡死报告：`{meta.get('repro_new_reports', meta['repro_new_reports_count'])}`")
 
@@ -1473,7 +1793,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.local and not args.serial_only:
             print("[1/3] Collecting directly on local OPD2515 tablet...")
             if args.repro:
-                meta.update(_collect_repro_window(stage, None, sanitize_text, args.repro_wait, args.repro_cmd))
+                meta.update(_collect_repro_window(stage, None, sanitize_text, args.repro_wait, args.repro_cmd, args.topic))
                 repro_done = True
             meta.update(collect_local(stage, topic=args.topic))
             modes.append("local")
@@ -1495,6 +1815,7 @@ def main(argv: list[str] | None = None) -> int:
                             lambda t, tgt=ssh_target: _sanitize_ssh_text(t, tgt),
                             args.repro_wait,
                             args.repro_cmd,
+                            args.topic,
                         )
                     )
                     repro_done = True

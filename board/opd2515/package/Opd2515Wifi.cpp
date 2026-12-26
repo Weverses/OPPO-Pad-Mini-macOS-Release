@@ -8,6 +8,7 @@
 //   - Opd2515WifiDpProto.h : WBM Idle Link, TCL Bank 0 + TCL_DATA, WBM2SW, REO, RXDMA_BUF, HTT
 //   - Opd2515Wpa2.h        : IEEE 802.11 Auth/Assoc + WPA2-PSK 4-way & Group Key handshake
 
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiRecoveryProto.h"
 #include "Opd2515WifiProto.h"
@@ -28,9 +29,11 @@
 #include <string.h>
 #include <stdint.h>
 
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...);
 extern "C" int  opd2515_wpss_smp2p_soc_wake(int wake);
 extern "C" int  opd2515_wpss_restart(void);
+extern "C" int  opd2515_wpss_smp2p_power_save(int enter);
 extern "C" int  opd2515_wpss_is_fatal(void);
 extern "C" void opd2515_wpss_dump_crash_reason(void);
 extern "C" uint32_t opd2515_rpmh_get_done0_count(void);
@@ -54,9 +57,17 @@ using opd2515_wpa2::buildAssocReqFrame;
 using opd2515_wpa2::parseAssocRespFrame;
 using opd2515_wpa2::parseRsnGroupCipher;
 
+// The Wi-Fi processor has our leave to power down (system sleep). Its registers do not answer then, so nobody touches them.
+bool gSocAsleep = false;
+volatile uint32_t gSocDone = 0u;         // changes of gSocAsleep that are finished
+volatile uint32_t gHtcEp0Last = 0u, gHtcEp0Seq = 0u, gFwResumeSeq = 0u;
+volatile uint32_t gSocWantAsleep = 0u, gSocSleeps = 0u, gSocWakeFails = 0u, gSocBlocked = 0u;
+bool socAsleep() { return __atomic_load_n(&gSocAsleep, __ATOMIC_ACQUIRE); }
+
 // ---- Gunyah EL2 ISV=1 single-instruction MMIO primitives ----
 __attribute__((noinline))
 uint32_t barRd32(volatile uint8_t *base, uint32_t off) {
+    if (socAsleep()) { gSocBlocked = gSocBlocked + 1u; return 0u; }
     uint32_t v = 0;
     uintptr_t a = reinterpret_cast<uintptr_t>(base) + static_cast<uintptr_t>(off);
     __asm__ volatile("ldr %w0, [%1]\n\tdsb ld" : "=r"(v) : "r"(a) : "memory");
@@ -65,6 +76,7 @@ uint32_t barRd32(volatile uint8_t *base, uint32_t off) {
 
 __attribute__((noinline))
 void barWr32(volatile uint8_t *base, uint32_t off, uint32_t val) {
+    if (socAsleep()) { gSocBlocked = gSocBlocked + 1u; return; }
     uintptr_t a = reinterpret_cast<uintptr_t>(base) + static_cast<uintptr_t>(off);
     __asm__ volatile("dsb st\n\tstr %w0, [%1]\n\tdsb sy" : : "r"(val), "r"(a) : "memory");
 }
@@ -218,6 +230,7 @@ struct PendingScanReq {
     uint32_t freqs[64];
     uint32_t numFreqs;
 };
+#endif
 
 struct PendingConnectReq {
     bool     pending;
@@ -231,6 +244,9 @@ struct PendingConnectReq {
     bool     isRawPmk;
 };
 
+#ifdef OPD2515_WIFI_QUEUE_HOST_TEST
+static WifiQueueFixture<PendingConnectReq> gWifi;
+#else
 struct WifiCtrlState {
     IOLock *lock = nullptr;
     IOLock *txLock = nullptr;
@@ -319,9 +335,12 @@ struct WifiCtrlState {
     uint32_t  mgmtRxSrngReapEvts = 0u;
     uint32_t  mgmtRxSrngOtherLogged = 0u;
 
-    // DP TX/RX buffer pools
+    // DP TX/RX buffer pools (accessed exclusively under gWifi.txLock)
     bool     txSlotBusy[kDpTxCount] = {};
     bool     txSlotIsAwdl[kDpTxCount] = {};
+    uint8_t  txSlotAwdlMac[kDpTxCount][6] = {};
+    opd2515_awdl::AwdlTclPeerFailTracker awdlTclPeerFail = {};
+    opd2515_awdl::AwdlTclPeerFailCand    awdlRcCandScratch[opd2515_awdl::AwdlTclPeerFailTracker::kMaxTracked] = {};
     uint32_t txNextSlot = 0u;
     uint64_t dpTxOk = 0u;
     uint64_t dpTxComp = 0u;
@@ -335,6 +354,7 @@ struct WifiCtrlState {
     uint32_t dpRxKeysNonEapolLogged = 0u;
     uint32_t dpWbmRelLogged = 0u;
     uint32_t eapolRxCount = 0u;
+    opd2515_wpa2::EapolSource eapolFrom = {};
     uint32_t eapolTxCount = 0u;
     uint16_t dpReoCmdSeq = 1u;
     uint32_t dpReoAddbaCount = 0u;
@@ -454,12 +474,13 @@ struct WifiCtrlState {
 
     // Async handshake flags updated by WMI event handlers
     volatile bool gotPeerCreateConf = false;
-    volatile uint32_t peerCreateStatus = 0xffu;
     volatile bool gotPeerAssocConf = false;
-    volatile uint32_t peerAssocStatus = 0xffu;
     volatile bool gotPeerDeleteResp = false;
     volatile bool gotVdevStartResp = false;
+    volatile uint32_t peerCreateStatus = 0xffu;
+    volatile uint32_t peerAssocStatus = 0xffu;
     volatile uint32_t vdevStartStatus = 0xffu;
+    opd2515_a80211::AuthTxTracker authTxTrack = {};
     volatile bool gotVdevStopped = false;
     volatile bool gotAwdlVdevStartResp = false;
     volatile uint32_t awdlVdevStartStatus = 0xffu;
@@ -528,7 +549,9 @@ struct WifiCtrlState {
     uint64_t          awdlLastExpireMs = 0u;
     uint32_t          awdlMgmtTxCompOk = 0u;
     uint32_t          awdlMgmtTxCompErr = 0u;
+    uint32_t          awdlUcastMgmtCompErr = 0u;
     uint32_t          awdlMgmtTxConsecErr = 0u;
+    bool              mgmtTxSlotIsAwdlUcast[kMgmtTxBufCount] = {};
     uint32_t          awdlRecoverCount = 0u;
     uint64_t          awdlLastRecoverMs = 0u;
     uint32_t          awdlBadLlcLogged = 0u;
@@ -536,22 +559,32 @@ struct WifiCtrlState {
     uint32_t          awdlOtherActLogged = 0u;
     uint32_t          awdlScanSkipped = 0u;
     uint64_t          awdlLastDataMs = 0u;
+    uint64_t          awdlLastRxMs   = 0u;
     uint64_t          en0LastDataMs  = 0u;
     uint32_t          dpRxReoDupDrop = 0u;
     uint32_t          awdlActionRxWhileOff = 0u;
     uint32_t          awdlRxLogged = 0u;
     const opd_awdl_driver_events *awdlEvents = nullptr;
     uint32_t          awdlOperMode = 0u;
-    uint32_t          awdlDataTxMode = 0u; // 0 = auto (MCC->OFFCHAN, same-ch->TCL), 1 = force OFFCHAN 0x7009, 2 = force TCL RAW
+    uint32_t          awdlDataTxMode = 0u; // 0 = auto (unicast+hwPeer->TCL, mcast/no-peer->OFFCHAN), 1 = force OFFCHAN 0x7009, 2 = force TCL RAW
     uint32_t          awdlOffchanSeq = 1u;
     bool              awdlOffSlotBusy[kAwdlOffchanBufCount] = {};
     uint32_t          awdlOffSlotDescId[kAwdlOffchanBufCount] = {};
     uint64_t          awdlOffSlotSentMs[kAwdlOffchanBufCount] = {};
     uint32_t          awdlOffCompOk = 0u;
     uint32_t          awdlOffCompErr = 0u;
+    uint32_t          awdlOffLastErrStatus = 0u;
     uint32_t          awdlOffTxDropFull = 0u;
+    uint32_t          awdlTxDropNotUp = 0u;
     uint32_t          awdlTclCompOk = 0u;
     uint32_t          awdlTclCompErr = 0u;
+    uint32_t          awdlTclConsecErr = 0u;
+    uint32_t          awdlTclRelHist[16] = {};
+    uint32_t          awdlTclDropSlot = 0u;
+    uint32_t          awdlTclDropRing = 0u;
+    uint32_t          awdlPeerRcResetOk = 0u;
+    uint32_t          awdlPeerRcResetDelTo = 0u;
+    uint32_t          awdlVdevStopTo = 0u;
     uint64_t          awdlLastMifTxMs = 0u;
     uint32_t          awdlRawRxLogged = 0u;
     uint32_t          awdlTsfLogCount = 0u;
@@ -610,6 +643,17 @@ struct WifiCtrlState {
     uint32_t          awdlDeferHead = 0u;
     uint32_t          awdlDeferTail = 0u;
     uint32_t          awdlDeferCount = 0u;
+    static constexpr uint32_t kAwdlWakeQSize = opd2515_awdl::AwdlWakeQueueMeta::kCapacity;
+    struct PendingAwdlWakePayload {
+        uint16_t len;
+        uint8_t  frame[1600];
+    };
+    opd2515_awdl::AwdlWakeQueueMeta awdlWakeMeta = {};
+    PendingAwdlWakePayload awdlWakeQ[kAwdlWakeQSize] = {};
+    uint32_t          awdlWakeEnq = 0u;
+    uint32_t          awdlWakeSent = 0u;
+    uint32_t          awdlWakeDropExp = 0u;
+    uint32_t          awdlWakeDropFull = 0u;
     opd2515_awdl::AwdlEngineState     awdl = {};
     opd2515_awdl::ParsedAwdlAction    awdlParsedTmp = {};
     opd2515_awdl::AwdlBuildActionParams awdlBuildTmp = {};
@@ -619,8 +663,8 @@ struct WifiCtrlState {
     uint8_t           awdlRxEthBuf[1600] = {};
     uint8_t           awdlCmdScratch[0xc0] = {};
 
-    // Scan cache (64 APs in BSS)
-    Opd2515WifiBss aps[64] = {};
+    // Scan cache (256 APs in BSS, heap-allocated via IOMallocData to keep kernel __DATA compact)
+    Opd2515WifiBss *aps = nullptr;
     uint32_t  numAps = 0u;
     uint32_t  mgmtRxCount = 0u;
     uint32_t  mgmtDropShort = 0u;
@@ -686,7 +730,7 @@ OpdWake       gWifiWake = {};
 OpdSleepWatch gMsiWatch = {};
 OpdRateGate   gWifiRate = {};
 volatile uint64_t gMsiTaken = 0u;
-bool gMsiAttached = false;
+bool gMsiAttached = false, gMsiEnabled = false, gMsiTried = false;
 uint32_t gTsfAskSeq = 0u;
 uint64_t gTsfAskMs = 0u; // a TSF report is paired with the clock when it is read: poll until it is there
 
@@ -717,15 +761,15 @@ void wifiMsiAttach() {
     uint32_t rb = 0u;
     uint64_t router = 0u;
     const IOReturn kr = armcpu_spi_attach(kMsiIntId, true, wifiMsi, nullptr, &rb, &router);
-    (void)armcpu_spi_mask(kMsiIntId, true);
     gMsiAttached = (kr == kIOReturnSuccess);
+    if (gMsiAttached) (void)armcpu_spi_mask(kMsiIntId, true);
     opd2515_quiet_count[0].armed = gMsiAttached ? 1u : 0u;
     sm8845_usbcon_printf("[wifi] ring interrupt INTID %u: %s (kr=0x%x rb=0x%x)\r\n", kMsiIntId,
                          gMsiAttached ? "attached" : "not attached, polling", static_cast<unsigned>(kr), rb);
 }
 
 OpdFaultMark faultMark(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-    return {wifiNowMs(), gWifi.awdlLastDataMs, 0, a, b, c, d, gWifi.connFreqMhz,
+    return {wifiNowMs(), __atomic_load_n(&gWifi.awdlLastDataMs, __ATOMIC_RELAXED), 0, a, b, c, d, gWifi.connFreqMhz,
             gWifi.awdlFreqMhz, gWifi.awdlVdevUp, __atomic_load_n(&gWifi.staPsEnabled, __ATOMIC_RELAXED)};
 }
 
@@ -856,6 +900,19 @@ bool validTxTail(const SrngRing &r, uint32_t dma, bool hasBar = false, uint32_t 
 void wifiEnsureLocks() {
     if (!gWifi.lock) gWifi.lock = IOLockAlloc();
     if (!gWifi.txLock) gWifi.txLock = IOLockAlloc();
+    if (gWifi.lock && !__atomic_load_n(&gWifi.aps, __ATOMIC_ACQUIRE)) {
+        IOLockLock(gWifi.lock);
+        if (!gWifi.aps) {
+            constexpr size_t kBytes =
+                static_cast<size_t>(opd2515_a80211::kBssCacheMax) * sizeof(Opd2515WifiBss);
+            auto *buf = static_cast<Opd2515WifiBss *>(IOMallocData(kBytes));
+            if (buf) {
+                memset(buf, 0, kBytes);
+                __atomic_store_n(&gWifi.aps, buf, __ATOMIC_RELEASE);
+            }
+        }
+        IOLockUnlock(gWifi.lock);
+    }
 }
 
 // ---- BAR mapping ----
@@ -934,7 +991,7 @@ void srngProgramDst(SrngRing &r) {
     barWr32(gWifi.barVa, r.r0 + 0x08u, ((r.ringId & 0xffu) << 8) | (r.esz & 0xffu));
     barWr32(gWifi.barVa, r.r0 + 0x14u, static_cast<uint32_t>(r.hwPtrIova));
     barWr32(gWifi.barVa, r.r0 + 0x18u, static_cast<uint32_t>(r.hwPtrIova >> 32));
-    const RingIrq irq = gMsiAttached ? ringIrq(r.ringId) : RingIrq{ 0u, 0u };
+    const RingIrq irq = gMsiEnabled && opd_quiet(OPD_QUIET_WIFI) ? ringIrq(r.ringId) : RingIrq{ 0u, 0u };
     barWr32(gWifi.barVa, r.r0 + 0x24u, encodeDstRingIrq(irq.entries, r.esz, irq.us));
     barWr32(gWifi.barVa, r.r0 + 0x48u, kMsiIovaAddr);
     barWr32(gWifi.barVa, r.r0 + 0x4cu, irq.entries ? kRingMsiEnable : 0u);
@@ -1254,6 +1311,30 @@ void dpReapReoStatus() {
     if (cnt > 0u) srngWriteDoorbell(r, r.tp);
 }
 
+// Caller must hold gWifi.lock (or be in single-threaded early boot before gWifi.lock exists).
+int wifiFindAwdlHwPeerSlotLocked(const uint8_t mac[6]) {
+    if (!mac) return -1;
+    for (uint32_t i = 0u; i < kAwdlHwMaxPeers; ++i) {
+        if (gWifi.awdlHwPeers[i].inUse && memcmp(gWifi.awdlHwPeers[i].mac, mac, 6u) == 0) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+bool wifiHasAwdlHwPeerLocked(const uint8_t mac[6]) {
+    return wifiFindAwdlHwPeerSlotLocked(mac) >= 0;
+}
+
+bool wifiHasAwdlHwPeer(const uint8_t mac[6]) {
+    if (!mac) return false;
+    if (!gWifi.lock) return wifiHasAwdlHwPeerLocked(mac);
+    IOLockLock(gWifi.lock);
+    bool found = wifiHasAwdlHwPeerLocked(mac);
+    IOLockUnlock(gWifi.lock);
+    return found;
+}
+
 uint64_t wifiPeerReoQdescIova(uint8_t vdevId, const uint8_t mac[6], uint8_t tid) {
     if (tid > 15u || !gWifi.hw.dmaIova) return 0u;
     uint32_t tidOff = reoQdescSizeForTid(16u) + static_cast<uint32_t>(tid) * reoQdescSizeForTid(0u);
@@ -1263,10 +1344,16 @@ uint64_t wifiPeerReoQdescIova(uint8_t vdevId, const uint8_t mac[6], uint8_t tid)
         return gWifi.hw.dmaIova + kOffReoQdescs + tidOff;
     }
     if (vdevId == 1u && mac) {
-        for (uint32_t i = 0u; i < kAwdlHwMaxPeers; ++i) {
-            if (gWifi.awdlHwPeers[i].inUse && memcmp(gWifi.awdlHwPeers[i].mac, mac, 6u) == 0) {
-                return gWifi.hw.dmaIova + kOffAwdlReoQdescs + i * kAwdlReoPeerStride + tidOff;
-            }
+        int slot = -1;
+        if (gWifi.lock) {
+            IOLockLock(gWifi.lock);
+            slot = wifiFindAwdlHwPeerSlotLocked(mac);
+            IOLockUnlock(gWifi.lock);
+        } else {
+            slot = wifiFindAwdlHwPeerSlotLocked(mac);
+        }
+        if (slot >= 0) {
+            return gWifi.hw.dmaIova + kOffAwdlReoQdescs + static_cast<uint32_t>(slot) * kAwdlReoPeerStride + tidOff;
         }
     }
     return 0u;
@@ -1274,7 +1361,8 @@ uint64_t wifiPeerReoQdescIova(uint8_t vdevId, const uint8_t mac[6], uint8_t tid)
 
 // Forward declarations used by Block Ack ADDBA handler
 bool wmiSendCmd(uint32_t cmdId, const uint8_t *tlvBuf, uint32_t tlvLen);
-bool wifiSendMgmtFrameOnVdev(uint32_t vdevId, const uint8_t *frm, uint32_t frmLen, uint32_t freqMhz, bool isAwdl);
+bool wifiSendMgmtFrameOnVdev(uint32_t vdevId, const uint8_t *frm, uint32_t frmLen, uint32_t freqMhz,
+                             bool isAwdl = false, uint16_t *submittedDescId = nullptr);
 
 bool wifiReoSendUpdateRxQueue(uint64_t qdescIova, uint32_t baWinSize, uint16_t ssn = 0xffffu, bool setSvld = false) {
     if (!gWifi.umacDpReady || !gWifi.dpReoCmd.ringVa || !qdescIova) return false;
@@ -1573,7 +1661,11 @@ uint32_t htcPollOne(uint8_t *outEp, uint8_t *outBuf, uint32_t outMax) {
     if (tlen > 0u) htcParseTrailers(raw + 8u + plen - tlen, tlen);
 
     uint32_t dataLen = plen - tlen;
-    if (ep == 0u) gWifi.htcEp0RxCount++;
+    if (ep == 0u) {
+        gWifi.htcEp0RxCount++;
+        gHtcEp0Last = dataLen >= 2u ? rdLe16(raw + 8u) : 0u;
+        gHtcEp0Seq = gHtcEp0Seq + 1u;
+    }
     else if (gWifi.wmiEp != 0u && ep != gWifi.wmiEp) gWifi.htcOtherEpRxCount++;
     if (gWifi.traceEvents && (ep != gWifi.wmiEp || dataLen < 4u)) {
         uint32_t w0 = (dataLen >= 4u) ? rdLe32(raw + 8u) : 0u;
@@ -1745,6 +1837,34 @@ void parseReadyEvent(const uint8_t *tlvs, uint32_t tlvLen) {
                          otpMac[0], otpMac[1], otpMac[2], otpMac[3], otpMac[4], otpMac[5]);
 }
 
+void wifiInvalidateBss(Opd2515StaState expectedState) {
+    if (!gWifi.lock) wifiEnsureLocks();
+    if (!gWifi.lock) return;
+    bool changed = false;
+    IOLockLock(gWifi.lock);
+    // Serialize the timeout with cancel/reset. A pending ROAM still permits KICKOUT.
+    if (!__atomic_load_n(&gWifi.ceReady, __ATOMIC_ACQUIRE) || gWifi.staState != expectedState ||
+        (expectedState == OPD_STA_AUTH && __atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE))) {
+        IOLockUnlock(gWifi.lock);
+        return;
+    }
+    const uint16_t failedFreqMhz = gWifi.connFreqMhz;
+    for (uint32_t i = 0; gWifi.aps && i < gWifi.numAps; ++i) {
+        auto &ap = gWifi.aps[i];
+        if (memcmp(ap.bssid, gWifi.connBssid, 6u) != 0) continue;
+        changed = opd2515_a80211::invalidateBssEntry(ap, failedFreqMhz, wifiNowMs());
+        break;
+    }
+    IOLockUnlock(gWifi.lock);
+    if (changed) sm8845_usbcon_printf("[wifi] BSS needs revalidation after loss at %u MHz\r\n", failedFreqMhz);
+}
+
+// Suppress late ROAM/KICKOUT since onLinkLost always reports involuntary loss to airportd, even after disconnectUser.
+void wifiQueueLinkLoss(uint32_t reason) {
+    const bool wasPending = __atomic_exchange_n(&gWifi.pendDisconnect, true, __ATOMIC_ACQ_REL);
+    if (!wasPending && gWifi.cb.onLinkLost) gWifi.cb.onLinkLost(static_cast<int>(reason));
+}
+
 void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
     if (tlvLen < 0x48u) { gWifi.mgmtDropShort++; return; }
     uint16_t len0 = static_cast<uint16_t>(rdLe32(tlvs) & 0xffffu);
@@ -1857,8 +1977,7 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
                                    gWifi.connFreqMhz, gWifi.connAkm,
                                    static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
                                    gWifi.connSsid, gWifi.connSsidLen);
-                __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
-                if (gWifi.cb.onLinkLost) gWifi.cb.onLinkLost(reason);
+                wifiQueueLinkLoss(reason);
             } else if (gWifi.staState == OPD_STA_KEYS) {
                 // Fast-fail WPA2 4-way on AP rejection (e.g. wrong passphrase / MIC failure)
                 int32_t res = (reason == 14u || reason == 15u || reason == 2u) ? OPD_WIFI_RES_BAD_KEY : OPD_WIFI_RES_FAIL;
@@ -1882,15 +2001,17 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
             }
             uint64_t cntvct = 0u;
             __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
+            bool wasNew = false;
+            if (gWifi.lock) IOLockLock(gWifi.lock);
             uint64_t approxTsf = gWifi.awdl.clock.calibrated ? gWifi.awdl.clock.nowTsfUs(cntvct) : 0u;
             uint64_t rxTsf64 = approxTsf ? opd2515_awdl::AwdlTsfClock::reconstructRxTsf64(rxTsfL32, approxTsf)
                                          : static_cast<uint64_t>(rxTsfL32);
-            bool wasNew = false;
             auto *peer = gWifi.awdl.onRxActionBody(
                 frm + opd2515_awdl::kAwdl80211MgmtHdr,
                 frmAvail - opd2515_awdl::kAwdl80211MgmtHdr,
                 frm + 10u, frm + 16u, rssiDbm, freqMhz, rxTsf64, wifiNowMs(),
                 &gWifi.awdlParsedTmp, &wasNew);
+            if (gWifi.lock) IOLockUnlock(gWifi.lock);
             if (peer && (wasNew || gWifi.awdlRxLogged < 8u)) {
                 gWifi.awdlRxLogged++;
                 const auto &pa = gWifi.awdlParsedTmp;
@@ -1929,8 +2050,8 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
                     frmAvail - opd2515_awdl::kAwdl80211MgmtHdr);
             }
             if (peer && freqMhz == gWifi.awdlFreqMhz) {
-                // Peer (e.g. Host Mac) is RIGHT NOW awake in its AW on our channel — reply with MIF immediately!
-                gWifi.awdlNeedImmediateMif = true;
+                // Peer (e.g. Host Mac / iPhone) is RIGHT NOW awake in its AW on our channel — reply with MIF!
+                __atomic_store_n(&gWifi.awdlNeedImmediateMif, true, __ATOMIC_RELAXED);
             }
             if (peer && wasNew) {
                 opd2515_wifi_awdl_ensure_peer_hw(peer->mac);
@@ -1986,8 +2107,10 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
         ieOff += 2u;
         if (ieOff + il > iesLen) break;
         if (id == 0u && il <= 32u) {
-            memcpy(ssid, ies + ieOff, il);
-            ssidLen = il;
+            if (!opd2515_a80211::isAllZeroSsid(ies + ieOff, il)) {
+                memcpy(ssid, ies + ieOff, il);
+                ssidLen = il;
+            }
         } else if (id == 48u) {
             sec |= 4u;
             for (uint8_t k = 0; k + 4u <= il; ++k) {
@@ -2006,6 +2129,7 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
 
     const opd2515_a80211::BssChannelInfo chInfo =
         opd2515_a80211::resolveBssChannelFromIes(ies, iesLen, freqMhz);
+    if (!chInfo.primaryChan) return; // Reject before allocating or evicting a cache row.
     if (chInfo.offChannelBleed) gWifi.mgmtOffChanBleed++;
 
     int16_t rssi = static_cast<int16_t>(static_cast<int32_t>(snr) - 96);
@@ -2013,55 +2137,39 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
     if (rssi < -105) rssi = -105;
 
     uint64_t nowMs = wifiNowMs();
+    if (!gWifi.lock) wifiEnsureLocks();
     if (gWifi.lock) IOLockLock(gWifi.lock);
+    if (!gWifi.aps) {
+        if (gWifi.lock) IOLockUnlock(gWifi.lock);
+        return;
+    }
     int slot = -1;
     for (uint32_t i = 0; i < gWifi.numAps; ++i) {
         if (memcmp(gWifi.aps[i].bssid, bssid, 6u) == 0) { slot = static_cast<int>(i); break; }
     }
     if (slot < 0) {
-        if (gWifi.numAps < 64u) {
+        if (gWifi.numAps < opd2515_a80211::kBssCacheMax) {
             slot = static_cast<int>(gWifi.numAps++);
         } else {
-            // Evict oldest entry
-            uint32_t oldest = 0u;
-            for (uint32_t i = 1u; i < 64u; ++i) {
-                if (gWifi.aps[i].lastSeenMs < gWifi.aps[oldest].lastSeenMs) oldest = i;
+            const uint8_t *pin = (gWifi.staState >= OPD_STA_AUTH) ? gWifi.connBssid : nullptr;
+            slot = opd2515_a80211::selectBssEvictionSlot(gWifi.aps, gWifi.numAps, pin, nowMs);
+            if (slot < 0) {
+                if (gWifi.lock) IOLockUnlock(gWifi.lock);
+                return;
             }
-            slot = static_cast<int>(oldest);
         }
         memset(&gWifi.aps[slot], 0, sizeof(Opd2515WifiBss));
         memcpy(gWifi.aps[slot].bssid, bssid, 6u);
         gWifi.aps[slot].rssiDbm = -105;
     }
-    Opd2515WifiBss &ap = gWifi.aps[slot];
-    const opd2515_a80211::BssCacheUpdateDecision upd =
-        opd2515_a80211::evaluateBssCacheUpdate(ap.freqMhz, ap.lastSeenMs, ap.ieLen, chInfo, nowMs);
-    if (ssidLen > 0u && (!upd.suppressedBleed || ap.ssidLen == 0u)) {
-        memcpy(ap.ssid, ssid, ssidLen);
-        ap.ssidLen = ssidLen;
-    }
-    if (upd.acceptFreq) {
-        ap.freqMhz = chInfo.primaryFreqMhz;
-        if (chInfo.primaryChan) ap.channel = chInfo.primaryChan;
-    }
-    if (upd.acceptRssi) {
-        ap.rssiDbm    = rssi;
-        ap.beaconInt  = beaconInt ? beaconInt : 100u;
-        ap.caps       = capInfo;
-        ap.lastSeenMs = nowMs;
-    }
-    if (!upd.suppressedBleed || ap.secFlags == 0u) ap.secFlags |= sec;
-    gWifi.scanRefresh.noteBss();
-    uint32_t rawIeLen = opd2515_a80211::trimIeToBoundary(ies, iesLen, sizeof(ap.ie));
-    // Never let a hidden Beacon (empty SSID) clobber a Probe Response IE blob that already carries the real SSID.
-    const bool keepProbeIe = (ap.ssidLen > 0u && ssidLen == 0u && ap.ieLen > 0u);
-    if (upd.acceptIe && rawIeLen > 0u && !keepProbeIe &&
-        (upd.channelChanged || subtype == 0x50u || ap.ieLen == 0u || rawIeLen >= ap.ieLen)) {
-        memcpy(ap.ie, ies, rawIeLen);
-        ap.ieLen = static_cast<uint16_t>(rawIeLen);
-    }
-    if (!chInfo.offChannelBleed && gWifi.staState == OPD_STA_UP && memcmp(bssid, gWifi.connBssid, 6u) == 0) {
-        gWifi.connRssiDbm = rssi;
+    const opd2515_a80211::BssObservation rx = {
+        rssi, beaconInt, capInfo, sec, ssid, ssidLen, ies, iesLen, subtype == 0x50u
+    };
+    if (opd2515_a80211::updateBssObservation(gWifi.aps[slot], chInfo, rx, nowMs)) {
+        gWifi.scanRefresh.noteBss();
+        if (!chInfo.offChannelBleed && gWifi.staState == OPD_STA_UP && memcmp(bssid, gWifi.connBssid, 6u) == 0) {
+            gWifi.connRssiDbm = rssi;
+        }
     }
     if (gWifi.lock) IOLockUnlock(gWifi.lock);
 }
@@ -2426,15 +2534,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
     } else if (evtId == kWmiEvtPeerStaKickout) {
         // Verified from wma_peer_sta_kickout_event_handler @ 0x389d90: +0x04 MAC(6B), +0x0c reason
         uint32_t reason = (tlvLen >= 0x10u) ? rdLe32(tlvs + 0x0cu) : 0u;
-        bool isAwdlPeer = false;
-        if (tlvLen >= 0x0au) {
-            for (uint32_t i = 0; i < kAwdlHwMaxPeers; ++i) {
-                if (gWifi.awdlHwPeers[i].inUse && memcmp(tlvs + 0x04u, gWifi.awdlHwPeers[i].mac, 6u) == 0) {
-                    isAwdlPeer = true;
-                    break;
-                }
-            }
-        }
+        bool isAwdlPeer = (tlvLen >= 0x0au) && wifiHasAwdlHwPeer(tlvs + 0x04u);
         if (isAwdlPeer) {
             gWifi.awdlKickoutCount++;
         } else {
@@ -2444,19 +2544,18 @@ void wmiProcessOneEvent(bool verboseEvents) {
                                    gWifi.connFreqMhz, gWifi.connAkm,
                                    static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
                                    gWifi.connSsid, gWifi.connSsidLen);
-                __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
-                if (gWifi.cb.onLinkLost) gWifi.cb.onLinkLost(static_cast<int>(reason));
+                wifiInvalidateBss(OPD_STA_UP);
+                wifiQueueLinkLoss(reason);
             }
         }
     } else if (evtId == kWmiEvtRoam) {
-        // Verified from wmi_tlv_attach @ 0x101d98 & extract_roam_event_tlv @ 0x5d3ed8: +0x04 vdev, +0x08 reason (1/7=BMISS)
+        // Preserve the disconnect policy for BETTER_AP (1) and RSO_STATUS (7).
         uint32_t vdevId = (tlvLen >= 0x08u) ? rdLe32(tlvs + 0x04u) : 0u;
         uint32_t reason = (tlvLen >= 0x0cu) ? rdLe32(tlvs + 0x08u) : 0u;
         sm8845_usbcon_printf("[wifi] WMI ROAM_EVENT (0xb001) vdev=%u reason=%u state=%u\r\n",
                              vdevId, reason, gWifi.staState);
         if (gWifi.staState == OPD_STA_UP && vdevId == 0u && (reason == 1u || reason == 7u)) {
-            __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
-            if (gWifi.cb.onLinkLost) gWifi.cb.onLinkLost(static_cast<int>(reason));
+            wifiQueueLinkLoss(reason);
         }
     } else if (evtId == kWmiEvtVdevStartResp) {
         uint32_t vdevId = (tlvLen >= 0x08u) ? rdLe32(tlvs + 0x04u) : 0u;
@@ -2492,7 +2591,9 @@ void wmiProcessOneEvent(bool verboseEvents) {
         __atomic_fetch_add(&gWifi.tsfEvtSeq, 1u, __ATOMIC_RELEASE);
         if (r.valid) {
             if (r.tsfUs != 0u) {
+                if (gWifi.lock) IOLockLock(gWifi.lock);
                 gWifi.awdl.clock.calibrate(r.tsfUs, cntvct, cntfrq);
+                if (gWifi.lock) IOLockUnlock(gWifi.lock);
             }
             uint64_t cntUs = cntfrq ? ((cntvct / cntfrq) * 1000000ULL + ((cntvct % cntfrq) * 1000000ULL) / cntfrq) : 0u;
             int64_t qdiffUs = static_cast<int64_t>(cntUs) - static_cast<int64_t>(r.qtimer);
@@ -2513,13 +2614,19 @@ void wmiProcessOneEvent(bool verboseEvents) {
         //   +0x04 = desc_id, +0x08 = status (0=OK), +0x0c = pdev_id
         uint32_t descId = (tlvLen >= 0x08u) ? rdLe32(tlvs + 0x04u) : 0u;
         uint32_t st     = (tlvLen >= 0x0cu) ? rdLe32(tlvs + 0x08u) : 0u;
-        if (tlvLen >= 0x0cu) opd_wifi_fault_note(WF_MGMT, descId, st);
+        if (tlvLen >= 0x0cu) {
+            opd_wifi_fault_note(WF_MGMT, descId, st);
+            gWifi.authTxTrack.noteComp(descId, st);
+        }
         if (descId & 0x8000u) {
             if (st == 0u) {
                 gWifi.awdlMgmtTxCompOk++;
                 gWifi.awdlMgmtTxConsecErr = 0u;
             } else {
                 gWifi.awdlMgmtTxCompErr++;
+                if (gWifi.mgmtTxSlotIsAwdlUcast[descId & (kMgmtTxBufCount - 1u)]) {
+                    gWifi.awdlUcastMgmtCompErr++;
+                }
                 gWifi.awdlMgmtTxConsecErr++;
             }
         }
@@ -2554,12 +2661,16 @@ void wmiProcessOneEvent(bool verboseEvents) {
             uint32_t descId = rdLe32(descArr + i * 4u);
             uint32_t st     = rdLe32(statArr + i * 4u);
             opd_wifi_fault_note(WF_MGMT, descId, st);
+            gWifi.authTxTrack.noteComp(descId, st);
             if (descId & 0x8000u) {
                 if (st == 0u) {
                     gWifi.awdlMgmtTxCompOk++;
                     gWifi.awdlMgmtTxConsecErr = 0u;
                 } else {
                     gWifi.awdlMgmtTxCompErr++;
+                    if (gWifi.mgmtTxSlotIsAwdlUcast[descId & (kMgmtTxBufCount - 1u)]) {
+                        gWifi.awdlUcastMgmtCompErr++;
+                    }
                     gWifi.awdlMgmtTxConsecErr++;
                     if (gWifi.awdlMgmtTxCompErr <= 16u) {
                         sm8845_usbcon_printf("[wifi] WMI MGMT_TX_BUNDLE_COMP desc=0x%x status=%u\r\n", descId, st);
@@ -2575,7 +2686,10 @@ void wmiProcessOneEvent(bool verboseEvents) {
                 gWifi.awdlOffSlotBusy[slot] = false;
             }
             if (oc.status == 0u) gWifi.awdlOffCompOk++;
-            else gWifi.awdlOffCompErr++;
+            else {
+                gWifi.awdlOffCompErr++;
+                gWifi.awdlOffLastErrStatus = oc.status;
+            }
         }
     } else if (evtId == kWmiEvtScan) {
         gWifi.scanEventCount++;
@@ -2613,6 +2727,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
             }
         }
     } else {
+        if (evtId == kWmiEvtPdevResume) gFwResumeSeq = gFwResumeSeq + 1u;
         gWifi.wmiUnknownEvtCount++;
         uint32_t w0 = (tlvLen >= 4u) ? rdLe32(tlvs + 0u) : 0u;
         uint32_t w1 = (tlvLen >= 8u) ? rdLe32(tlvs + 4u) : 0u;
@@ -2977,12 +3092,23 @@ void dpReapTxCompLocked() {
             uint32_t idx = ci.swCookie - 1u;
             if (ci.releaseReason == 0) __atomic_store_n(&gLastTxMs, wifiNowMs(), __ATOMIC_RELAXED);
             if (gWifi.txSlotBusy[idx] && gWifi.txSlotIsAwdl[idx]) {
-                if (ci.releaseReason == 0u) gWifi.awdlTclCompOk++;
-                else gWifi.awdlTclCompErr++;
+                gWifi.awdlTclRelHist[ci.releaseReason & 0xfu]++;
+                if (ci.releaseReason == 0u) {
+                    gWifi.awdlTclCompOk++;
+                    __atomic_store_n(&gWifi.awdlTclConsecErr, 0u, __ATOMIC_RELAXED);
+                    gWifi.awdlTclPeerFail.recordResult(gWifi.txSlotAwdlMac[idx], true, wifiNowMs());
+                } else {
+                    gWifi.awdlTclCompErr++;
+                    __atomic_fetch_add(&gWifi.awdlTclConsecErr, 1u, __ATOMIC_RELAXED);
+                    if (ci.releaseReason == 2u) {
+                        gWifi.awdlTclPeerFail.recordResult(gWifi.txSlotAwdlMac[idx], false, wifiNowMs());
+                    }
+                }
             }
             gWifi.txRelHist[ci.releaseReason & 0xfu]++;
             gWifi.txSlotBusy[idx] = false;
             gWifi.txSlotIsAwdl[idx] = false;
+            memset(gWifi.txSlotAwdlMac[idx], 0, 6u);
         }
         r.tp = (r.tp + r.esz) % r.ringSizeWords;
         gWifi.dpTxComp++;
@@ -3027,7 +3153,7 @@ int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t
 
     wifiEnsureLocks();
     IOLockLock(gWifi.txLock);
-    if (recovering() || !gWifi.dpReady || ringFaulted()) {
+    if (recovering() || !gWifi.dpReady || ringFaulted() || socAsleep()) {
         IOLockUnlock(gWifi.txLock);
         return ENETDOWN;
     }
@@ -3302,6 +3428,8 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
         const uint8_t *raw = buf + tlv.ethOffset;
         uint32_t firstEthLen = 0u;
         uint8_t  firstEt0 = 0u, firstEt1 = 0u;
+        uint8_t  unicastRxSa[6] = {};
+        bool     haveUnicastRxSa = false;
         uint32_t emitted = opd2515_awdl::decapAwdlRaw80211Multi(
             raw, tlv.msduLen, gWifi.awdlRxEthBuf, sizeof(gWifi.awdlRxEthBuf), &gWifi.awdl.drops,
             [&](const uint8_t *eth, uint32_t ethLen) {
@@ -3310,6 +3438,10 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
                     if (ethLen >= 14u) { firstEt0 = eth[12]; firstEt1 = eth[13]; }
                 }
                 if (ethLen >= 14u && memcmp(eth + 6u, gWifi.awdlMac, 6u) != 0) {
+                    if (!haveUnicastRxSa && (eth[0] & 1u) == 0u && (eth[6] & 1u) == 0u) {
+                        memcpy(unicastRxSa, eth + 6u, 6u);
+                        haveUnicastRxSa = true;
+                    }
                     gWifi.awdl.rxDataTotal++;
                     if (gWifi.awdlEvents && gWifi.awdlEvents->on_rx_eth) {
                         gWifi.awdlEvents->on_rx_eth(eth, ethLen);
@@ -3317,7 +3449,18 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
                     }
                 }
             });
-        if (emitted > 0u) gWifi.awdlLastDataMs = wifiNowMs();
+        if (emitted > 0u) {
+            const uint64_t rxNowMs = wifiNowMs();
+            __atomic_store_n(&gWifi.awdlLastDataMs, rxNowMs, __ATOMIC_RELAXED);
+            if (haveUnicastRxSa) {
+                __atomic_store_n(&gWifi.awdlLastRxMs, rxNowMs, __ATOMIC_RELAXED);
+                if (gWifi.lock) {
+                    IOLockLock(gWifi.lock);
+                    gWifi.awdl.notePeerUnicastRx(unicastRxSa, rxNowMs);
+                    IOLockUnlock(gWifi.lock);
+                }
+            }
+        }
         if (gWifi.awdlRawRxLogged < 8u) {
             gWifi.awdlRawRxLogged++;
             sm8845_usbcon_printf(
@@ -3346,6 +3489,8 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
         uint32_t ethLen = tlv.msduLen;
         if (memcmp(eth + 6u, gWifi.macAddr, 6u) == 0) {
             // Drop AP-echoed self-broadcast/multicast frames (standard IEEE 802.11 STA filter)
+        } else if (eth[12] == 0x88u && eth[13] == 0x8eu && !gWifi.eapolFrom.takes(eth + 6u, gWifi.connBssid)) {
+            // Counted there: not from the access point
         } else if (opd2515_wpa2::isEapSupplicantFrame(eth, ethLen) && gWifi.connEnterprise) {
             // EAP-Packet/Start/Logoff belong to macOS eapolclient over NDRV.
             // EAPOL-Key is handled below by the driver's host-tested RSN engine.
@@ -3942,11 +4087,13 @@ void wifiSetupPeerReoQueues() {
 }
 
 // ---- STA Disconnect & Connect ----
-bool wifiSendMgmtFrameOnVdev(uint32_t vdevId, const uint8_t *frm, uint32_t frmLen, uint32_t freqMhz, bool isAwdl = false) {
+bool wifiSendMgmtFrameOnVdev(uint32_t vdevId, const uint8_t *frm, uint32_t frmLen, uint32_t freqMhz,
+                             bool isAwdl, uint16_t *submittedDescId) {
     if (frmLen == 0u || frmLen > 2048u) return false;
     uint32_t rawSeq = gWifi.mgmtDescSeq++;
     uint32_t descId = isAwdl ? (0x8000u | (rawSeq & 0x7fffu)) : (rawSeq & 0x7fffu);
     uint32_t slot = rawSeq & (kMgmtTxBufCount - 1u);
+    gWifi.mgmtTxSlotIsAwdlUcast[slot] = isAwdl && frmLen >= 10u && (frm[4] & 1u) == 0u;
     uint8_t *dmaVa = gWifi.hw.dmaVa + kOffMgmtTxBufs + static_cast<uint64_t>(slot) * 2048u;
     uint64_t dmaIova = gWifi.hw.dmaIova + kOffMgmtTxBufs + static_cast<uint64_t>(slot) * 2048u;
     memcpy(dmaVa, frm, frmLen);
@@ -3954,11 +4101,13 @@ bool wifiSendMgmtFrameOnVdev(uint32_t vdevId, const uint8_t *frm, uint32_t frmLe
 
     uint32_t cmdLen = buildWmiMgmtTxCmd(
         gWifi.wmiTlvBuf, sizeof(gWifi.wmiTlvBuf), vdevId, descId, freqMhz, dmaIova, frm, frmLen);
-    return cmdLen > 0u && wmiSendCmd(kWmiCmdMgmtTxSend, gWifi.wmiTlvBuf, cmdLen);
+    if (!cmdLen || !wmiSendCmd(kWmiCmdMgmtTxSend, gWifi.wmiTlvBuf, cmdLen)) return false;
+    if (submittedDescId) *submittedDescId = static_cast<uint16_t>(descId);
+    return true;
 }
 
-bool wifiSendMgmtFrame(const uint8_t *frm, uint32_t frmLen, uint32_t freqMhz) {
-    return wifiSendMgmtFrameOnVdev(0u, frm, frmLen, freqMhz, false);
+bool wifiSendMgmtFrame(const uint8_t *frm, uint32_t frmLen, uint32_t freqMhz, uint16_t *submittedDescId = nullptr) {
+    return wifiSendMgmtFrameOnVdev(0u, frm, frmLen, freqMhz, false, submittedDescId);
 }
 
 // ---- AWDL S1 Backend (vdev 1 = WMI_VDEV_TYPE_IBSS, strictly OFF at boot) ----
@@ -4103,13 +4252,19 @@ void wifiEnsureAwdlHwPeerWorker(const uint8_t peerMac[6]) {
     if (!gWifi.awdlVdevUp || !peerMac) return;
     if ((peerMac[0] & 1u) != 0u || memcmp(peerMac, gWifi.awdlMac, 6u) == 0) return;
     uint64_t nowMs = wifiNowMs();
+    uint32_t slot = 0u;
+    bool alreadyExists = false;
+    bool needEvict = false;
+    uint8_t evictMac[6] = {};
+    if (gWifi.lock) IOLockLock(gWifi.lock);
     int freeSlot = -1;
     uint32_t oldestSlot = 0u;
     for (uint32_t i = 0; i < kAwdlHwMaxPeers; ++i) {
         if (gWifi.awdlHwPeers[i].inUse) {
             if (memcmp(gWifi.awdlHwPeers[i].mac, peerMac, 6u) == 0) {
                 gWifi.awdlHwPeers[i].lastUsedMs = nowMs;
-                return;
+                alreadyExists = true;
+                break;
             }
             if (gWifi.awdlHwPeers[i].lastUsedMs < gWifi.awdlHwPeers[oldestSlot].lastUsedMs) {
                 oldestSlot = i;
@@ -4118,17 +4273,27 @@ void wifiEnsureAwdlHwPeerWorker(const uint8_t peerMac[6]) {
             freeSlot = static_cast<int>(i);
         }
     }
-    uint32_t slot = (freeSlot >= 0) ? static_cast<uint32_t>(freeSlot) : oldestSlot;
-    if (gWifi.awdlHwPeers[slot].inUse) {
+    if (!alreadyExists) {
+        slot = (freeSlot >= 0) ? static_cast<uint32_t>(freeSlot) : oldestSlot;
+        if (gWifi.awdlHwPeers[slot].inUse) {
+            // L-20 two-phase deletion: hide slot from concurrent BSD TX before sending WMI_PEER_DELETE.
+            memcpy(evictMac, gWifi.awdlHwPeers[slot].mac, 6u);
+            gWifi.awdlHwPeers[slot].inUse = false;
+            needEvict = true;
+        }
+    }
+    if (gWifi.lock) IOLockUnlock(gWifi.lock);
+    if (alreadyExists) return;
+
+    if (needEvict) {
         gWifi.gotAwdlPeerDeleteResp = false;
         uint8_t dbuf[0x14u];
-        buildWmiPeerDeleteCmd(dbuf, 1u, gWifi.awdlHwPeers[slot].mac);
+        buildWmiPeerDeleteCmd(dbuf, 1u, evictMac);
         (void)wmiSendCmd(kWmiCmdPeerDelete, dbuf, sizeof(dbuf));
         for (uint32_t ms = 0; ms < 200u && !gWifi.gotAwdlPeerDeleteResp; ms += 5u) {
             wmiDrainEvents(8u, false);
             IOSleep(5);
         }
-        gWifi.awdlHwPeers[slot].inUse = false;
     }
 
     // 1. PEER_CREATE (vdev=1, peer_type=0 DEFAULT)
@@ -4171,9 +4336,11 @@ void wifiEnsureAwdlHwPeerWorker(const uint8_t peerMac[6]) {
     uint32_t slen = buildWmiPeerSetParamCmd(sbuf, 1u, peerMac, kPeerParamAuthorize, 1u);
     (void)wmiSendCmd(kWmiCmdPeerSetParam, sbuf, slen);
 
-    gWifi.awdlHwPeers[slot].inUse = true;
+    if (gWifi.lock) IOLockLock(gWifi.lock);
     memcpy(gWifi.awdlHwPeers[slot].mac, peerMac, 6u);
     gWifi.awdlHwPeers[slot].lastUsedMs = nowMs;
+    gWifi.awdlHwPeers[slot].inUse = true;
+    if (gWifi.lock) IOLockUnlock(gWifi.lock);
     sm8845_usbcon_printf("[awdl] HW peer[%u] READY %02x:%02x:%02x:%02x:%02x:%02x (assoc=%u vht80=%u)\r\n",
                          slot, peerMac[0], peerMac[1], peerMac[2], peerMac[3], peerMac[4], peerMac[5],
                          gWifi.awdlPeerAssocStatus, peerVht80 ? 1u : 0u);
@@ -4181,17 +4348,25 @@ void wifiEnsureAwdlHwPeerWorker(const uint8_t peerMac[6]) {
 
 __attribute__((noinline))
 void wifiDeleteAllAwdlHwPeers() {
+    uint8_t delMacs[kAwdlHwMaxPeers][6] = {};
+    uint32_t delCount = 0u;
+    if (gWifi.lock) IOLockLock(gWifi.lock);
     for (uint32_t i = 0; i < kAwdlHwMaxPeers; ++i) {
         if (!gWifi.awdlHwPeers[i].inUse) continue;
+        memcpy(delMacs[delCount++], gWifi.awdlHwPeers[i].mac, 6u);
+        gWifi.awdlHwPeers[i].inUse = false;
+    }
+    if (gWifi.lock) IOLockUnlock(gWifi.lock);
+
+    for (uint32_t i = 0; i < delCount; ++i) {
         gWifi.gotAwdlPeerDeleteResp = false;
         uint8_t dbuf[0x14u];
-        buildWmiPeerDeleteCmd(dbuf, 1u, gWifi.awdlHwPeers[i].mac);
+        buildWmiPeerDeleteCmd(dbuf, 1u, delMacs[i]);
         (void)wmiSendCmd(kWmiCmdPeerDelete, dbuf, sizeof(dbuf));
         for (uint32_t ms = 0; ms < 150u && !gWifi.gotAwdlPeerDeleteResp; ms += 5u) {
             wmiDrainEvents(8u, false);
             IOSleep(5);
         }
-        gWifi.awdlHwPeers[i].inUse = false;
     }
 }
 
@@ -4251,7 +4426,7 @@ int wifiTxAwdlRawTcl(const uint8_t *rawFrm, uint32_t rawLen) {
 
     wifiEnsureLocks();
     IOLockLock(gWifi.txLock);
-    if (recovering() || !gWifi.dpReady || ringFaulted()) {
+    if (recovering() || !gWifi.dpReady || ringFaulted() || socAsleep()) {
         IOLockUnlock(gWifi.txLock);
         return ENETDOWN;
     }
@@ -4268,6 +4443,7 @@ int wifiTxAwdlRawTcl(const uint8_t *rawFrm, uint32_t rawLen) {
     }
     if (slot >= kDpTxCount) {
         gWifi.dpTxDrop++;
+        gWifi.awdlTclDropSlot++;
         IOLockUnlock(gWifi.txLock);
         return ENOBUFS;
     }
@@ -4279,12 +4455,14 @@ int wifiTxAwdlRawTcl(const uint8_t *rawFrm, uint32_t rawLen) {
     if (nextHp == tclTp) tclTp = barRd32(gWifi.barVa, gWifi.dpTcl0.r2 + 4u);
     if (!validTxTail(gWifi.dpTcl0, dmaTp, nextHp == dmaTp, tclTp) || nextHp == tclTp) {
         gWifi.dpTxDrop++;
+        gWifi.awdlTclDropRing++;
         IOLockUnlock(gWifi.txLock);
         return ENOBUFS;
     }
 
     gWifi.txSlotBusy[slot] = true;
     gWifi.txSlotIsAwdl[slot] = true;
+    memcpy(gWifi.txSlotAwdlMac[slot], rawFrm + 4u, 6u); // 802.11 Addr1 = receiver peer MAC
     uint8_t *bufVa   = gWifi.hw.dmaVa + kOffDpTxBufs + static_cast<uint64_t>(slot) * kDpBufStride;
     uint64_t bufIova = gWifi.hw.dmaIova + kOffDpTxBufs + static_cast<uint64_t>(slot) * kDpBufStride;
     memcpy(bufVa, rawFrm, rawLen);
@@ -4307,8 +4485,10 @@ __attribute__((noinline))
 void wifiAwdlRequestTsf(uint32_t vdevId) {
     uint8_t buf[0x14u];
     uint32_t len = buildWmiVdevTsfTstampActionCmd(buf, vdevId, 4u);
-    gTsfAskSeq = __atomic_load_n(&gWifi.tsfEvtSeq, __ATOMIC_ACQUIRE);
-    gTsfAskMs = wifiNowMs();
+    if (opd_quiet(OPD_QUIET_WIFI)) {
+        gTsfAskSeq = __atomic_load_n(&gWifi.tsfEvtSeq, __ATOMIC_ACQUIRE);
+        gTsfAskMs = wifiNowMs();
+    }
     (void)wmiSendCmd(kWmiCmdVdevTsfTstampAction, buf, len);
 }
 
@@ -4400,6 +4580,7 @@ bool wifiAwdlDoStart(uint32_t freqMhz) {
         cc[0] = gWifi.lastRegCc.alpha2[0];
         cc[1] = gWifi.lastRegCc.alpha2[1];
     }
+    if (gWifi.lock) IOLockLock(gWifi.lock);
     if (!gWifi.awdlEnabled) {
         gWifi.awdl.init(gWifi.awdlMac, cc, 60u);
         gWifi.awdlRxLogged = 0u;
@@ -4410,6 +4591,7 @@ bool wifiAwdlDoStart(uint32_t freqMhz) {
             memcpy(gWifi.awdl.syncAddr, gWifi.awdlMac, 6u);
         }
     }
+    if (gWifi.lock) IOLockUnlock(gWifi.lock);
     gWifi.awdlFreqMhz = freqMhz;
 
     // 1. Create vdev 1 = WMI_VDEV_TYPE_AP (1, beaconless RAW) — NEVER OCB (6) or IBSS (3)!
@@ -4426,10 +4608,10 @@ bool wifiAwdlDoStart(uint32_t freqMhz) {
         memcpy(gWifi.awdlVdevMac, gWifi.awdlMac, 6u);
         IOSleep(15);
         wmiDrainEvents(8u, false);
-        // Set RAW encap/decap on vdev 1 (0=RAW) so vdev 1 is isolated from vdev 0 Ethernet!
-        (void)wmiSetVdevParam(kVdevParamTxEncapType, 0u, 1u);
-        (void)wmiSetVdevParam(kVdevParamRxDecapType, 0u, 1u);
-        (void)wmiSetVdevParam(kVdevParamDropUnencry, 0u, 1u);
+        // Apply mandatory beaconless AP/RAW vdev 1 params (TX/RX RAW, DROP_UNENCRY=0, DISABLE_CABQ=1).
+        for (const auto &vp : kAwdlVdevInitParams) {
+            (void)wmiSetVdevParam(vp.paramId, vp.value, 1u);
+        }
         sm8845_usbcon_printf("[awdl] WMI VDEV 1 (AP/RAW, type=1) created mac=%02x:%02x:%02x:%02x:%02x:%02x\r\n",
                              gWifi.awdlMac[0], gWifi.awdlMac[1], gWifi.awdlMac[2],
                              gWifi.awdlMac[3], gWifi.awdlMac[4], gWifi.awdlMac[5]);
@@ -4514,6 +4696,9 @@ bool wifiAwdlDoStart(uint32_t freqMhz) {
         sm8845_usbcon_printf("[awdl] WMI VDEV 1 UP failed\r\n");
         return false;
     }
+    // Re-apply DISABLE_CABQ=1 after VDEV_START/VDEV_UP on both cold and warm restarts (matching
+    // wifiAwdlRecoverVdev) so beaconless vdev 1 never reverts to CABQ buffering across stop/start.
+    (void)wmiSetVdevParam(kVdevParamDisableCabq, 1u, 1u);
     gWifi.awdlVdevUp = true;
     IOSleep(10);
     wmiDrainEvents(8u, false);
@@ -4549,7 +4734,31 @@ __attribute__((noinline))
 bool wifiAwdlRecoverVdev() {
     if (!gWifi.awdlEnabled || !gWifi.awdlVdevCreated) return false;
     uint32_t freqMhz = gWifi.awdlFreqMhz ? gWifi.awdlFreqMhz : 5745u;
+    // L-20 Phase-1 quiesce: stop concurrent BSD TX first under gWifi.lock, then drain queues before deleting HW peers / stopping vdev 1.
+    bool wasVdevUp = false;
+    if (gWifi.lock) {
+        IOLockLock(gWifi.lock);
+        wasVdevUp = gWifi.awdlVdevUp;
+        gWifi.awdlVdevUp = false;
+        gWifi.awdlDeferHead = 0u;
+        gWifi.awdlDeferTail = 0u;
+        gWifi.awdlDeferCount = 0u;
+        gWifi.awdlOffTxHead = 0u;
+        gWifi.awdlOffTxTail = 0u;
+        gWifi.awdlOffTxCount = 0u;
+        gWifi.awdlWakeMeta.resetAll();
+        IOLockUnlock(gWifi.lock);
+    } else {
+        wasVdevUp = gWifi.awdlVdevUp;
+        gWifi.awdlVdevUp = false;
+        gWifi.awdlWakeMeta.resetAll();
+    }
     wifiDeleteAllAwdlHwPeers();
+    if (gWifi.txLock) {
+        IOLockLock(gWifi.txLock);
+        gWifi.awdlTclPeerFail.resetAll();
+        IOLockUnlock(gWifi.txLock);
+    }
     // Stock order: VDEV_STOP (wait 0x5002) -> VDEV_DOWN
     if (gWifi.awdlVdevStarted) {
         gWifi.gotAwdlVdevStopped = false;
@@ -4560,13 +4769,13 @@ bool wifiAwdlRecoverVdev() {
             wmiDrainEvents(8u, false);
             IOSleep(5);
         }
+        if (!gWifi.gotAwdlVdevStopped) gWifi.awdlVdevStopTo++;
         gWifi.awdlVdevStarted = false;
     }
-    if (gWifi.awdlVdevUp) {
+    if (wasVdevUp) {
         uint8_t dbuf[8];
         buildWmiVdevDownCmd(dbuf, 1u);
         (void)wmiSendCmd(kWmiCmdVdevDown, dbuf, sizeof(dbuf));
-        gWifi.awdlVdevUp = false;
     }
     memset(gWifi.awdlOffSlotBusy, 0, sizeof(gWifi.awdlOffSlotBusy));
     const bool staActive = (gWifi.staState >= OPD_STA_AUTH && gWifi.connFreqMhz != 0u);
@@ -4587,6 +4796,8 @@ bool wifiAwdlRecoverVdev() {
     uint8_t ubuf[0x28u];
     buildWmiVdevUpCmd(ubuf, 1u, 0u, opd2515_awdl::kAwdlBssid);
     if (!wmiSendCmd(kWmiCmdVdevUp, ubuf, sizeof(ubuf))) return false;
+    // Re-apply DISABLE_CABQ=1 after VDEV_START/VDEV_UP so FW never reverts CABQ buffering on beaconless vdev 1.
+    (void)wmiSetVdevParam(kVdevParamDisableCabq, 1u, 1u);
     gWifi.awdlVdevUp = true;
     IOSleep(10);
     wmiDrainEvents(8u, false);
@@ -4605,18 +4816,34 @@ bool wifiAwdlRecoverVdev() {
 __attribute__((noinline))
 void wifiAwdlDoStop() {
     gWifi.awdlEnabled = false;
+    // L-20 Phase-1 quiesce: clear awdlVdevUp under gWifi.lock FIRST (matching wifiAwdlRecoverVdev),
+    // before clearing queues, deleting HW peers, or issuing VDEV_STOP, so concurrent BSD TX cannot
+    // inject residual frames into awdlDeferQ / pendAwdlOffTx / awdlWakeQ for the next session.
+    bool wasVdevUp = false;
     if (gWifi.lock) {
         IOLockLock(gWifi.lock);
+        wasVdevUp = gWifi.awdlVdevUp;
+        gWifi.awdlVdevUp = false;
         gWifi.awdlDeferHead = 0u;
         gWifi.awdlDeferTail = 0u;
         gWifi.awdlDeferCount = 0u;
         gWifi.awdlOffTxHead = 0u;
         gWifi.awdlOffTxTail = 0u;
         gWifi.awdlOffTxCount = 0u;
+        gWifi.awdlWakeMeta.resetAll();
         IOLockUnlock(gWifi.lock);
+    } else {
+        wasVdevUp = gWifi.awdlVdevUp;
+        gWifi.awdlVdevUp = false;
+        gWifi.awdlWakeMeta.resetAll();
     }
     memset(gWifi.awdlOffSlotBusy, 0, sizeof(gWifi.awdlOffSlotBusy));
     wifiDeleteAllAwdlHwPeers();
+    if (gWifi.txLock) {
+        IOLockLock(gWifi.txLock);
+        gWifi.awdlTclPeerFail.resetAll();
+        IOLockUnlock(gWifi.txLock);
+    }
     // Stock order: VDEV_STOP (wait 0x5002) -> VDEV_DOWN
     if (gWifi.awdlVdevStarted) {
         gWifi.gotAwdlVdevStopped = false;
@@ -4629,11 +4856,10 @@ void wifiAwdlDoStop() {
         }
         gWifi.awdlVdevStarted = false;
     }
-    if (gWifi.awdlVdevUp) {
+    if (wasVdevUp) {
         uint8_t dbuf[8];
         buildWmiVdevDownCmd(dbuf, 1u);
         (void)wmiSendCmd(kWmiCmdVdevDown, dbuf, sizeof(dbuf));
-        gWifi.awdlVdevUp = false;
     }
     sm8845_usbcon_printf("[awdl] STOPPED (rxPsf=%u rxMif=%u txPsf=%u compOk=%u compErr=%u)\r\n",
                          gWifi.awdl.rxPsfTotal, gWifi.awdl.rxMifTotal, gWifi.awdl.txPsfTotal,
@@ -4673,18 +4899,35 @@ void wifiAwdlDumpStatus() {
         a.topMaster[3], a.topMaster[4], a.topMaster[5],
         a.topMasterMetric, a.distToMaster, (long long)a.masterTsfOffsetUs, a.activePeerCount());
     sm8845_usbcon_printf(
-        "[awdl] stats: rx_psf=%u rx_mif=%u tx_psf=%u tx_mif=%u tx_data=%u rx_data=%u comp=%u/%u rec=%u txmode=%u tclComp=%u/%u offComp=%u/%u/%u defer=%u/%u/%u/%u scanSkip=%u amsdu=%u pad=%u osnap=%u fcs=%u rxOtherAct=%u drop(self=%u trunc=%u evict=%u raw=%u/%u/%u/%u)\r\n",
+        "[awdl] stats: rx_psf=%u rx_mif=%u tx_psf=%u tx_mif=%u tx_data=%u rx_data=%u comp=%u/%u rec=%u txmode=%u tclComp=%u/%u offComp=%u/%u/%u defer=%u/%u/%u/%u wake=%u/%u/%u/%u scanSkip=%u amsdu=%u pad=%u osnap=%u fcs=%u rxOtherAct=%u drop(self=%u trunc=%u evict=%u raw=%u/%u/%u/%u) ucastMgmtErr=%u offLastErr=%u dropNotUp=%u\r\n",
         a.rxPsfTotal, a.rxMifTotal, a.txPsfTotal, a.txMifTotal,
         a.txDataTotal, a.rxDataTotal,
         gWifi.awdlMgmtTxCompOk, gWifi.awdlMgmtTxCompErr, gWifi.awdlRecoverCount,
         gWifi.awdlDataTxMode, gWifi.awdlTclCompOk, gWifi.awdlTclCompErr,
         gWifi.awdlOffCompOk, gWifi.awdlOffCompErr, gWifi.awdlOffTxDropFull,
         gWifi.awdlDeferEnq, gWifi.awdlDeferFlush, gWifi.awdlDeferTimeout, gWifi.awdlDeferDropFull,
+        gWifi.awdlWakeEnq, gWifi.awdlWakeSent, gWifi.awdlWakeDropExp, gWifi.awdlWakeDropFull,
         gWifi.awdlScanSkipped,
         a.drops.dataRxAmsdu, a.drops.dataRxQosPad, a.drops.dataRxOuterSnap, a.drops.dataRxFcsTrim,
         gWifi.awdlActionRxOther,
         a.drops.afSelfLoop, a.drops.afTruncTlv, a.drops.peerTableEvict,
-        a.drops.dataRxNotData, a.drops.dataRxBadDs, a.drops.dataRxBadLlc, a.drops.dataRxBadMagic);
+        a.drops.dataRxNotData, a.drops.dataRxBadDs, a.drops.dataRxBadLlc, a.drops.dataRxBadMagic,
+        gWifi.awdlUcastMgmtCompErr, gWifi.awdlOffLastErrStatus, gWifi.awdlTxDropNotUp);
+    uint32_t hiRel = 0u;
+    for (uint32_t i = 8u; i < 16u; ++i) hiRel += gWifi.awdlTclRelHist[i];
+    uint64_t cntvct = 0u;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
+    uint64_t nowTsf = a.clock.calibrated ? a.clock.nowTsfUs(cntvct) : (wifiNowMs() * 1000ULL);
+    uint16_t txDown = 0u;
+    uint8_t curSlot = a.currentChanSeqSlot(nowTsf, &txDown);
+    sm8845_usbcon_printf(
+        "[awdl] tclRel: r0=%u r1=%u r2=%u r3=%u r4=%u r5=%u r6=%u r7=%u hi=%u consec=%u rcReset=%u/%u drop(slot=%u ring=%u) stopTo=%u phase(has=%u slot=%u down=%u)\r\n",
+        gWifi.awdlTclRelHist[0], gWifi.awdlTclRelHist[1], gWifi.awdlTclRelHist[2], gWifi.awdlTclRelHist[3],
+        gWifi.awdlTclRelHist[4], gWifi.awdlTclRelHist[5], gWifi.awdlTclRelHist[6], gWifi.awdlTclRelHist[7],
+        hiRel, __atomic_load_n(&gWifi.awdlTclConsecErr, __ATOMIC_RELAXED),
+        gWifi.awdlPeerRcResetOk, gWifi.awdlPeerRcResetDelTo,
+        gWifi.awdlTclDropSlot, gWifi.awdlTclDropRing, gWifi.awdlVdevStopTo,
+        a.hasMasterSyncPhase ? 1u : 0u, curSlot, txDown);
 }
 
 __attribute__((noinline))
@@ -4709,7 +4952,8 @@ struct AwdlPace {
 };
 
 bool awdlDataActive(uint64_t nowMs) {
-    return gWifi.awdlLastDataMs != 0u && nowMs >= gWifi.awdlLastDataMs && (nowMs - gWifi.awdlLastDataMs) < 3000u;
+    const uint64_t last = __atomic_load_n(&gWifi.awdlLastDataMs, __ATOMIC_RELAXED);
+    return last != 0u && nowMs >= last && nowMs - last < 3000u;
 }
 
 AwdlPace awdlPace(uint64_t nowMs) {
@@ -4731,6 +4975,190 @@ uint64_t awdlNowTsf(uint64_t nowMs) {
     uint64_t cntvct = 0u;
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
     return gWifi.awdl.clock.calibrated ? gWifi.awdl.clock.nowTsfUs(cntvct) : (nowMs * 1000ULL);
+}
+
+// Finding 5A-Guard: detect dense active AWDL peer trapped in WCN7750 ratectrl 0x300 (VHT20 1SS MCS0,
+// pdev_leg_allow=0) absorbing state and perform an L-20 two-phase single-peer HW reset without nesting
+// gWifi.txLock and gWifi.lock.
+__attribute__((noinline))
+void wifiAwdlCheckPeerRcResetWorker(uint64_t nowMs) {
+    if (!gWifi.awdlVdevUp || gWifi.awdlDataTxMode != 0u || !gWifi.txLock || !gWifi.lock) return;
+
+    // Step 1: snapshot all failing candidates under gWifi.txLock only (zero lock nesting).
+    IOLockLock(gWifi.txLock);
+    dpReapTxCompLocked();
+    const uint32_t nCand = gWifi.awdlTclPeerFail.copyCandidates(
+        nowMs, gWifi.awdlRcCandScratch, opd2515_awdl::AwdlTclPeerFailTracker::kMaxTracked);
+    IOLockUnlock(gWifi.txLock);
+    if (nCand == 0u) return;
+
+    // Step 2: evaluate all candidates under gWifi.lock (no multi-peer starvation); L-20 Phase 1 hide.
+    uint8_t targetMac[6] = {};
+    uint32_t targetConsec = 0u;
+    uint64_t targetFirstMs = 0u;
+    uint64_t targetLastMs = 0u;
+    int targetHwSlot = -1;
+    uint8_t staleMask = 0u;
+    const uint8_t curCh = opd2515_awdl::freqMhzToChan(gWifi.awdlFreqMhz);
+
+    IOLockLock(gWifi.lock);
+    for (uint32_t i = 0u; i < nCand; ++i) {
+        const auto &c = gWifi.awdlRcCandScratch[i];
+        int hwSlot = wifiFindAwdlHwPeerSlotLocked(c.mac);
+        opd2515_awdl::AwdlPeerEntry *peer = gWifi.awdl.findPeer(c.mac);
+        if (hwSlot < 0 || !peer) {
+            staleMask |= static_cast<uint8_t>(1u << i);
+            continue;
+        }
+        const uint64_t peerSeenMs = (peer->lastUnicastRxMs > peer->lastSeenMs)
+                                    ? peer->lastUnicastRxMs : peer->lastSeenMs;
+        const bool peerSparse = gWifi.awdl.isPeerSparseOnChan(c.mac, curCh);
+        if (opd2515_awdl::awdlShouldResetPeerRateCtrl(
+                c.consecR2, c.firstR2Ms, c.lastR2Ms, nowMs, true, peerSeenMs, peerSparse, peer->lastRcResetMs)) {
+            memcpy(targetMac, c.mac, 6u);
+            targetConsec = c.consecR2;
+            targetFirstMs = c.firstR2Ms;
+            targetLastMs = c.lastR2Ms;
+            targetHwSlot = hwSlot;
+            // L-20 Phase 1: hide HW peer from concurrent BSD TX (routes via awdlOffTxQ 0x7009 during rebuild).
+            gWifi.awdlHwPeers[hwSlot].inUse = false;
+            break;
+        }
+    }
+    IOLockUnlock(gWifi.lock);
+
+    if (staleMask != 0u) {
+        IOLockLock(gWifi.txLock);
+        for (uint32_t i = 0u; i < nCand; ++i) {
+            if (staleMask & static_cast<uint8_t>(1u << i)) {
+                gWifi.awdlTclPeerFail.clearPeer(gWifi.awdlRcCandScratch[i].mac);
+            }
+        }
+        IOLockUnlock(gWifi.txLock);
+    }
+    if (targetHwSlot < 0) return;
+
+    // Step 3: L-20 barrier — drain in-flight TCL descriptors for targetMac (bounded <= 40 ms).
+    for (uint32_t ms = 0u; ms <= 40u; ms += 5u) {
+        bool inFlight = false;
+        IOLockLock(gWifi.txLock);
+        dpReapTxCompLocked();
+        for (uint32_t s = 0u; s < kDpTxCount; ++s) {
+            if (gWifi.txSlotBusy[s] && gWifi.txSlotIsAwdl[s] &&
+                memcmp(gWifi.txSlotAwdlMac[s], targetMac, 6u) == 0) {
+                inFlight = true;
+                break;
+            }
+        }
+        IOLockUnlock(gWifi.txLock);
+        if (!inFlight) break;
+        IOSleep(5);
+    }
+
+    // Step 4: L-20 Phase 2 — strict WMI_PEER_DELETE ack gate before recreating peer.
+    gWifi.gotAwdlPeerDeleteResp = false;
+    uint8_t dbuf[0x14u];
+    buildWmiPeerDeleteCmd(dbuf, 1u, targetMac);
+    bool delSent = wmiSendCmd(kWmiCmdPeerDelete, dbuf, sizeof(dbuf));
+    if (delSent) {
+        for (uint32_t ms = 0u; ms < 200u && !gWifi.gotAwdlPeerDeleteResp; ms += 5u) {
+            wmiDrainEvents(8u, false);
+            IOSleep(5);
+        }
+    }
+
+    if (!delSent || !gWifi.gotAwdlPeerDeleteResp) {
+        gWifi.awdlPeerRcResetDelTo++;
+        IOLockLock(gWifi.lock);
+        // FW did not confirm delete: restore inUse, purge any queued create, and apply cooldown (L-20).
+        if (gWifi.awdlVdevUp && memcmp(gWifi.awdlHwPeers[targetHwSlot].mac, targetMac, 6u) == 0) {
+            gWifi.awdlHwPeers[targetHwSlot].inUse = true;
+        }
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (gWifi.pendAwdlPeerReq[i].used && memcmp(gWifi.pendAwdlPeerReq[i].mac, targetMac, 6u) == 0) {
+                gWifi.pendAwdlPeerReq[i].used = false;
+            }
+        }
+        if (opd2515_awdl::AwdlPeerEntry *p = gWifi.awdl.findPeer(targetMac)) {
+            p->lastRcResetMs = nowMs;
+        }
+        IOLockUnlock(gWifi.lock);
+        IOLockLock(gWifi.txLock);
+        gWifi.awdlTclPeerFail.clearPeer(targetMac);
+        IOLockUnlock(gWifi.txLock);
+        sm8845_usbcon_printf(
+            "[awdl] RC-RESET ABORT %02x:%02x:%02x:%02x:%02x:%02x (WMI_PEER_DELETE timeout, delTo=%u)\r\n",
+            targetMac[0], targetMac[1], targetMac[2], targetMac[3], targetMac[4], targetMac[5],
+            gWifi.awdlPeerRcResetDelTo);
+        return;
+    }
+
+    // Reap post-delete FW flushes and clear failure streak BEFORE recreating peer so stale r2 never poisons it.
+    IOLockLock(gWifi.txLock);
+    dpReapTxCompLocked();
+    gWifi.awdlTclPeerFail.clearPeer(targetMac);
+    IOLockUnlock(gWifi.txLock);
+    __atomic_store_n(&gWifi.awdlTclConsecErr, 0u, __ATOMIC_RELAXED);
+
+    wifiEnsureAwdlHwPeerWorker(targetMac);
+
+    IOLockLock(gWifi.lock);
+    if (opd2515_awdl::AwdlPeerEntry *p = gWifi.awdl.findPeer(targetMac)) {
+        p->lastRcResetMs = nowMs;
+    }
+    IOLockUnlock(gWifi.lock);
+    gWifi.awdlPeerRcResetOk++;
+    sm8845_usbcon_printf(
+        "[awdl] RC-RESET OK %02x:%02x:%02x:%02x:%02x:%02x (consecR2=%u span=%llums ok=%u)\r\n",
+        targetMac[0], targetMac[1], targetMac[2], targetMac[3], targetMac[4], targetMac[5],
+        targetConsec, (unsigned long long)(targetLastMs - targetFirstMs), gWifi.awdlPeerRcResetOk);
+}
+
+__attribute__((noinline))
+void wifiAwdlDrainWakeQWorker(uint64_t nowMs) {
+    if (!gWifi.lock) return;
+    for (uint32_t s = 0; s < kAwdlOffchanBufCount; ++s) {
+        if (gWifi.awdlOffSlotBusy[s] && nowMs >= gWifi.awdlOffSlotSentMs[s] &&
+            (nowMs - gWifi.awdlOffSlotSentMs[s]) >= 2000u) {
+            gWifi.awdlOffSlotBusy[s] = false;
+        }
+    }
+    uint64_t cntvct = 0u;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
+    const uint8_t curCh = opd2515_awdl::freqMhzToChan(gWifi.awdlFreqMhz);
+    for (uint32_t pass = 0; pass < 8u; ++pass) {
+        if (!gWifi.disableCreditFlow && gWifi.wmiTxCredits < 1u) {
+            wmiDrainEvents(8u, false);
+            if (gWifi.wmiTxCredits < 1u) break;
+        }
+        if (ceTxFreeSlots(gWifi.ce3) < 8u || !wifiAwdlHasFreeOffchanSlot()) break;
+        uint16_t flen = 0u;
+        bool got = false;
+        IOLockLock(gWifi.lock);
+        const uint64_t nowTsf = gWifi.awdl.clock.calibrated ? gWifi.awdl.clock.nowTsfUs(cntvct) : (nowMs * 1000ULL);
+        const int idx = gWifi.awdlWakeMeta.pickOldestReady(
+            nowMs, 1200u,
+            [curCh, nowMs, nowTsf](const uint8_t dst[6]) -> bool {
+                const bool stillSparse = gWifi.awdl.isPeerSparseOnChan(dst, curCh);
+                return gWifi.awdl.isPeerRecentlyRx(dst, nowMs) ||
+                       gWifi.awdl.isPeerOnChanNow(dst, nowTsf, curCh, stillSparse);
+            },
+            &gWifi.awdlWakeDropExp);
+        if (idx >= 0) {
+            const auto &q = gWifi.awdlWakeQ[static_cast<uint32_t>(idx)];
+            flen = q.len;
+            if (flen <= sizeof(gWifi.awdlTxRawBuf)) memcpy(gWifi.awdlTxRawBuf, q.frame, flen);
+            gWifi.awdlWakeMeta.release(static_cast<uint32_t>(idx));
+            got = (flen >= opd2515_awdl::kAwdlRawDataHdrLen && flen <= sizeof(gWifi.awdlTxRawBuf));
+        }
+        IOLockUnlock(gWifi.lock);
+        if (!got) break;
+        if (wifiTxAwdlRawOffchan(gWifi.awdlTxRawBuf, flen)) {
+            gWifi.awdlWakeSent++;
+        } else {
+            break;
+        }
+    }
 }
 
 __attribute__((noinline))
@@ -4840,9 +5268,19 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
         nowMs = wifiNowMs();
     }
 
-    // Self-healing watchdog: if WPSS ever discards >= 6 consecutive vdev 1 Mgmt TX frames (e.g., after off-channel
-    // scan completion), cleanly bounce VDEV_DOWN->STOP->START->UP in-place while preserving peers & service TLVs!
-    if (gWifi.awdlMgmtTxConsecErr >= 6u && nowMs >= gWifi.awdlLastRecoverMs + 5000u) {
+    // Self-healing watchdog: preserve 6-error self-healing when idle or when TCL data is also wedged,
+    // while raising the threshold during active healthy AirDrop bursts so transient broadcast MIF drops
+    // or a single offline sparse peer do not delete HW peers and bounce vdev 1 mid-transfer.
+    const uint64_t lastDataMsEarly = __atomic_load_n(&gWifi.awdlLastDataMs, __ATOMIC_RELAXED);
+    const bool awdlDataActiveEarly = (lastDataMsEarly != 0u && nowMs >= lastDataMsEarly &&
+                                      (nowMs - lastDataMsEarly) < 3000u);
+    const uint64_t lastRxMsEarly = __atomic_load_n(&gWifi.awdlLastRxMs, __ATOMIC_RELAXED);
+    const bool hasRecentPeerRx = (lastRxMsEarly != 0u && nowMs >= lastRxMsEarly &&
+                                  (nowMs - lastRxMsEarly) < 3000u);
+    if (awdlShouldAutoRecover(gWifi.awdlMgmtTxConsecErr, nowMs, gWifi.awdlLastRecoverMs,
+                              awdlDataActiveEarly,
+                              __atomic_load_n(&gWifi.awdlTclConsecErr, __ATOMIC_RELAXED),
+                              hasRecentPeerRx)) {
         uint32_t prevErrs = gWifi.awdlMgmtTxConsecErr;
         bool ok = wifiAwdlRecoverVdev();
         sm8845_usbcon_printf("[awdl] auto-recover vdev1 #%u after %u consec mgmtTx errs -> ok=%u\r\n",
@@ -4852,45 +5290,72 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
 
     const bool crossChan = (gWifi.staState >= OPD_STA_AUTH && gWifi.connFreqMhz != 0u &&
                             gWifi.connFreqMhz != gWifi.awdlFreqMhz);
-    const bool useOffchanNow = awdlSelectDataTxOffchan(gWifi.awdlDataTxMode, crossChan);
 
     // 3c. Flush AW-slot-deferred unicast data frames in strict FIFO order as soon as target peer enters our channel
     if (gWifi.lock && gWifi.awdlDeferCount > 0u) {
+        for (uint32_t s = 0; s < kAwdlOffchanBufCount; ++s) {
+            if (gWifi.awdlOffSlotBusy[s] && nowMs >= gWifi.awdlOffSlotSentMs[s] &&
+                (nowMs - gWifi.awdlOffSlotSentMs[s]) >= 2000u) {
+                gWifi.awdlOffSlotBusy[s] = false;
+            }
+        }
         uint64_t cntvct = 0u;
         __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
         uint64_t nowTsf = gWifi.awdl.clock.calibrated ? gWifi.awdl.clock.nowTsfUs(cntvct) : (nowMs * 1000ULL);
         uint8_t curCh = opd2515_awdl::freqMhzToChan(gWifi.awdlFreqMhz);
-        const uint32_t maxDeferPass = useOffchanNow ? 8u : 128u;
-        for (uint32_t pass = 0; pass < maxDeferPass; ++pass) {
-            if (useOffchanNow) {
-                if (!gWifi.disableCreditFlow && gWifi.wmiTxCredits < 1u) {
-                    wmiDrainEvents(8u, false);
-                    if (gWifi.wmiTxCredits < 1u) break;
-                }
-                if (ceTxFreeSlots(gWifi.ce3) < 8u || !wifiAwdlHasFreeOffchanSlot()) break;
-            }
+        uint32_t offchanSent = 0u;
+        for (uint32_t pass = 0; pass < 128u; ++pass) {
+            bool useOffchanFrame = false;
             uint16_t flen = 0u;
             bool timedOut = false;
             bool got = false;
-            IOLockLock(gWifi.lock);
-            if (gWifi.awdlDeferCount > 0u) {
-                auto &q = gWifi.awdlDeferQ[gWifi.awdlDeferHead];
-                bool ready = useOffchanNow || gWifi.awdl.isPeerOnChanNow(q.dst, nowTsf, curCh);
-                bool exp   = (nowMs >= q.enqMs && (nowMs - q.enqMs) >= 600u);
-                if (ready || exp) {
-                    flen = q.len;
-                    if (flen <= sizeof(gWifi.awdlTxRawBuf)) memcpy(gWifi.awdlTxRawBuf, q.frame, flen);
-                    gWifi.awdlDeferHead = (gWifi.awdlDeferHead + 1u) & (WifiCtrlState::kAwdlDeferQSize - 1u);
-                    gWifi.awdlDeferCount--;
-                    timedOut = (!ready && exp);
-                    got = (flen >= opd2515_awdl::kAwdlRawDataHdrLen && flen <= sizeof(gWifi.awdlTxRawBuf));
+            for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+                IOLockLock(gWifi.lock);
+                if (gWifi.awdlDeferCount > 0u) {
+                    auto &q = gWifi.awdlDeferQ[gWifi.awdlDeferHead];
+                    const bool isMcast = (q.dst[0] & 1u) != 0u;
+                    const bool hasHwPeer = !isMcast && wifiHasAwdlHwPeerLocked(q.dst);
+                    const bool peerSparse = !isMcast && gWifi.awdl.isPeerSparseOnChan(q.dst, curCh);
+                    useOffchanFrame = awdlSelectDataTxOffchan(gWifi.awdlDataTxMode, crossChan, isMcast,
+                                                              hasHwPeer, peerSparse);
+                    if (useOffchanFrame) {
+                        if (offchanSent >= 8u) {
+                            IOLockUnlock(gWifi.lock);
+                            break;
+                        }
+                        if (!gWifi.disableCreditFlow && gWifi.wmiTxCredits < 1u) {
+                            const bool shouldDrain = (attempt == 0u);
+                            IOLockUnlock(gWifi.lock);
+                            if (shouldDrain) {
+                                wmiDrainEvents(8u, false);
+                                continue;
+                            }
+                            break;
+                        }
+                        if (ceTxFreeSlots(gWifi.ce3) < 8u || !wifiAwdlHasFreeOffchanSlot()) {
+                            IOLockUnlock(gWifi.lock);
+                            break;
+                        }
+                    }
+                    bool ready = useOffchanFrame || gWifi.awdl.isPeerOnChanNow(q.dst, nowTsf, curCh);
+                    bool exp   = (nowMs >= q.enqMs && (nowMs - q.enqMs) >= 600u);
+                    if (ready || exp) {
+                        flen = q.len;
+                        if (flen <= sizeof(gWifi.awdlTxRawBuf)) memcpy(gWifi.awdlTxRawBuf, q.frame, flen);
+                        gWifi.awdlDeferHead = (gWifi.awdlDeferHead + 1u) & (WifiCtrlState::kAwdlDeferQSize - 1u);
+                        gWifi.awdlDeferCount--;
+                        timedOut = (!ready && exp);
+                        got = (flen >= opd2515_awdl::kAwdlRawDataHdrLen && flen <= sizeof(gWifi.awdlTxRawBuf));
+                    }
                 }
+                IOLockUnlock(gWifi.lock);
+                break;
             }
-            IOLockUnlock(gWifi.lock);
             if (!got) break;
-            bool txOk = useOffchanNow ? wifiTxAwdlRawOffchan(gWifi.awdlTxRawBuf, flen)
-                                      : (wifiTxAwdlRawTcl(gWifi.awdlTxRawBuf, flen) == 0);
+            bool txOk = useOffchanFrame ? wifiTxAwdlRawOffchan(gWifi.awdlTxRawBuf, flen)
+                                        : (wifiTxAwdlRawTcl(gWifi.awdlTxRawBuf, flen) == 0);
             if (txOk) {
+                if (useOffchanFrame) offchanSent++;
                 if (timedOut) gWifi.awdlDeferTimeout++;
                 else gWifi.awdlDeferFlush++;
             } else {
@@ -4915,6 +5380,9 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
         IOLockUnlock(gWifi.lock);
         if (havePeerReq) wifiEnsureAwdlHwPeerWorker(reqMac);
     }
+
+    // 4b. Finding 5A-Guard: escape per-peer WCN7750 ratectrl 0x300 absorbing-state deadlock
+    wifiAwdlCheckPeerRcResetWorker(nowMs);
 
     // 5. Drain queued outbound Action frames from wifip2pd
     if (gWifi.lock) {
@@ -4972,35 +5440,41 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
         }
     }
 
-    // 7. AW-slot-aligned MIF/PSF TX + MCC cross-channel floor & idle throttle (prevents WMI_MGMT_TX status=1 storms!)
-    const AwdlPace pace = awdlPace(nowMs);
-    const bool throttleIdleMcc   = pace.throttle;
-    const uint32_t minMifMs      = pace.minMifMs;
-    const uint32_t minImmMifMs   = pace.minImmMifMs;
-    const uint32_t minPsfMs      = pace.minPsfMs;
-    const uint32_t mifIntervalMs = pace.mifMs;
-    const uint32_t psfIntervalMs = pace.psfMs;
+    // 6b. Drain dedicated HoL-free AW-aligned cold-peer wake queue (0x7009)
+    wifiAwdlDrainWakeQWorker(nowMs);
+
+    // 7. AW-slot-aligned MIF/PSF TX + rate-limited idle MCC immediate MIF reply (Finding 4C)
+    const uint64_t lastDataMs = __atomic_load_n(&gWifi.awdlLastDataMs, __ATOMIC_RELAXED);
+    const bool awdlDataActive = (lastDataMs != 0u && nowMs >= lastDataMs &&
+                                 (nowMs - lastDataMs) < 3000u);
+    const bool en0DataActive  = (gWifi.en0LastDataMs != 0u && nowMs >= gWifi.en0LastDataMs &&
+                                 (nowMs - gWifi.en0LastDataMs) < 1500u);
+    const bool throttleIdleMcc = crossChan && !awdlDataActive;
+    const uint32_t minPsfMs      = crossChan ? 200u : 80u;
+    const uint32_t psfIntervalMs = throttleIdleMcc ? (en0DataActive ? 1000u : 500u) : (crossChan ? 250u : 110u);
 
     bool enteredMasterSlot = false;
-    if (!throttleIdleMcc && !gWifi.awdl.isMaster && gWifi.awdl.hasMasterSyncPhase) {
-        const uint64_t nowTsf = awdlNowTsf(nowMs);
-        uint8_t curCh = opd2515_awdl::freqMhzToChan(gWifi.awdlFreqMhz);
-        uint8_t slot = gWifi.awdl.currentChanSeqSlot(nowTsf, nullptr);
-        if (slot != gWifi.awdlLastAlignedSlot) {
-            gWifi.awdlLastAlignedSlot = slot;
-            if (gWifi.awdl.isPeerOnChanNow(gWifi.awdl.topMaster, nowTsf, curCh)) {
-                enteredMasterSlot = true;
+    if (gWifi.lock) {
+        uint64_t cntvct = 0u;
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
+        const uint8_t curCh = opd2515_awdl::freqMhzToChan(gWifi.awdlFreqMhz);
+        IOLockLock(gWifi.lock);
+        if (!gWifi.awdl.isMaster && gWifi.awdl.hasMasterSyncPhase) {
+            const uint64_t nowTsf = gWifi.awdl.clock.calibrated ? gWifi.awdl.clock.nowTsfUs(cntvct) : (nowMs * 1000ULL);
+            const uint8_t slot = gWifi.awdl.currentChanSeqSlot(nowTsf, nullptr);
+            if (slot != gWifi.awdlLastAlignedSlot) {
+                gWifi.awdlLastAlignedSlot = slot;
+                if (gWifi.awdl.isPeerOnChanNow(gWifi.awdl.topMaster, nowTsf, curCh)) {
+                    enteredMasterSlot = true;
+                }
             }
         }
+        IOLockUnlock(gWifi.lock);
     }
-    if (!throttleIdleMcc &&
-        ((enteredMasterSlot && nowMs >= gWifi.awdlLastMifTxMs && nowMs - gWifi.awdlLastMifTxMs >= minMifMs) ||
-         (gWifi.awdlNeedImmediateMif && nowMs >= gWifi.awdlLastMifTxMs && nowMs - gWifi.awdlLastMifTxMs >= minImmMifMs))) {
-        gWifi.awdlNeedImmediateMif = false;
-        gWifi.awdlLastMifTxMs = nowMs;
-        (void)wifiAwdlSendAction(opd2515_awdl::kAwdlSubtypeMif);
-    } else if (nowMs >= gWifi.awdlLastMifTxMs && nowMs - gWifi.awdlLastMifTxMs >= mifIntervalMs) {
-        gWifi.awdlNeedImmediateMif = false;
+    const bool needImmMif = __atomic_load_n(&gWifi.awdlNeedImmediateMif, __ATOMIC_RELAXED);
+    const uint64_t mifElapsedMs = (nowMs >= gWifi.awdlLastMifTxMs) ? (nowMs - gWifi.awdlLastMifTxMs) : 0u;
+    if (awdlShouldSendMif(crossChan, awdlDataActive, en0DataActive, enteredMasterSlot, needImmMif, mifElapsedMs)) {
+        __atomic_store_n(&gWifi.awdlNeedImmediateMif, false, __ATOMIC_RELAXED);
         gWifi.awdlLastMifTxMs = nowMs;
         (void)wifiAwdlSendAction(opd2515_awdl::kAwdlSubtypeMif);
     }
@@ -5016,20 +5490,27 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
     if (nowMs >= gWifi.awdlLastExpireMs && nowMs - gWifi.awdlLastExpireMs >= 5000u) {
         gWifi.awdlLastExpireMs = nowMs;
         uint8_t evMacs[4][6] = {};
+        if (gWifi.lock) IOLockLock(gWifi.lock);
         uint32_t exp = gWifi.awdl.expirePeers(nowMs, opd2515_awdl::kAwdlPeerTimeoutMs, evMacs, 4u);
+        if (gWifi.lock) IOLockUnlock(gWifi.lock);
         for (uint32_t e = 0; e < exp && e < 4u; ++e) {
-            for (uint32_t s = 0; s < kAwdlHwMaxPeers; ++s) {
-                if (gWifi.awdlHwPeers[s].inUse && memcmp(gWifi.awdlHwPeers[s].mac, evMacs[e], 6u) == 0) {
-                    gWifi.gotAwdlPeerDeleteResp = false;
-                    uint8_t dbuf[0x14u];
-                    buildWmiPeerDeleteCmd(dbuf, 1u, evMacs[e]);
-                    (void)wmiSendCmd(kWmiCmdPeerDelete, dbuf, sizeof(dbuf));
-                    for (uint32_t ms = 0; ms < 100u && !gWifi.gotAwdlPeerDeleteResp; ms += 5u) {
-                        wmiDrainEvents(8u, false);
-                        IOSleep(5);
-                    }
-                    gWifi.awdlHwPeers[s].inUse = false;
-                    break;
+            bool needDelete = false;
+            if (gWifi.lock) IOLockLock(gWifi.lock);
+            int s = wifiFindAwdlHwPeerSlotLocked(evMacs[e]);
+            if (s >= 0) {
+                // L-20 two-phase deletion: hide slot from concurrent BSD TX before sending WMI_PEER_DELETE.
+                gWifi.awdlHwPeers[s].inUse = false;
+                needDelete = true;
+            }
+            if (gWifi.lock) IOLockUnlock(gWifi.lock);
+            if (needDelete) {
+                gWifi.gotAwdlPeerDeleteResp = false;
+                uint8_t dbuf[0x14u];
+                buildWmiPeerDeleteCmd(dbuf, 1u, evMacs[e]);
+                (void)wmiSendCmd(kWmiCmdPeerDelete, dbuf, sizeof(dbuf));
+                for (uint32_t ms = 0; ms < 100u && !gWifi.gotAwdlPeerDeleteResp; ms += 5u) {
+                    wmiDrainEvents(8u, false);
+                    IOSleep(5);
                 }
             }
         }
@@ -5041,7 +5522,10 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
     }
 }
 
-void wifiDoDisconnect() {
+#endif
+// A join replacing an old link must honor a disconnect requested during teardown.
+bool wifiDoDisconnect() {
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
     // Send clean 802.11 Deauth (reason 3 = DEAUTH_LEAVING) before teardown so AP clears STA state cleanly
     if (gWifi.vdevUp && gWifi.peerCreated) {
         const bool pmfProt = gWifi.connPmf && gWifi.wpa2.hasPtk;
@@ -5088,6 +5572,10 @@ void wifiDoDisconnect() {
             gWifi.peerDelTimeoutCnt++;
             sm8845_usbcon_printf("[wifi] WARNING: PEER_DELETE timeout (cnt=%u)\r\n", gWifi.peerDelTimeoutCnt);
         }
+        // Attribute KICKOUT queued during the final sleep to the departing peer.
+        for (uint32_t n = 0; n < gWifi.ce2.status.nent; n += 16u) {
+            if (wmiDrainEvents(16u, false) < 16u) break;
+        }
         gWifi.peerCreated = false;
     }
     gWifi.staReoPool.releaseAll();
@@ -5116,9 +5604,14 @@ void wifiDoDisconnect() {
     gWifi.connBwMhz = 20u;
     gWifi.saeRxState = 0u;
     __atomic_store_n(&gWifi.staPsEnabled, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&gWifi.pendDisconnect, false, __ATOMIC_RELEASE);
+#endif
+    IOLockLock(gWifi.lock);
+    const bool requested = __atomic_exchange_n(&gWifi.pendDisconnect, false, __ATOMIC_ACQ_REL);
+    IOLockUnlock(gWifi.lock);
+    return requested;
 }
 
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
 // Run WPA3-SAE Dragonfly (P-256 Group 19) Commit + Confirm exchange on vdev 0 (noinline to keep wifiDoConnect stack <= 512 B)
 __attribute__((noinline))
 bool wifiRunSaeAuth(const PendingConnectReq &req, bool useH2e) {
@@ -5256,24 +5749,32 @@ void wifiDoConnect(const PendingConnectReq &req) {
     uint16_t failStatus = 0u;
     int      failRes    = OPD_WIFI_RES_FAIL;
     gWifi.activeConnGen = req.gen;
-    if (!gWifi.vdevCreated && !wifiRunWmiInitAndVdev()) {
-        opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_INIT, 1u, 0u, 0u, 0u, 0u, req.ssid, req.ssidLen);
+    auto failEarly = []() {
         gWifi.lastConnResult = OPD_WIFI_RES_FAIL;
         __atomic_store_n(&gWifi.doneConnGen, gWifi.activeConnGen, __ATOMIC_RELEASE);
         __atomic_fetch_add(&gWifi.connDoneSeq, 1u, __ATOMIC_RELEASE);
         if (gWifi.cb.onConnectDone) gWifi.cb.onConnectDone(OPD_WIFI_RES_FAIL);
-        return;
+    };
+    if (opd2515_wifi_teardown_pending()) return failEarly();
+    if (!gWifi.vdevCreated && !wifiRunWmiInitAndVdev()) {
+        opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_INIT, 1u, 0u, 0u, 0u, 0u, req.ssid, req.ssidLen);
+        return failEarly();
     }
     // Stop any in-flight scan cleanly via WMI_STOP_SCAN_CMDID so VDEV_START never collides off-channel
     if (gWifi.scanActive) {
         wifiStopActiveScan(800u);
     }
-    if (gWifi.vdevUp || gWifi.peerCreated || gWifi.vdevStarted) wifiDoDisconnect();
-    else __atomic_store_n(&gWifi.pendDisconnect, false, __ATOMIC_RELEASE);
+    const bool replacingLink = gWifi.vdevUp || gWifi.peerCreated || gWifi.vdevStarted;
+    if (replacingLink && wifiDoDisconnect()) return failEarly();
+    if (opd2515_wifi_teardown_pending()) return failEarly();
 
     uint64_t ageMs = 0;
     auto findMatchingAp = [&]() -> int {
         if (gWifi.lock) IOLockLock(gWifi.lock);
+        if (!gWifi.aps) {
+            if (gWifi.lock) IOLockUnlock(gWifi.lock);
+            return -1;
+        }
         const uint64_t nowMs = wifiNowMs();
         const int found = opd2515_a80211::selectJoinBss(gWifi.aps, gWifi.numAps, req.ssid, req.ssidLen,
                                                        req.hasBssid ? req.bssid : nullptr, nowMs);
@@ -5281,6 +5782,7 @@ void wifiDoConnect(const PendingConnectReq &req) {
             const Opd2515WifiBss &ap = gWifi.aps[found];
             ageMs = nowMs - ap.lastSeenMs;
             memcpy(gWifi.connBssid, ap.bssid, 6u);
+            gWifi.eapolFrom.joins();
             // The SSID matches or the pinned AP is hidden. Use the request for association and PMK derivation.
             memcpy(gWifi.connSsid, req.ssid, req.ssidLen);
             gWifi.connSsidLen = req.ssidLen;
@@ -5542,15 +6044,23 @@ void wifiDoConnect(const PendingConnectReq &req) {
     if (gWifi.connAkm != opd2515_wpa2::kRsnAkmSae) {
         gWifi.gotAuthResp = false;
         gWifi.authRespStatus = 0xffffu;
-        for (unsigned attempt = 0; attempt < 3u && !gWifi.gotAuthResp; ++attempt) {
+        gWifi.authTxTrack.begin();
+        for (unsigned attempt = 0; attempt < gWifi.authTxTrack.kAttempts && !gWifi.gotAuthResp; ++attempt) {
             uint32_t flen = buildAuthReqFrame(gWifi.mgmtFrameBuf, sizeof(gWifi.mgmtFrameBuf),
                                               gWifi.macAddr, gWifi.connBssid, gWifi.mgmtSeqNum++);
-            (void)wifiSendMgmtFrame(gWifi.mgmtFrameBuf, flen, 0u);
+            uint16_t descId;
+            if (wifiSendMgmtFrame(gWifi.mgmtFrameBuf, flen, 0u, &descId)) gWifi.authTxTrack.recordSubmit(descId);
             for (uint32_t ms = 0; ms < 500u && !gWifi.gotAuthResp; ms += 2u) {
                 wmiDrainEvents(16u, false);
                 IOSleep(2);
             }
         }
+        // A final TX completion or Auth response can be behind a full CE2 burst.
+        for (unsigned r = 0; r < 16u && !gWifi.gotAuthResp; ++r) {
+            if (wmiDrainEvents(16u, false) < 16u) break;
+        }
+        if (!gWifi.gotAuthResp && gWifi.authTxTrack.overAirDone) wifiInvalidateBss(OPD_STA_AUTH);
+        gWifi.authTxTrack.end();
         if (!gWifi.gotAuthResp || gWifi.authRespStatus != 0u) {
             sm8845_usbcon_printf("[wifi] JOIN: Auth failed (got=%u status=%u)\r\n",
                                  gWifi.gotAuthResp ? 1u : 0u, gWifi.authRespStatus);
@@ -5680,6 +6190,32 @@ fail_join:
 }
 
 // ---- Sleeping until something happens (OPD_QUIET_WIFI) ----
+// The worker changes only interrupt fields on live rings, never their pointers.
+void wifiMsiUpdate(bool want) {
+    if (!want) gMsiTried = false;
+    if (want && !gMsiAttached && !gMsiTried) {
+        gMsiTried = true;
+        wifiMsiAttach();
+    }
+    if (!gMsiAttached || want == gMsiEnabled) return;
+    gMsiEnabled = want;
+    (void)armcpu_spi_mask(kMsiIntId, true);
+    SrngRing *rings[] = { &gWifi.ce1.status, &gWifi.ce2.status, &gWifi.ce7.status,
+                         &gWifi.dpReo2Sw1, &gWifi.dpReoExc, &gWifi.dpWbm2Sw3 };
+    for (uint32_t i = 0; i < (gWifi.dpReady ? 6u : 3u); ++i) {
+        const auto r = rings[i];
+        if (!r->ringVa) continue;
+        const RingIrq irq = want ? ringIrq(r->ringId) : RingIrq{0u, 0u};
+        barWr32(gWifi.barVa, r->r0 + 0x24u, encodeDstRingIrq(irq.entries, r->esz, irq.us));
+        barWr32(gWifi.barVa, r->r0 + 0x50u, irq.entries ? kMsiIntId : 0u);
+        barWr32(gWifi.barVa, r->r0 + 0x4cu, irq.entries ? kRingMsiEnable : 0u);
+    }
+    opd2515_quiet_count[0].armed = want ? 1u : 0u;
+    gMsiWatch = {};
+    gWifiRate = {};
+    gTsfAskMs = 0u;
+}
+
 bool ringHasEntries(const SrngRing &r) {
     return r.ringVa != nullptr && destinationHead(r) != r.tp;
 }
@@ -5692,6 +6228,7 @@ bool wifiRingsPending() {
 }
 
 bool awdlRequestsPending() {
+    for (const auto &q : gWifi.awdlWakeMeta.slots) if (q.used) return true;
     if (gWifi.awdlDeferCount > 0u || gWifi.awdlOffTxCount > 0u) return true;
     for (uint32_t i = 0; i < 4u; ++i) {
         if (gWifi.pendAwdlPeerReq[i].used || gWifi.pendAwdlActTx[i].used) return true;
@@ -5716,13 +6253,11 @@ uint32_t wifiIdleMs(uint64_t now) {
     ms = opd_sleep_until(now, gWifi.awdlLastTsfCalMs + 2000u, ms);
     ms = opd_sleep_until(now, gWifi.awdlLastExpireMs + 5000u, ms);
     if (gWifi.awdlMgmtTxConsecErr >= 6u) ms = opd_sleep_until(now, gWifi.awdlLastRecoverMs + 5000u, ms);
-    if (!pace.throttle) {
-        if (gWifi.awdlNeedImmediateMif) ms = opd_sleep_until(now, gWifi.awdlLastMifTxMs + pace.minImmMifMs, ms);
-        if (!gWifi.awdl.isMaster && gWifi.awdl.hasMasterSyncPhase) {
-            // A frame to the master goes out as it comes to our channel: wake just after each slot begins.
-            const uint32_t slotMs = gWifi.awdl.usToNextChanSeqSlot(awdlNowTsf(now)) / 1000u + 1u;
-            if (slotMs < ms) ms = slotMs;
-        }
+    if (gWifi.awdlNeedImmediateMif) ms = opd_sleep_until(now, gWifi.awdlLastMifTxMs + pace.minImmMifMs, ms);
+    if (!gWifi.awdl.isMaster && gWifi.awdl.hasMasterSyncPhase) {
+        // A frame to the master goes out as it comes to our channel: wake just after each slot begins.
+        const uint32_t slotMs = gWifi.awdl.usToNextChanSeqSlot(awdlNowTsf(now)) / 1000u + 1u;
+        if (slotMs < ms) ms = slotMs;
     }
     return ms ? ms : 1u;
 }
@@ -5738,6 +6273,7 @@ void wifiSleep(uint32_t seen, uint32_t ms) {
         kicked = opd_wake_wait(&gWifiWake, seen, OPD_SLEEP_JUDGED_MS); // its message may still be under way
         pending = !kicked;
     }
+    (void)armcpu_spi_mask(kMsiIntId, true);
     OpdQuietCount &c = opd2515_quiet_count[0];
     opd_quiet_count(&c, opd_sleep_judge(&gMsiWatch, gMsiTaken, kicked, ms, pending));
     c.irqs = gMsiTaken;
@@ -5747,6 +6283,13 @@ void wifiSleep(uint32_t seen, uint32_t ms) {
 // or the firmware boot sequence, which can sleep for several seconds.
 __attribute__((noinline))
 void recoverWifi() {
+    // The old rings may already be inaccessible. New ones start with MSI off;
+    // reapply the current mask only once the restarted firmware owns them.
+    if (gMsiEnabled) {
+        (void)armcpu_spi_mask(kMsiIntId, true);
+        gMsiEnabled = false;
+        opd2515_quiet_count[0].armed = 0u;
+    }
     const uint32_t epoch = opd2515_wifi_net_begin_recovery();
     const int isFatal = opd2515_wpss_is_fatal();
     opd_wifi_fault_note(WF_RESET, ringFaulted(), opd2515_wifi_teardown_pending());
@@ -5754,6 +6297,7 @@ void recoverWifi() {
                          isFatal, ringFaulted() ? 1u : 0u);
     // Capture SMEM 611/626 crash reason BEFORE opd2515_wpss_restart() overwrites it.
     opd2515_wpss_dump_crash_reason();
+    __atomic_store_n(&gSocAsleep, false, __ATOMIC_RELEASE);   // the restarted firmware is awake
 
     IOLockLock(gWifi.lock);
     const bool scanning = gWifi.scanActive || gWifi.pendScan.pending;
@@ -5800,10 +6344,89 @@ void recoverWifi() {
     opd2515_wifi_release_recovery();
 }
 
+// Worker thread only: until the firmware has answered (the counter moves).
+bool wifiWaitAnswer(volatile uint32_t &seq, uint32_t old, uint32_t limitMs) {
+    for (uint32_t ms = 0; ms < limitMs; ms += 2u) {
+        (void)wmiDrainEvents(8u, false);
+        if (seq != old) return true;
+        IOSleep(2);
+    }
+    return false;
+}
+
+// Worker thread only. Follows gSocWantAsleep; true while the Wi-Fi processor may be powered down. It was kept awake from boot on
+// (wlan_soc_wake request, idle power save off), which alone keeps the whole SoC out of its low-power states.
+__attribute__((noinline))
+bool wifiSocTick() {
+    static bool sAwdlWasUp = false;
+    const bool want = __atomic_load_n(&gSocWantAsleep, __ATOMIC_ACQUIRE) != 0u;
+    if (want == socAsleep()) return want;
+    uint8_t buf[0x10];
+    if (want) {
+        if (gWifi.staState >= OPD_STA_AUTH) return false;   // the link is being closed; next round
+        if (gWifi.scanActive) wifiStopActiveScan(200u);
+        sAwdlWasUp = gWifi.awdlVdevUp;
+        if (sAwdlWasUp) wifiAwdlDoStop();
+        const uint32_t len = buildWmiPdevSetParamCmd(buf, gWifi.vdevPdevId, 0x2cu, 1u);   // WMI_PDEV_PARAM_IDLE_PS_CONFIG
+        const bool ps = wmiSendCmd(kWmiCmdPdevSetParam, buf, len);
+        for (uint32_t ms = 0; ms < 60u; ms += 5u) {
+            (void)wmiDrainEvents(16u, false);
+            (void)wifiPollDp();
+            IOSleep(5);
+        }
+        if (ringFaulted()) return false;
+        uint32_t answer = 0u;
+        const uint32_t seq = gHtcEp0Seq;
+        const uint32_t n = buildWmiPdevSuspendCmd(buf, gWifi.vdevPdevId);   // the firmware suspends itself, as under Android
+        if (wmiSendCmd(kWmiCmdPdevSuspend, buf, n) && wifiWaitAnswer(gHtcEp0Seq, seq, 600u)) answer = gHtcEp0Last;
+        IOLockLock(gWifi.txLock);
+        __atomic_store_n(&gSocAsleep, true, __ATOMIC_RELEASE);
+        IOLockUnlock(gWifi.txLock);
+        const int rc = opd2515_wpss_smp2p_soc_wake(0);
+        (void)opd2515_wpss_smp2p_power_save(1);
+        gSocSleeps = gSocSleeps + 1u;
+        __atomic_fetch_add(&gSocDone, 1u, __ATOMIC_ACQ_REL);
+        sm8845_usbcon_printf("[wifi] processor may sleep now (idlePs=%u suspend answer=%u%s rc=%d awdl=%u)\r\n", ps ? 1u : 0u, answer,
+                             answer == kHtcMsgSuspendDone ? " done" : (answer == kHtcMsgSuspendRefused ? " refused" : ""), rc, sAwdlWasUp ? 1u : 0u);
+        return true;
+    }
+    __atomic_fetch_add(&gSocDone, 1u, __ATOMIC_ACQ_REL);
+    (void)opd2515_wpss_smp2p_power_save(0);
+    int rc = -1;
+    for (unsigned attempt = 0; attempt < 3u && rc != 0; ++attempt) {
+        rc = opd2515_wpss_smp2p_soc_wake(1);
+        if (rc != 0) IOSleep(20);
+    }
+    __atomic_store_n(&gSocAsleep, false, __ATOMIC_RELEASE);
+    if (rc != 0) {
+        gSocWakeFails = gSocWakeFails + 1u;
+        sm8845_usbcon_printf("[wifi] processor does not wake (rc=%d): restarting it\r\n", rc);
+        __atomic_store_n(&gRingFault, true, __ATOMIC_RELEASE);   // the recovery path restarts the firmware
+        return true;
+    }
+    const uint32_t seq = gFwResumeSeq;
+    const uint32_t n = buildWmiPdevResumeCmd(buf, gWifi.vdevPdevId);
+    const bool resumed = wmiSendCmd(kWmiCmdPdevResume, buf, n) && wifiWaitAnswer(gFwResumeSeq, seq, 1000u);
+    const uint32_t len = buildWmiPdevSetParamCmd(buf, gWifi.vdevPdevId, 0x2cu, 0u);
+    const bool ps = wmiSendCmd(kWmiCmdPdevSetParam, buf, len);
+    if (sAwdlWasUp) {
+        sAwdlWasUp = false;
+        IOLockLock(gWifi.lock);
+        if (!gWifi.pendAwdlCfg) {
+            gWifi.pendAwdlCfgEn = 1;
+            gWifi.pendAwdlCfgMode = gWifi.awdlOperMode;
+            gWifi.pendAwdlCfgHasMac = false;
+            gWifi.pendAwdlCfg = true;
+        }
+        IOLockUnlock(gWifi.lock);
+    }
+    sm8845_usbcon_printf("[wifi] processor awake again (resumed=%u idlePs off=%u, blocked accesses=%u)\r\n", resumed ? 1u : 0u, ps ? 1u : 0u, gSocBlocked);
+    return false;
+}
+
 // ---- Main Wi-Fi background worker thread ----
 void wifiWorkerLoop(void *, wait_result_t) {
     wifiEnsureLocks();
-    wifiMsiAttach();
     sm8845_usbcon_printf("[wifi] worker thread started: bringing up WCN7750 SNOC + DP + en0...\r\n");
 
     bool initOk = false;
@@ -5857,10 +6480,26 @@ void wifiWorkerLoop(void *, wait_result_t) {
             continue;
         }
 
+#else
+static void runQueueStep() {
+#endif
         // 1. Handle disconnect request
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
+        if (!socAsleep() && __atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE)) {
+            wifiDoDisconnect();
+        }
+        if ((gMsiTried || gMsiEnabled || opd_quiet(OPD_QUIET_WIFI)) && !socAsleep() && gWifi.ceReady)
+            wifiMsiUpdate(opd_quiet(OPD_QUIET_WIFI) && !__atomic_load_n(&gSocWantAsleep, __ATOMIC_ACQUIRE));
+        if (wifiSocTick()) {
+            if (opd_quiet(OPD_QUIET_WIFI)) (void)opd_wake_wait(&gWifiWake, seen, 50u);
+            else IOSleep(50);
+            continue;
+        }
+#else
         if (__atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE)) {
             wifiDoDisconnect();
         }
+#endif
 
         // 1b. Handle scan abort request
         if (__atomic_exchange_n(&gWifi.pendAbortScan, false, __ATOMIC_ACQ_REL)) {
@@ -5870,7 +6509,7 @@ void wifiWorkerLoop(void *, wait_result_t) {
         // 2. Handle queued connect request
         bool hasConn = false;
         IOLockLock(gWifi.lock);
-        if (gWifi.pendConn.pending) {
+        if (gWifi.pendConn.pending && !__atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE)) {
             gWifi.activeConnReq = gWifi.pendConn;
             gWifi.pendConn.pending = false;
             hasConn = true;
@@ -5879,6 +6518,9 @@ void wifiWorkerLoop(void *, wait_result_t) {
         if (hasConn) {
             wifiDoConnect(gWifi.activeConnReq);
         }
+#ifdef OPD2515_WIFI_QUEUE_HOST_TEST
+}
+#else
         if (ringFaulted()) continue;
 
         // 3. Handle queued scan request (never yank single-MAC off-channel during AUTH/ASSOC/KEYS!)
@@ -5895,10 +6537,11 @@ void wifiWorkerLoop(void *, wait_result_t) {
             uint64_t scanNowMs = wifiNowMs();
             const bool targetedReq = (gWifi.activeScanReq.numSsids > 0u) ||
                                      (gWifi.activeScanReq.numFreqs > 0u && gWifi.activeScanReq.numFreqs <= 3u);
+            const uint64_t scanLastAwdlDataMs = __atomic_load_n(&gWifi.awdlLastDataMs, __ATOMIC_RELAXED);
             if (gWifi.awdlEnabled && gWifi.staState == OPD_STA_UP && gWifi.numAps > 0u &&
                 !targetedReq &&
-                gWifi.awdlLastDataMs != 0u && scanNowMs >= gWifi.awdlLastDataMs &&
-                (scanNowMs - gWifi.awdlLastDataMs) < 3000u) {
+                scanLastAwdlDataMs != 0u && scanNowMs >= scanLastAwdlDataMs &&
+                (scanNowMs - scanLastAwdlDataMs) < 3000u) {
                 // Active AWDL/AirDrop transfer: return cached AP list instead of yanking single-MAC off ch 149!
                 opd_wifi_fault_note(WF_AWDL_DATA_GUARD, gWifi.activeScanReq.requestSeq);
                 gWifi.awdlScanSkipped++;
@@ -5961,9 +6604,11 @@ void wifiWorkerLoop(void *, wait_result_t) {
         }
 
         if ((rxBatch > 0u || wmiBatch > 0u) && ++busyBatches < 32u) continue;
-        if (opd_quiet(OPD_QUIET_WIFI) && busyBatches < 32u &&
+        if (gMsiEnabled && opd_quiet(OPD_QUIET_WIFI) && busyBatches < 32u &&
             !opd_rate_busy(&gWifiRate, nowMs, gWifi.dpRxOk + gWifi.dpTxOk)) {
+            IOLockLock(gWifi.lock);
             const uint32_t idleMs = wifiIdleMs(nowMs);
+            IOLockUnlock(gWifi.lock);
             if (idleMs > 1u) {
                 // What a pass left behind has been announced already and raises no second message.
                 if (wifiRingsPending()) {
@@ -5985,7 +6630,8 @@ void wifiWorkerLoop(void *, wait_result_t) {
                             ? (nowMs - gWifi.en0LastDataMs) : 10000ULL;
             sleepMs = (idleMs < 100u) ? 1u : (idleMs < 1000u) ? 4u : 8u;
         }
-        IOSleep(sleepMs);
+        const uint32_t quietMs = (sleepMs == 8u) ? opd2515_quiet_delay_ms(1u) : 0u;
+        IOSleep(quietMs != 0u ? quietMs : sleepMs);
     }
 }
 
@@ -6005,9 +6651,10 @@ void wifiDumpEventStats() {
 void wifiPrintScanTable() {
     wifiEnsureLocks();
     IOLockLock(gWifi.lock);
-    for (uint32_t i = 0; i + 1u < gWifi.numAps; ++i) {
+    const uint32_t nAps = gWifi.aps ? gWifi.numAps : 0u;
+    for (uint32_t i = 0; i + 1u < nAps; ++i) {
         uint32_t best = i;
-        for (uint32_t j = i + 1u; j < gWifi.numAps; ++j) {
+        for (uint32_t j = i + 1u; j < nAps; ++j) {
             if (gWifi.aps[j].rssiDbm > gWifi.aps[best].rssiDbm) best = j;
         }
         if (best != i) {
@@ -6023,7 +6670,7 @@ void wifiPrintScanTable() {
                          gWifi.scanEventCount);
     wifiDumpEventStats();
     sm8845_usbcon_printf("[wifi]  #  RSSI   FREQ   CH  SEC         BSSID              SSID\r\n");
-    for (uint32_t i = 0; i < gWifi.numAps; ++i) {
+    for (uint32_t i = 0; i < nAps; ++i) {
         const Opd2515WifiBss &ap = gWifi.aps[i];
         const char *secStr = "OPEN";
         if (ap.secFlags & 8u)      secStr = "WPA3-SAE";
@@ -6103,7 +6750,7 @@ extern "C" bool opd2515_wifi_get_country(char out[3]) {
 }
 
 extern "C" int opd2515_wifi_bss_count(void) {
-    return static_cast<int>(gWifi.numAps);
+    return __atomic_load_n(&gWifi.aps, __ATOMIC_ACQUIRE) ? static_cast<int>(gWifi.numAps) : 0;
 }
 
 extern "C" void opd2515_wifi_get_err_stats(uint64_t *outTxDrop, uint64_t *outRxErr) {
@@ -6115,7 +6762,7 @@ extern "C" bool opd2515_wifi_bss_get(int idx, struct Opd2515WifiBss *out) {
     if (!out || idx < 0) return false;
     wifiEnsureLocks();
     IOLockLock(gWifi.lock);
-    bool ok = static_cast<uint32_t>(idx) < gWifi.numAps;
+    bool ok = gWifi.aps && static_cast<uint32_t>(idx) < gWifi.numAps;
     if (ok) *out = gWifi.aps[idx];
     IOLockUnlock(gWifi.lock);
     return ok;
@@ -6152,7 +6799,7 @@ extern "C" int opd2515_wifi_req_scan_multi(const uint8_t (*ssids)[32], const uin
     gWifi.pendScan.requestSeq = requestSeq;
     gWifi.pendScan.pending = true;
     IOLockUnlock(gWifi.lock);
-    opd_wake_kick(&gWifiWake);
+    if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
     return 0;
 }
 
@@ -6192,9 +6839,10 @@ extern "C" void opd2515_wifi_forget_scan_coverage(void) {
 extern "C" void opd2515_wifi_req_abort_scan(void) {
     opd2515_wifi_forget_scan_coverage();
     __atomic_store_n(&gWifi.pendAbortScan, true, __ATOMIC_RELEASE);
-    opd_wake_kick(&gWifiWake);
+    if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
 }
 
+#endif
 extern "C" int opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid,
                                            const char *pass, uint32_t passLen, bool isRawPmk) {
     if (recovering() || !gWifi.vdevCreated || !gWifi.dpReady) return ENETDOWN;
@@ -6223,7 +6871,9 @@ extern "C" int opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen,
     gWifi.pendConn.pending = true;
     __atomic_store_n(&gWifi.queuedConnGen, gen, __ATOMIC_RELEASE);
     IOLockUnlock(gWifi.lock);
-    opd_wake_kick(&gWifiWake);
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
+    if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
+#endif
     return 0;
 }
 
@@ -6249,16 +6899,40 @@ extern "C" int opd2515_wifi_req_connect(const uint8_t *ssid, uint8_t ssidLen, co
 }
 
 extern "C" void opd2515_wifi_req_disconnect(void) {
+    IOLock *const lock = gWifi.lock;
+    if (lock) IOLockLock(lock);
+    if (lock) gWifi.pendConn.pending = false;
     __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
-    opd_wake_kick(&gWifiWake);
+    if (lock) IOLockUnlock(lock);
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
+    if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
+#endif
 }
 
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
 extern "C" void opd2515_wifi_kick(void) {
     opd_wake_kick(&gWifiWake);
 }
+#endif
 
 extern "C" bool opd2515_wifi_teardown_pending(void) {
     return __atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE);
+}
+
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
+// System sleep (1) and wake (0): let the Wi-Fi processor power down, or get it back. Waits for the worker to do it.
+extern "C" int opd2515_wifi_soc_sleep(int asleep) {
+    const uint32_t done = __atomic_load_n(&gSocDone, __ATOMIC_ACQUIRE);
+    const bool already = socAsleep() == (asleep != 0);
+    __atomic_store_n(&gSocWantAsleep, asleep ? 1u : 0u, __ATOMIC_RELEASE);
+    if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
+    if (already) return 0;
+    if (!__atomic_load_n(&gWifi.ceReady, __ATOMIC_ACQUIRE) || !gWifi.autoInitDone || recovering()) return -19;
+    for (uint32_t ms = 0; ms < 3000u; ms += 10u) {
+        if (socAsleep() == (asleep != 0) && __atomic_load_n(&gSocDone, __ATOMIC_ACQUIRE) != done) return 0;
+        IOSleep(10);
+    }
+    return -60;
 }
 
 extern "C" int opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len) {
@@ -6266,11 +6940,14 @@ extern "C" int opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len) {
 }
 
 extern "C" void opd2515_wifi_reset_state(void) {
-    opd2515_wifi_forget_scan_coverage();
+    IOLock *const lock = gWifi.lock;
+    if (lock) IOLockLock(lock);
     __atomic_store_n(&gWifi.ceReady, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWifi.pendDisconnect, false, __ATOMIC_RELEASE);
+    if (lock) IOLockUnlock(lock);
+    opd2515_wifi_forget_scan_coverage();
     __atomic_store_n(&gWifi.autoInitDone, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gRingFault, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&gWifi.pendDisconnect, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.pendAbortScan, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.diagAutoDisable, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.pendDbglogOff, false, __ATOMIC_RELEASE);
@@ -6317,8 +6994,18 @@ extern "C" void opd2515_wifi_reset_state(void) {
     gWifi.awdlVdevUp = false;
     memset(gWifi.txSlotBusy, 0, sizeof(gWifi.txSlotBusy));
     memset(gWifi.txSlotIsAwdl, 0, sizeof(gWifi.txSlotIsAwdl));
+    memset(gWifi.txSlotAwdlMac, 0, sizeof(gWifi.txSlotAwdlMac));
+    if (gWifi.txLock) {
+        IOLockLock(gWifi.txLock);
+        gWifi.awdlTclPeerFail.resetAll();
+        IOLockUnlock(gWifi.txLock);
+    } else {
+        gWifi.awdlTclPeerFail.resetAll();
+    }
     memset(gWifi.awdlOffSlotBusy, 0, sizeof(gWifi.awdlOffSlotBusy));
-    memset(gWifi.awdlHwPeers, 0, sizeof(gWifi.awdlHwPeers));
+    __atomic_store_n(&gWifi.awdlLastRxMs, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gWifi.awdlNeedImmediateMif, false, __ATOMIC_RELAXED);
+    memset(gWifi.mgmtTxSlotIsAwdlUcast, 0, sizeof(gWifi.mgmtTxSlotIsAwdlUcast));
     memset(gWifi.httPeerMap, 0, sizeof(gWifi.httPeerMap));
     memset(gWifi.connSsid, 0, sizeof(gWifi.connSsid));
     memset(gWifi.connBssid, 0, sizeof(gWifi.connBssid));
@@ -6343,16 +7030,20 @@ extern "C" void opd2515_wifi_reset_state(void) {
     gWifi.staReoPool.reset();
     if (gWifi.lock) {
         IOLockLock(gWifi.lock);
+        memset(gWifi.awdlHwPeers, 0, sizeof(gWifi.awdlHwPeers));
         gWifi.pendScan.pending = false;
         gWifi.pendConn.pending = false;
         gWifi.awdlOffTxHead = gWifi.awdlOffTxTail = gWifi.awdlOffTxCount = 0u;
         gWifi.awdlDeferHead = gWifi.awdlDeferTail = gWifi.awdlDeferCount = 0u;
+        gWifi.awdlWakeMeta.resetAll();
         IOLockUnlock(gWifi.lock);
     } else {
+        memset(gWifi.awdlHwPeers, 0, sizeof(gWifi.awdlHwPeers));
         gWifi.pendScan.pending = false;
         gWifi.pendConn.pending = false;
         gWifi.awdlOffTxHead = gWifi.awdlOffTxTail = gWifi.awdlOffTxCount = 0u;
         gWifi.awdlDeferHead = gWifi.awdlDeferTail = gWifi.awdlDeferCount = 0u;
+        gWifi.awdlWakeMeta.resetAll();
     }
     gWifi.staState = OPD_STA_OFF;
 }
@@ -6742,7 +7433,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         gWifi.pendAwdlArg0 = arg0;
         gWifi.pendAwdlArg1 = arg1;
         __atomic_store_n(&gWifi.pendAwdlOp, op, __ATOMIC_RELEASE);
-        opd_wake_kick(&gWifiWake);
+        if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
         for (uint32_t ms = 0; ms < 1500u; ms += 10u) {
             if (__atomic_load_n(&gWifi.awdlCmdDoneSeq, __ATOMIC_ACQUIRE) != seq0) break;
             IOSleep(10);
@@ -6780,7 +7471,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         }
         opd_wifi_fault_note(WF_FAULT, WF_NONE); // manual injection, no ring sample
         __atomic_store_n(&gRingFault, true, __ATOMIC_RELEASE);
-        opd_wake_kick(&gWifiWake);
+        if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
         sm8845_usbcon_printf("[wifi] fault injected; WPSS recovery queued on worker thread\r\n");
         return true;
     }
@@ -6788,7 +7479,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         if (strcmp(subcmd, "ps on") == 0) {
             __atomic_store_n(&gWifi.staPsAutoEnable, true, __ATOMIC_RELEASE);
             __atomic_store_n(&gWifi.pendStaPsOp, 2u, __ATOMIC_RELEASE);
-            opd_wake_kick(&gWifiWake);
+            if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
             for (uint32_t ms = 0u; ms < 120u && __atomic_load_n(&gWifi.pendStaPsOp, __ATOMIC_ACQUIRE) != 0u; ms += 4u) {
                 IOSleep(4);
             }
@@ -6797,7 +7488,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         } else if (strcmp(subcmd, "ps off") == 0) {
             __atomic_store_n(&gWifi.staPsAutoEnable, false, __ATOMIC_RELEASE);
             __atomic_store_n(&gWifi.pendStaPsOp, 1u, __ATOMIC_RELEASE);
-            opd_wake_kick(&gWifiWake);
+            if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
             for (uint32_t ms = 0u; ms < 120u && __atomic_load_n(&gWifi.pendStaPsOp, __ATOMIC_ACQUIRE) != 0u; ms += 4u) {
                 IOSleep(4);
             }
@@ -6858,10 +7549,16 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
     if (!subcmd || !subcmd[0]) return;
     sm8845_usbcon_printf("\r\n[wifi] cmd: '%s'\r\n", subcmd);
 
+    if (strcmp(subcmd, "sleep") == 0 || strcmp(subcmd, "wake") == 0) {   // the same path as a system sleep, without one
+        opd2515_wifi_net_sleep(subcmd[0] == 's' ? 1 : 0);
+        sm8845_usbcon_printf("[wifi] processor: want=%s now=%s sleeps=%u wakeFails=%u blocked=%u\r\n", gSocWantAsleep ? "asleep" : "awake",
+                             socAsleep() ? "asleep" : "awake", gSocSleeps, gSocWakeFails, gSocBlocked);
+        return;
+    }
     if (strcmp(subcmd, "ce dump") == 0) { wifiDumpCeRegs("manual"); return; }
     if (strcmp(subcmd, "dp dump") == 0) { wifiDumpDpRegs("manual"); return; }
     if (strcmp(subcmd, "status") == 0) {
-        sm8845_usbcon_printf("[wifi] state=%u ce=%u htc=%u wmi=%u dp=%u htt=%u aps=%u mgmt=%u(drop=%u/%u/%u/%u,offCh=%u) ssid='%.*s' freq=%u bw=%u he=%u akm=%u pmf=%u igtk=%u rssi=%d aid=%u tx=%llu/%llu(r0=%u,re=%u) rx=%llu eapol=%u/%u saq=%u entEarlyDrop=%u entTxRej=%u\r\n",
+        sm8845_usbcon_printf("[wifi] state=%u ce=%u htc=%u wmi=%u dp=%u htt=%u aps=%u mgmt=%u(drop=%u/%u/%u/%u,offCh=%u) ssid='%.*s' freq=%u bw=%u he=%u akm=%u pmf=%u igtk=%u rssi=%d aid=%u tx=%llu/%llu(r0=%u,re=%u) rx=%llu eapol=%u/%u saq=%u entEarlyDrop=%u entTxRej=%u eapolForeign=%u\r\n",
                              gWifi.staState, gWifi.ceReady ? 1u : 0u, gWifi.htcReady ? 1u : 0u,
                              gWifi.wmiReady ? 1u : 0u, gWifi.dpReady ? 1u : 0u, gWifi.httVerOk ? 1u : 0u,
                              gWifi.numAps, gWifi.mgmtRxCount,
@@ -6875,7 +7572,8 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
                              gWifi.txRelHist[0],
                              static_cast<uint32_t>(gWifi.dpTxComp) - gWifi.txRelHist[0],
                              (unsigned long long)gWifi.dpRxOk, gWifi.eapolRxCount, gWifi.eapolTxCount,
-                             gWifi.rxSaQueryCount, gWifi.enterpriseEarlyKeyDrops, gWifi.enterpriseEapolTxReject);
+                             gWifi.rxSaQueryCount, gWifi.enterpriseEarlyKeyDrops, gWifi.enterpriseEapolTxReject,
+                             gWifi.eapolFrom.foreign);
         wifiDumpEventStats();
         static char sDiagBuf[512];
         opd2515_wifi_format_diag(sDiagBuf, sizeof(sDiagBuf));
@@ -6934,6 +7632,7 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
         IOLockLock(gWifi.lock);
         memset(&gWifi.pendScan, 0, sizeof(gWifi.pendScan));
         gWifi.pendScan.passive = passive;
+        gWifi.pendScan.wildcard = true;
         if (oneFreq) {
             gWifi.pendScan.freqs[0] = oneFreq;
             gWifi.pendScan.numFreqs = 1u;
@@ -6944,7 +7643,7 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
             gWifi.pendScan.numFreqs = 3u;
         }
         gWifi.pendScan.pending = true;
-        opd_wake_kick(&gWifiWake);
+        if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
         IOLockUnlock(gWifi.lock);
         for (uint32_t ms = 0; ms < 6000u; ms += 20u) {
             if (__atomic_load_n(&gWifi.scanDoneSeq, __ATOMIC_ACQUIRE) != prevSeq) break;
@@ -7010,7 +7709,7 @@ extern "C" int opd2515_wifi_awdl_configure(int enable, uint32_t oper_mode, const
     }
     gWifi.pendAwdlCfg = true;
     IOLockUnlock(gWifi.lock);
-    opd_wake_kick(&gWifiWake);
+    if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
     return 0;
 }
 
@@ -7081,7 +7780,7 @@ extern "C" void opd2515_wifi_awdl_sleep_quiesce_hw(void) {
     if (!gWifi.awdlEnabled && !gWifi.awdlVdevUp) return;
     uint32_t seq0 = __atomic_load_n(&gWifi.awdlCmdDoneSeq, __ATOMIC_ACQUIRE);
     __atomic_store_n(&gWifi.pendAwdlSleep, true, __ATOMIC_RELEASE);
-    opd_wake_kick(&gWifiWake);
+    if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
     for (uint32_t ms = 0; ms < 40u; ms += 2u) {
         if (__atomic_load_n(&gWifi.awdlCmdDoneSeq, __ATOMIC_ACQUIRE) != seq0) break;
         IOSleep(2);
@@ -7107,7 +7806,7 @@ extern "C" int opd2515_wifi_awdl_tx_action(const uint8_t *dst_mac, uint32_t freq
         }
     }
     IOLockUnlock(gWifi.lock);
-    opd_wake_kick(&gWifiWake);
+    if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
     return rc;
 }
 
@@ -7143,7 +7842,7 @@ extern "C" void opd2515_wifi_awdl_ensure_peer_hw(const uint8_t mac[6]) {
         }
     }
     IOLockUnlock(gWifi.lock);
-    opd_wake_kick(&gWifiWake);
+    if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
 }
 
 extern "C" void opd2515_wifi_awdl_set_mac(const uint8_t mac[6]) {
@@ -7153,12 +7852,15 @@ extern "C" void opd2515_wifi_awdl_set_mac(const uint8_t mac[6]) {
     memcpy(gWifi.pendAwdlMac, mac, 6u);
     gWifi.pendAwdlMacChange = true;
     IOLockUnlock(gWifi.lock);
-    opd_wake_kick(&gWifiWake);
+    if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
 }
 
 extern "C" int opd2515_wifi_awdl_tx_eth(const uint8_t *eth, size_t len) {
     if (!eth || len < 14u || len > 1514u) return -EINVAL;
-    if (!gWifi.awdlVdevUp) return -ENETDOWN;
+    if (!gWifi.awdlVdevUp) {
+        gWifi.awdlTxDropNotUp++;
+        return -ENETDOWN;
+    }
     uint8_t *raw = static_cast<uint8_t *>(IOMallocData(1600u));
     if (!raw) return -ENOMEM;
     uint32_t rawLen = opd2515_awdl::encapEthToAwdlRaw80211(
@@ -7172,11 +7874,50 @@ extern "C" int opd2515_wifi_awdl_tx_eth(const uint8_t *eth, size_t len) {
     int rc = 0;
     const bool crossChan = (gWifi.staState >= OPD_STA_AUTH && gWifi.connFreqMhz != 0u &&
                             gWifi.connFreqMhz != gWifi.awdlFreqMhz);
-    const bool useOffchan = awdlSelectDataTxOffchan(gWifi.awdlDataTxMode, crossChan);
+    const bool isMulticast = (eth[0] & 1u) != 0u;
+    const uint64_t txNowMs = wifiNowMs();
+    const uint8_t curCh = opd2515_awdl::freqMhzToChan(gWifi.awdlFreqMhz);
+    bool hasHwPeer = false;
+    bool peerSparse = false;
+    bool hasPendingWake = false;
+    if (!isMulticast) {
+        wifiEnsureLocks();
+        IOLockLock(gWifi.lock);
+        hasHwPeer = wifiHasAwdlHwPeerLocked(eth);
+        peerSparse = gWifi.awdl.isPeerSparseOnChan(eth, curCh);
+        hasPendingWake = gWifi.awdlWakeMeta.hasPendingForPeer(eth);
+        IOLockUnlock(gWifi.lock);
+        if (!hasHwPeer) {
+            opd2515_wifi_awdl_ensure_peer_hw(eth);
+        }
+    }
+    // Preserve strict intra-peer FIFO across sparse->dense promotion: while earlier wake frames
+    // for this peer are still draining from awdlWakeQ, route subsequent frames behind them until
+    // awdlWakeQ empties for this peer rather than overtaking on the TCL path.
+    const bool useAwWakeQ = (!isMulticast && hasHwPeer && gWifi.awdlDataTxMode == 0u &&
+                             ((crossChan && peerSparse) || hasPendingWake));
+    const bool useOffchan = useAwWakeQ ||
+                            awdlSelectDataTxOffchan(gWifi.awdlDataTxMode, crossChan, isMulticast,
+                                                    hasHwPeer, peerSparse);
     if (useOffchan) {
         wifiEnsureLocks();
         IOLockLock(gWifi.lock);
-        if (gWifi.awdlOffTxCount < WifiCtrlState::kAwdlOffTxQSize) {
+        if (!gWifi.awdlVdevUp) {
+            gWifi.awdlTxDropNotUp++;
+            rc = -ENETDOWN;
+        } else if (useAwWakeQ) {
+            // Dedicated strict-FIFO, HoL-free-across-peers AW-aligned cold-peer wake queue.
+            const int slot = gWifi.awdlWakeMeta.pushSlot(eth, txNowMs);
+            if (slot >= 0) {
+                auto &q = gWifi.awdlWakeQ[static_cast<uint32_t>(slot)];
+                q.len = static_cast<uint16_t>(rawLen);
+                memcpy(q.frame, raw, rawLen);
+                gWifi.awdlWakeEnq++;
+            } else {
+                gWifi.awdlWakeDropFull++;
+                rc = -ENOBUFS;
+            }
+        } else if (gWifi.awdlOffTxCount < WifiCtrlState::kAwdlOffTxQSize) {
             auto &q = gWifi.pendAwdlOffTx[gWifi.awdlOffTxTail];
             q.len = static_cast<uint16_t>(rawLen);
             memcpy(q.frame, raw, rawLen);
@@ -7189,24 +7930,28 @@ extern "C" int opd2515_wifi_awdl_tx_eth(const uint8_t *eth, size_t len) {
         }
         IOLockUnlock(gWifi.lock);
     } else {
-        // Strict-FIFO AW-slot-aware unicast pacing: if target peer is away on another channel OR older
-        // deferred frames are still draining, enqueue in strict FIFO order (never overtake or blast off-channel!).
+        // Strict-FIFO AW-slot-aware unicast pacing: consult target peer's own AW sync phase under gWifi.lock
+        // (never holding gWifi.lock across wifiTxAwdlRawTcl). If peer is away on another channel OR older
+        // deferred frames are still draining, enqueue in strict FIFO order.
         bool defer = false;
-        if ((eth[0] & 1u) == 0u && gWifi.awdl.hasMasterSyncPhase) {
+        if (!isMulticast) {
             uint64_t cntvct = 0u;
             __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
-            uint64_t nowTsf = gWifi.awdl.clock.calibrated ? gWifi.awdl.clock.nowTsfUs(cntvct) : (wifiNowMs() * 1000ULL);
-            uint8_t curCh = opd2515_awdl::freqMhzToChan(gWifi.awdlFreqMhz);
-            bool onChan = gWifi.awdl.isPeerOnChanNow(eth, nowTsf, curCh);
-            if (!onChan || gWifi.awdlDeferCount > 0u) {
-                wifiEnsureLocks();
-                IOLockLock(gWifi.lock);
+            wifiEnsureLocks();
+            IOLockLock(gWifi.lock);
+            if (!gWifi.awdlVdevUp) {
+                gWifi.awdlTxDropNotUp++;
+                defer = true;
+                rc = -ENETDOWN;
+            } else {
+                uint64_t nowTsf = gWifi.awdl.clock.calibrated ? gWifi.awdl.clock.nowTsfUs(cntvct) : (txNowMs * 1000ULL);
+                bool onChan = gWifi.awdl.isPeerOnChanNow(eth, nowTsf, curCh);
                 if (!onChan || gWifi.awdlDeferCount > 0u) {
                     if (gWifi.awdlDeferCount < WifiCtrlState::kAwdlDeferQSize) {
                         auto &q = gWifi.awdlDeferQ[gWifi.awdlDeferTail];
                         memcpy(q.dst, eth, 6u);
                         q.len = static_cast<uint16_t>(rawLen);
-                        q.enqMs = wifiNowMs();
+                        q.enqMs = txNowMs;
                         memcpy(q.frame, raw, rawLen);
                         gWifi.awdlDeferTail = (gWifi.awdlDeferTail + 1u) & (WifiCtrlState::kAwdlDeferQSize - 1u);
                         gWifi.awdlDeferCount++;
@@ -7218,16 +7963,22 @@ extern "C" int opd2515_wifi_awdl_tx_eth(const uint8_t *eth, size_t len) {
                         rc = -ENOBUFS;
                     }
                 }
-                IOLockUnlock(gWifi.lock);
             }
+            IOLockUnlock(gWifi.lock);
         }
         if (!defer) {
-            int txErr = wifiTxAwdlRawTcl(raw, rawLen);
-            rc = txErr ? -txErr : 0;
+            if (!gWifi.awdlVdevUp) {
+                gWifi.awdlTxDropNotUp++;
+                rc = -ENETDOWN;
+            } else {
+                int txErr = wifiTxAwdlRawTcl(raw, rawLen);
+                rc = txErr ? -txErr : 0;
+            }
         }
     }
-    if (rc == 0) gWifi.awdlLastDataMs = wifiNowMs();
-    opd_wake_kick(&gWifiWake);
+    if (rc == 0) __atomic_store_n(&gWifi.awdlLastDataMs, wifiNowMs(), __ATOMIC_RELAXED);
+    if (opd_quiet(OPD_QUIET_WIFI)) opd_wake_kick(&gWifiWake);
     IOFreeData(raw, 1600u);
     return rc;
 }
+#endif // OPD2515_WIFI_QUEUE_HOST_TEST

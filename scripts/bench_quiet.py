@@ -21,7 +21,7 @@ STEPS = (("base", 0), ("wifi", 1), ("bt", 8), ("audio", 4), ("frpc", 32),
 WINDOW_S = 15
 
 
-def parse_quiet(text: str) -> dict:
+def parse_quiet(text: str, *, allow_inactive: bool = False) -> dict:
     groups = {}
     sources = {}
     for name, body in re.findall(r"\[pm\][ \t]+(\w+)[ \t]+([^\r\n]+)", text):
@@ -45,7 +45,11 @@ def parse_quiet(text: str) -> dict:
                 raise ValueError(f"Incomplete counters: {name} {body}")
             sources[name] = fields
     header = re.search(r"\[pm\]\s+quiet mask=(0x[\da-fA-F]+) window=(\d+)ms idle_exits=(\d+)/s", text)
-    if not header or len(groups) != 3 or not {"usbcon", "wstick"} <= sources.keys():
+    if not {"usbcon", "wstick"} <= sources.keys():
+        raise ValueError("Incomplete pm quiet reply")
+    if allow_inactive and re.search(r"\[pm\]\s+quiet mask=0x0 idle gaps inactive\b", text):
+        return dict(mask=0, sources=sources)
+    if not header or len(groups) != 3:
         raise ValueError("Incomplete pm quiet reply")
     return dict(mask=int(header[1], 16), window_ms=int(header[2]), idle_exits_per_s=int(header[3]),
                 groups=groups, sources=sources)
@@ -58,8 +62,8 @@ def sweep(pad: PadUI, meta: dict, folder: Path) -> None:
             print(f"> {cmd}\n{text.strip()}", file=log)
         return text
 
-    def read_quiet() -> dict:
-        return parse_quiet(query("pm quiet", r"\[pm\]\s+wstick .*retries=\d+"))
+    def read_quiet(*, allow_inactive: bool = False) -> dict:
+        return parse_quiet(query("pm quiet", r"\[pm\]\s+wstick .*retries=\d+"), allow_inactive=allow_inactive)
 
     def health() -> dict:
         snap = parse_sys_snap(query("sys snap", r"smmu_err=\d+"))
@@ -73,7 +77,7 @@ def sweep(pad: PadUI, meta: dict, folder: Path) -> None:
     match = compare_build_identity(live, meta, expect_boot="ramdisk")
     if not match["match"]:
         raise RuntimeError("; ".join(match["reasons"]))
-    if read_quiet()["mask"] != 0:
+    if read_quiet(allow_inactive=True)["mask"] != 0:
         raise RuntimeError("Start with pm quiet off")
     before = health()
     mask = 0

@@ -34,7 +34,8 @@ The following upstream components and derived works are licensed under
     follows the frame timing of its GPU driver.
 - **NativeMetal** ([UniXNU](https://github.com/UniXNU/NativeMetal), [A829 fork and per-file notices](https://github.com/Weverses/NativeMetal-A829/blob/d5107da6d98868925295a30f7659a622cb646d9b/A829.md#source-and-licence))
   - `Copyright (c) 2026, UniXNU contributors. All rights reserved.`
-  - Optional local build only. A829 additions carry MIT notices; see the source tree for individual licenses.
+  - Optional local build of Weverses/NativeMetal-A829. The compiler is BSD-2-Clause-Patent; A829 additions carry MIT notices.
+    The fork continues deanu/NativeMetal-A830. See its A830.md for Gen8 credits and individual files for Mesa header licenses.
 - **DarwinBoot** (`https://github.com/UniXNU/DarwinBoot`)
   - `Copyright (c) 2026, DarwinBoot contributors. All rights reserved.`
   - Used in: `releases/efi/DarwinBoot.efi`.
@@ -53,6 +54,10 @@ The following upstream components and derived works are licensed under
 - **UniXNU-iceland** (`https://github.com/mzakamin-hub/UniXNU-iceland`)
   - `Copyright (c) 2026, UniXNU-iceland contributors. All rights reserved.`
   - Portions adapted in: `board/opd2515/package/{Opd2515AgxAccelerator.cpp,Opd2515AudioDevice.cpp,Opd2515AudioVolume.h,OriginalUsbXhciABI.h}`.
+- **onepluspad-2pro-macos** (`https://github.com/yzddmr6/onepluspad-2pro-macos`)
+  - `Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.`
+  - `drivers/soc/power/PowerSource.cpp` there is adapted from UniXNU-xiaomipad8pro `Sm8750Battery.cpp`: `Copyright (c) 2026 Leo Zhang.`
+  - Portions adapted in: `board/opd2515/package/Opd2515Battery.cpp` (battery pack and bank objects).
 - **TianoCore EDK2** (`https://github.com/tianocore/edk2`)
   - `Copyright (c) 2019, TianoCore and contributors. All rights reserved.`
   - Used to build `releases/efi/UniXNU.efi` and `releases/efi/DarwinBoot.efi`.

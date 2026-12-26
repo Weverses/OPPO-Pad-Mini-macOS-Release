@@ -26,6 +26,8 @@
 #include "Opd2515FrameGovernor.h"
 #include "Opd2515FrameWatch.h"
 #include "Opd2515Quiet.h"
+#include "Opd2515PowerProto.h"
+#include "Opd2515GpuJobs.h"
 
 using namespace opd2515_gen8;
 
@@ -45,12 +47,15 @@ void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int  opd2515_qmp_send(const char *msg);
 uint8_t opd2515_thermal_get_pressure(void);
-void    opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassiveDeciC,
+bool    opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassiveDeciC,
                                        int32_t *outCoolDeciC, const uint32_t **outCapTable);
 uint32_t opd2515_thermal_get_profile_gen(void);
 uint32_t opd2515_thermal_get_profile(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
 extern "C" int opd2515_buttons_is_screen_off(void);
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
+extern "C" void opd2515_gpu_quiet_over(void);
+extern "C" int reboot_kernel(int howto, char *message);   // bsd/kern/kern_shutdown.c: files written, volumes unmounted, then the restart
 extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_fast_swap_abs;
 extern volatile uint32_t opd2515_ui_swap_boost;
@@ -76,7 +81,11 @@ void     opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx);
 void     opd2515_gpu_arm_display_watch(uint32_t r0Target, uint32_t r1Target, uint32_t globalTarget, bool useSurface);
 void     opd2515_gpu_disarm_display_watch(void);
 void     opd2515_gpu_display_latch(uint64_t us, uint32_t hz);
+uint32_t opd2515_optional_epoch(void);
+bool     opd2515_gpu_optional_active(void);
+void     opd2515_gpu_optional_reset(void);
 void     opd2515_agx_usbcon_dump(void);
+void     opd2515_agx_cpulock(int on);
 void     opd2515_agx_set_rt_nc(uint32_t on);
 uint32_t opd2515_agx_get_rt_nc(void);
 void     opd2515_agx_surfsync(int on);
@@ -367,8 +376,13 @@ bool waitBits(vm_offset_t addr, uint32_t mask, uint32_t want, uint32_t us) {
 
 inline bool cxOn() { return (rdCc(kCxGdsHwCtrl) & kGdscPowerOn) != 0; }
 inline bool clkRuns(uint32_t cbcr) { return (rdCc(cbcr) & kCbcrOff) == 0; }
-inline bool gmuReadable() { return cxOn() && clkRuns(kCbcrAhb) && clkRuns(kCbcrCxGmu) && clkRuns(kCbcrHubCxInt); }
-inline bool smmuReadable() { return cxOn() && clkRuns(kCbcrSmmuVote); }
+// While the GPU is off for a system sleep only the thread that switches it may touch its registers; everybody else sees it as off.
+volatile uint32_t gParkWant = 0u;   // 1 = go down and stay down
+volatile uint32_t gParkState = 0u;   // 0 runs, 1 going down, 2 off, 3 coming up, 4 did not come up
+thread_t gParkThread = nullptr;
+inline bool parkedForMe() { return __atomic_load_n(&gParkState, __ATOMIC_ACQUIRE) != 0u && current_thread() != gParkThread; }
+inline bool gmuReadable() { return !parkedForMe() && cxOn() && clkRuns(kCbcrAhb) && clkRuns(kCbcrCxGmu) && clkRuns(kCbcrHubCxInt); }
+inline bool smmuReadable() { return !parkedForMe() && cxOn() && clkRuns(kCbcrSmmuVote); }
 
 // ---- Snapshot & Register Diff ----
 struct SurveyReg {
@@ -653,6 +667,11 @@ constexpr GpuOpp kAlorGpuOpps[] = {
     {1225, 448, 18671875, 0x88295ffdu },
 };
 
+// The owner's limits (s6 tune gpu.max, gpu.min): no step above gCapMhz (0 = none), gMinMhz while there is work. There is no step above the stock
+// table's end: the rail has no more voltage (cmd-db: gfx.lvl ends at 448), and the chip divides a faster clock (measured: 1226 MHz gives half
+// the speed, 1240 MHz a 64th).
+volatile uint32_t gCapMhz = 0u, gMinMhz = 0u;
+
 struct GmuOpp { uint32_t mhz, level; };
 constexpr GmuOpp kAlorGmuOpps[] = {
     {475,  56},
@@ -704,6 +723,7 @@ uint64_t gDcvsLastAbs       = 0ULL;
 uint32_t gDcvsLastFence     = 0u;
 uint32_t gDcvsThermCnt      = 0u;
 uint32_t gDcvsProfileGen    = 0u;
+bool gDcvsResuming = false; // worker only, across a hardware park or restart
 // Wave 3B T1.3: CX-domain GBIF/GBIF_PWR counters & decoupled BW-DCVS (E3-verified -768.9 mW mean / -731.0 mW med on gpu_bw_30s)
 volatile uint32_t gGpuBwDcvsOn       = 1u;
 volatile uint32_t gGpuBwGxFloorOpp   = 10u; // 826 MHz (stock Android gpu_bw_30s freq)
@@ -1218,7 +1238,7 @@ void smmuContextOff() {
 int32_t scmCall(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t *answer) {
     if (gScmLock) IOLockLock(gScmLock);
     uint64_t session = 0, f = fn, ai = arginfo, xa = a, xb = b, xc = c, xd = d;
-    int waits = 0;
+    int waits = 0, busy = 0;
     int32_t ret = -1;
     // TrustZone returns INTERRUPTED for every normal-world interrupt that arrives during the call, so the
     // number of resumes follows the interrupt load, not the health of the call.
@@ -1267,6 +1287,19 @@ int32_t scmCall(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t 
             ai = 1;
             xa = x2 & 0xffffffffULL;
             xb = xc = xd = 0;
+            session = 0;
+            continue;
+        }
+        // The secure world works for somebody else (the remote processors have their own lock). At the start of the system it never did.
+        if (static_cast<int64_t>(x0) == -12 && busy < 40 && __atomic_load_n(&gParkState, __ATOMIC_ACQUIRE) != 0u) {
+            ++busy;
+            IOSleep(25);
+            f = fn;
+            ai = arginfo;
+            xa = a;
+            xb = b;
+            xc = c;
+            xd = d;
             session = 0;
             continue;
         }
@@ -1607,6 +1640,8 @@ bool hfiReceive(unsigned q, uint32_t seq, uint32_t *error, uint32_t *outM2 = nul
     return answered;
 }
 
+bool gHfiNoThreads = false;   // the system falls asleep: one core, interrupts off, nothing may wait
+
 bool hfiSend(const char *what, uint32_t id, uint32_t *msg, uint32_t words, uint32_t *outM2 = nullptr, uint32_t *outM3 = nullptr) {
     volatile HfiQueueHeader *h = hfiQ(0);
     volatile uint32_t *data = hfiData(0);
@@ -1632,7 +1667,7 @@ bool hfiSend(const char *what, uint32_t id, uint32_t *msg, uint32_t words, uint3
     W_G(GMU_HOST2GMU_INTR_SET, 1);
 
     for (int i = 0; i < 1050 && !answered; ++i) {
-        if (i < 50 && gHfiQuiet) IODelay(20);
+        if (gHfiNoThreads || (i < 50 && gHfiQuiet)) IODelay(20);
         else IOSleep(1);
         const bool irq = (rdG(GMU_GMU2HOST_INTR_INFO) & 1u) != 0u;
         if (irq) W_G(GMU_GMU2HOST_INTR_CLR, 1);
@@ -1737,17 +1772,13 @@ static bool sendHfiAcdInit() {
     return true;
 }
 
-static bool gpuIsUiActive(uint64_t nowAbs) {
+static bool gpuIsUiActive(uint64_t nowAbs, bool *swapOnly = nullptr) {
+    if (swapOnly) *swapOnly = false;
     if (opd2515_buttons_is_screen_off()) return false;
     const uint64_t fastSwapAbs = __atomic_load_n(&opd2515_ui_fast_swap_abs, __ATOMIC_ACQUIRE);
     const uint64_t touchAbs    = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
     const uint64_t hidAbs      = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
     uint64_t uiNs = 0ULL;
-    if (fastSwapAbs != 0ULL && nowAbs > fastSwapAbs) {
-        absolutetime_to_nanoseconds(nowAbs - fastSwapAbs, &uiNs);
-        if (uiNs < 50ULL * NSEC_PER_MSEC &&
-            __atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u) return true;
-    }
     if (touchAbs != 0ULL && nowAbs > touchAbs) {
         absolutetime_to_nanoseconds(nowAbs - touchAbs, &uiNs);
         if (uiNs < 200ULL * NSEC_PER_MSEC) return true;
@@ -1756,10 +1787,21 @@ static bool gpuIsUiActive(uint64_t nowAbs) {
         absolutetime_to_nanoseconds(nowAbs - hidAbs, &uiNs);
         if (uiNs < 200ULL * NSEC_PER_MSEC) return true;
     }
+    if (fastSwapAbs != 0ULL && nowAbs > fastSwapAbs) {
+        absolutetime_to_nanoseconds(nowAbs - fastSwapAbs, &uiNs);
+        if (uiNs < 50ULL * NSEC_PER_MSEC &&
+            __atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u && opd2515_power_gpu_ready()) {
+            if (swapOnly) *swapOnly = true;
+            return true;
+        }
+    }
     return false;
 }
 
 #include "Opd2515GpuDemand.inc"
+
+extern "C" int opd2515_power_saver_on(void);   // Opd2515ThermalPower.cpp
+static volatile uint32_t gGpuMemPref = 0u;   // s6 tune gpu.mem
 
 static uint32_t gpuDefaultBwIdxForOpp(uint32_t opp) {
     uint32_t bwIdx = 0u;
@@ -1769,13 +1811,48 @@ static uint32_t gpuDefaultBwIdxForOpp(uint32_t opp) {
             if (gBwKbps[i] > gGpuKbps[opp]) { bwIdx = i; break; }
         }
     }
-    return bwIdx;
+    return opd2515_power::gpuBwPreferred(bwIdx, gGpuMemPref, opd2515_power_saver_on() != 0);
+}
+
+// DCVS publishes the minimum of its thermal and memory ceilings each tick.
+// A mode, user cap or sensor can change between that tick and an HFI vote.
+static uint32_t gpuBoundedOpp(uint32_t want, bool floors) {
+    using namespace opd2515_power;
+    const uint32_t current = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
+    uint32_t limit = __atomic_load_n(&gDemandGpu.cap, __ATOMIC_ACQUIRE);
+    if (!limit || limit >= gNumGpu) return 1u;
+    uint8_t pressure = 0;
+    int32_t passive = 0;
+    const uint32_t *caps = nullptr;
+    opd2515_thermal_get_gpu_policy(&pressure, &passive, nullptr, &caps);
+    const uint32_t shell = caps ? caps[pressure < 3u ? pressure : 3u] : 0u;
+    const uint32_t user = gCapMhz;
+    const uint32_t cap = !user || (shell && shell < user) ? shell : user;
+    if (cap && gGpuMhz[limit] > cap) limit = gpuOppAtMost(gGpuMhz, gNumGpu, cap);
+    if (floors && pressure < 2u && gpuIsUiActive(mach_absolute_time()) && want < gDcvs.uiFloorOpp)
+        want = gDcvs.uiFloorOpp;
+    if (floors && !pressure && gMinMhz) {
+        const uint32_t floor = gpuOppForMhz(gGpuMhz, gNumGpu - 1, gMinMhz);
+        if (want < floor) want = floor;
+    }
+    const int32_t temp = opd2515_thermal_get_gpu_deci();
+    if (temp >= kGpuFloorTripDeciC) return 1u; // even between DCVS ticks
+    const bool fresh = opd2515_power_gpu_ready() && sensorReading(temp) &&
+                       (!floors || (temp < passive && !opd2515_buttons_is_screen_off()));
+    return wakeLevel(want, current, limit, fresh);
 }
 
 __attribute__((noinline))
-bool gpuVoteOppBw(uint32_t opp, uint32_t bwIdx, uint32_t measuredAbMbps, bool quiet, bool minBw = false) {
-    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) || !gHfi || opp < 1u || opp >= gNumGpu) return false;
-    if (gHfiLock) IOLockLock(gHfiLock);
+bool gpuVoteOppBwLocked(uint32_t opp, uint32_t bwIdx, uint32_t measuredAbMbps, bool quiet, bool minBw, bool swapOnly = false) {
+    if (parkedForMe() || !__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) || !gHfi || opp < 1u || opp >= gNumGpu) return false;
+    if (!minBw && (swapOnly || opd2515_gpu_optional_active())) {
+        const uint32_t bounded = gpuBoundedOpp(opp, false);
+        if (bounded != opp || swapOnly) {
+            opp = bounded;
+            const uint32_t base = gpuDefaultBwIdxForOpp(opp);
+            if (bwIdx < base) bwIdx = base;
+        }
+    }
     const uint32_t effBwIdx = minBw ? 0u : ((bwIdx < gNumBw) ? bwIdx : (gNumBw > 0u ? gNumBw - 1u : 0u));
     const bool abq = (__atomic_load_n(&gGpuAbqOn, __ATOMIC_ACQUIRE) != 0u);
     const uint32_t maxIb = (gNumBw > 1u) ? gBwKbps[gNumBw - 1u] : opd2515_power::kAdrenoGen8MaxDdrIbKbps;
@@ -1786,7 +1863,7 @@ bool gpuVoteOppBw(uint32_t opp, uint32_t bwIdx, uint32_t measuredAbMbps, bool qu
     const bool ok = hfiSend("GX_BW_PERF_VOTE", 30, vote, 4);
     gHfiQuiet = false;
     if (ok) {
-        if (opp != __atomic_load_n(&gCurGpuOpp, __ATOMIC_RELAXED))
+        if (framesOn() && opp != __atomic_load_n(&gCurGpuOpp, __ATOMIC_RELAXED))
             gDemandGpu.frames.changed(gpuTimeNs());
         __atomic_store_n(&gCurGpuOpp, opp, __ATOMIC_RELEASE);
         __atomic_store_n(&gCurGpuMhz, gGpuMhz[opp], __ATOMIC_RELEASE);
@@ -1795,6 +1872,13 @@ bool gpuVoteOppBw(uint32_t opp, uint32_t bwIdx, uint32_t measuredAbMbps, bool qu
         __atomic_store_n(&gLastGpuVotedAb, minBw ? 0u : measuredAbMbps, __ATOMIC_RELEASE);
         __atomic_store_n(&gGpuMinbwActive, minBw ? 1u : 0u, __ATOMIC_RELEASE);
     }
+    return ok;
+}
+
+bool gpuVoteOppBw(uint32_t opp, uint32_t bwIdx, uint32_t measuredAbMbps, bool quiet, bool minBw = false) {
+    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) || !gHfi || opp < 1u || opp >= gNumGpu) return false;
+    if (gHfiLock) IOLockLock(gHfiLock);
+    const bool ok = gpuVoteOppBwLocked(opp, bwIdx, measuredAbMbps, quiet, minBw);
     if (gHfiLock) IOLockUnlock(gHfiLock);
     return ok;
 }
@@ -1846,7 +1930,8 @@ void gpuDcvsEnable() {
     gWlogQuiet = prevQ;
     uint32_t cur = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
     if (cur < 1u || cur >= gNumGpu) cur = gFixedGpuOpp;
-    gDcvs.init(cur, gNumGpu - 1u, gFixedGpuOpp);
+    gDcvs.resume(cur, gNumGpu - 1u, gFixedGpuOpp, gDcvsResuming);
+    gDcvsResuming = false;
     gBwDcvs.init();
     gpuGbifReadCounters(gGbifLast);
     gDcvsLastBusyTicks = gpuReadBusyTicks();
@@ -1861,7 +1946,7 @@ void gpuDcvsEnable() {
 }
 
 __attribute__((noinline))
-void gpuDcvsDisable(const char *why) {
+void gpuDcvsDisable(const char *why, bool resuming = false) {
     if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) == 0u) return;
     __atomic_store_n(&gGpuDcvsOn, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGpuBusyPct, 0u, __ATOMIC_RELEASE);
@@ -1876,9 +1961,22 @@ void gpuDcvsDisable(const char *why) {
         W_G(GPU_GMU_AO_GPU_CX_BUSY_MASK, gDcvsSaved[0]);
         gWlogQuiet = prevQ;
     }
-    const bool ok = gpuVoteOpp(gFixedGpuOpp, true);
+    gDcvsResuming = resuming && opd2515_power_options_active();
+    const uint32_t restore = gDcvs.parkOpp(gFixedGpuOpp, gDcvsResuming);
+    const bool ok = gpuVoteOpp(restore, true);
     sm8845_usbcon_printf("\r\n[gpu] dcvs OFF (%s): restored opp=%u(%uMHz) ok=%u changes=%u\r\n",
-                         why ? why : "cmd", gFixedGpuOpp, gGpuMhz[gFixedGpuOpp], ok ? 1u : 0u, gDcvs.changes);
+                         why ? why : "cmd", restore, gGpuMhz[restore], ok ? 1u : 0u, gDcvs.changes);
+}
+
+// Idle for 200 ms already, cool, and nothing happens on the screen either: four steps of the shared grid. 0 = the usual 16 ms.
+__attribute__((noinline))
+uint32_t gpuQuietMs() {
+    if (gDcvs.idleMs < 200ULL) return 0u;
+    uint8_t press = 0u;
+    int32_t passiveDeci = 1050, coolDeci = 1000;
+    const uint32_t *capTable = nullptr;
+    opd2515_thermal_get_gpu_policy(&press, &passiveDeci, &coolDeci, &capTable);
+    return opd2515_power::gpuMayPause(opd2515_thermal_get_gpu_deci(), coolDeci) ? opd2515_quiet_delay_ms(4u) : 0u;
 }
 
 __attribute__((noinline))
@@ -1901,26 +1999,30 @@ void gpuDcvsTick() {
 
     uint64_t nowNs = 0ULL;
     absolutetime_to_nanoseconds(nowAbs, &nowNs);
-    const bool uiActive = gpuIsUiActive(nowAbs);
+    bool swapOnly = false;
+    bool uiActive = gpuIsUiActive(nowAbs, &swapOnly);
 
     const uint32_t profGen = opd2515_thermal_get_profile_gen();
     uint8_t press = 0u;
     int32_t passiveDeci = 1050, coolDeci = 1000;
     const uint32_t *capTable = nullptr;
-    opd2515_thermal_get_gpu_policy(&press, &passiveDeci, &coolDeci, &capTable);
+    const bool blind = opd2515_thermal_get_gpu_policy(&press, &passiveDeci, &coolDeci, &capTable);
     const bool profSwitched = opd2515_power::gpuDcvsSyncProfileGen(gDcvs, gDcvsProfileGen, profGen);
 
-    const bool board = opd2515_thermal_get_profile() == opd2515_power::kThermalProfileBoard;
+    const bool board = !(opd2515_optional_epoch() & 1u) &&
+                       opd2515_thermal_get_profile() == opd2515_power::kThermalProfileBoard && passiveDeci == 1050;
     const auto experiments = opd2515_power_experiments();
     const bool frames = (experiments & opd2515_power::Frames) != 0;
-    const bool safe = opd2515_power_gpu_ready();
+    const bool optional = opd2515_gpu_optional_active();
+    const bool safe = optional && opd2515_power_gpu_ready();
     const bool checkTherm = board || profSwitched || (++gDcvsThermCnt >= 6u);
     if (checkTherm) gDcvsThermCnt = 0u;
     const int32_t gpuDeci = checkTherm ? opd2515_thermal_get_gpu_deci() : opd2515_power::kTsensInvalidDeciC;
 
     if (profSwitched) gDemandGpu.cooling = {};
-    if (board) gDcvs.thermalCapOpp = 1 + gDemandGpu.cooling.step(gpuDeci, safe, nowNs / 1000000,
-                                                               gDcvs.maxOpp - 1, true);
+    // Board supplies an extra ceiling, never a replacement for the GPU's hard
+    // floor or its one-level-per-second recovery after losing the sensors.
+    if (board && blind) gDcvs.thermalCapOpp = 1u;
     const uint32_t prevOpp = gDcvs.curOpp;
     const uint32_t prevBwIdx = __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE);
     const bool prevMinBw = (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u);
@@ -1949,16 +2051,30 @@ void gpuDcvsTick() {
     const uint32_t bwFloor = __atomic_load_n(&gGpuBwGxFloorOpp, __ATOMIC_ACQUIRE);
     const uint32_t maxBwIdx = (gNumBw > 0u) ? (gNumBw - 1u) : 0u;
 
+    // A diagnostic read may revoke a swap hint while HFI is busy. Resolve it
+    // under the vote lock before either governor consumes it, so a revoked
+    // hint leaves ordinary utilization, bandwidth and touch/HID demand intact.
+    const bool locked = swapOnly;
+    if (locked) {
+        IOLockLock(gHfiLock);
+        uiActive = gpuIsUiActive(mach_absolute_time(), &swapOnly);
+    }
     uint32_t bwGxCapOpp = gDcvs.maxOpp, bwIdx = gpuDefaultBwIdxForOpp(prevOpp), bwAbMbps = 0u;
     opd2515_power::gpuBwDcvsStep(
         gBwDcvs, gpuDefaultBwIdxForOpp(prevOpp), maxBwIdx, gDcvs.maxOpp,
         preBusyPct, bwMbps, waitPct, curAb, uiActive, false, bwDcvsOn, bwFloor,
         bwGxCapOpp, bwIdx, bwAbMbps);
 
+    if (const uint32_t cap = gCapMhz; cap != 0u) {
+        const uint32_t o = opd2515_power::gpuOppAtMost(gGpuMhz, gNumGpu, cap);
+        if (bwGxCapOpp == 0u || o < bwGxCapOpp) bwGxCapOpp = o;
+    }
+
     const uint32_t utilPct = uiActive ? 50u : __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE);
-    uint32_t limit = gDcvs.maxOpp;
+    uint32_t limit = board ? 1u + gDemandGpu.cooling.step(gpuDeci, safe, nowNs / 1000000,
+                                                        gDcvs.maxOpp - 1u, true) : gDcvs.maxOpp;
     if (bwGxCapOpp && bwGxCapOpp < limit) limit = bwGxCapOpp;
-    if ((board || experiments) && !safe) {
+    if (optional && !safe) {
         const auto current = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
         if (current && current < limit) limit = current;
         if (prevOpp < limit) limit = prevOpp;
@@ -1976,10 +2092,10 @@ void gpuDcvsTick() {
         }
     }
     const uint32_t nextOpp = opd2515_power::gpuDcvsStep(
-        gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm && !board && (!experiments || safe || gpuDeci >= passiveDeci), press,
-        nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, limit, request);
+        gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm && (!optional || safe || gpuDeci >= passiveDeci), press,
+        nowNs / 1000000ULL, utilPct, board ? opd2515_power::kGpuFloorTripDeciC : passiveDeci, coolDeci, capTable, limit, gMinMhz, request);
     if (limit > gDcvs.thermalCapOpp) limit = gDcvs.thermalCapOpp;
-    if (press && capTable) {
+    if (capTable) {
         const auto cap = capTable[press < 3 ? press : 3];
         while (limit > 1 && cap && gGpuMhz[limit] > cap) --limit;
     }
@@ -2005,12 +2121,19 @@ void gpuDcvsTick() {
     const uint32_t abDiff = (effAb >= lastAb) ? (effAb - lastAb) : (lastAb - effAb);
     const bool bwChanged = bwDcvsOn && !effMinBw && ((effBwIdx != prevBwIdx) || (abqOn && abDiff >= 2000u));
 
-    const bool drifted = (board || experiments) && fenceMoved && !effMinBw && nextOpp != __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
+    const bool drifted = optional && !effMinBw && nextOpp != __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
+    bool voted = true;
     if (nextOpp != prevOpp || (effMinBw != prevMinBw) || bwChanged || drifted) {
-        if (!gpuVoteOppBw(nextOpp, effBwIdx, effAb, true, effMinBw) && nextOpp != prevOpp) {
-            __atomic_store_n(&gGpuDcvsWant, 0u, __ATOMIC_RELEASE);
-            gpuDcvsDisable("HFI vote failed");
-        }
+        // A swap vote gets its OPP-dependent bus floor after the final clamp.
+        if (swapOnly && !effMinBw) effBwIdx = bwDcvsOn ? bwIdx : 0u;
+        voted = locked ? gpuVoteOppBwLocked(nextOpp, effBwIdx, effAb, true, effMinBw, swapOnly)
+                       : gpuVoteOppBw(nextOpp, effBwIdx, effAb, true, effMinBw);
+        if (voted && swapOnly) gDcvs.curOpp = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
+    }
+    if (locked) IOLockUnlock(gHfiLock);
+    if (!voted && nextOpp != prevOpp) {
+        __atomic_store_n(&gGpuDcvsWant, 0u, __ATOMIC_RELEASE);
+        gpuDcvsDisable("HFI vote failed");
     }
 }
 
@@ -2470,13 +2593,37 @@ struct GpuSpace {
     IOBufferMemoryDescriptor *l3Descs[kL3Slots];
     uint64_t *l3Va[kL3Slots];
     uint64_t l3Pa[kL3Slots];
+    opd2515_gpu_jobs::Strikes strikes;    // how often its jobs hung the GPU
+    bool compositor;
+    int pid;
+    char name[20];
 };
 
 IOLock *gSubmitLock = nullptr;
+volatile uint32_t gParkWaiters = 0u;   // threads that want the GPU while it is off for a sleep
+event_t parkEvent() { return const_cast<uint32_t *>(&gParkWaiters); }
+void submitLock() {
+    __atomic_fetch_add(&gParkWaiters, 1u, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&gParkState, __ATOMIC_ACQUIRE) != 0u) thread_wakeup(parkEvent());
+    IOLockLock(gSubmitLock);
+    __atomic_fetch_sub(&gParkWaiters, 1u, __ATOMIC_ACQ_REL);
+}
+// For whoever goes on to the GPU's registers: it may have gone off while this thread waited, and not come back (gParkState 4). A read of a
+// block without power never ends, and the orderly restart would not come. False: the lock is not held, and nothing may be touched.
+bool submitLockAwake() {
+    submitLock();
+    if (__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) && gmuReadable()) return true;
+    IOLockUnlock(gSubmitLock);
+    return false;
+}
 IOLock *gSpaceLock = nullptr;
 GpuSpace *gSpaces = nullptr;
 volatile bool gApertureOk = false;
 uint32_t gCurSpace = kSpaceKernel;
+// What is on the ring, and what is to run again after a hang (Opd2515GpuJobs.h). Both under gSubmitLock.
+opd2515_gpu_jobs::Journal *gJobs = nullptr;
+opd2515_gpu_jobs::Plan gPlan = {};
+volatile uint32_t gHangRefused = 0;    // submissions of programs that hung the GPU too often
 volatile uint32_t gRestartLost = 0;
 volatile uint32_t gRestartDone = 0;
 volatile SharedStatLine *gStatLine = nullptr;
@@ -2516,7 +2663,10 @@ OpdPark gGpuPark = {};
 volatile uint32_t gGpuParked = 0u;
 
 static bool gpuCalm() {
-    if (!opd_quiet(OPD_QUIET_GPU) || !gFenceView || !gmuReadable()) return false;
+    if (!opd_quiet(OPD_QUIET_GPU) || !gFenceView || !gmuReadable() || gParkWant) return false;
+    int32_t cool = 0;
+    opd2515_thermal_get_gpu_policy(nullptr, nullptr, &cool, nullptr);
+    if (!opd2515_power::gpuMayPause(opd2515_thermal_get_gpu_deci(), cool)) return false;
     if (__atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE) == 0u || __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) == 0u || __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&gGpuIfpcFast, __ATOMIC_ACQUIRE) == 0u || gCoreOob) {
@@ -2538,7 +2688,7 @@ static void gpuParkedWait(uint32_t ms) {
     __atomic_store_n(&gGpuParked, 1u, __ATOMIC_SEQ_CST);
     assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, ms, NSEC_PER_MSEC);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&gDemandGpu.prepare, __ATOMIC_ACQUIRE) || !gpuCalm() || __atomic_load_n(&gGpuParked, __ATOMIC_ACQUIRE) == 0u) { // a submission was faster
+    if (__atomic_load_n(&gParkWant, __ATOMIC_ACQUIRE) || __atomic_load_n(&gDemandGpu.prepare, __ATOMIC_ACQUIRE) || !gpuCalm() || __atomic_load_n(&gGpuParked, __ATOMIC_ACQUIRE) == 0u) { // a submission was faster
         (void)clear_wait(current_thread(), THREAD_AWAKENED);
     } else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
         opd2515_quiet_count[6].timeouts++;
@@ -2578,6 +2728,31 @@ static void deadlineNotify() {
     thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
 }
 
+// Only the worker resets its private estimator and hardware-counter baselines.
+// If a submission holds FrameWatch, discard this tick and retry before consuming it.
+static bool gpuResetEpoch() {
+    static opd2515_power::FrameEpoch seen;
+    const uint32_t epoch = opd2515_optional_epoch();
+    const uint32_t restarts = __atomic_load_n(&gRestartDone, __ATOMIC_ACQUIRE);
+    if (!seen.changed(epoch, restarts)) return true;
+    const bool rebase = seen.sleep != epoch || opd2515_power_options_active();
+    if (!seen.reset(gDemandGpu.frames, gDemandGpu.clock, epoch, restarts)) return false;
+    gDemandGpu.cooling.forgetTrend();
+    gDemandGpu.enabled = gDemandGpu.paused = false;
+    gGpuPark = {};
+    gWork.stampNs = 0;
+    if (!rebase) return true; // ordinary restart already initialized the upstream counters
+    gIfpcIdleSinceNs = 0;
+    const uint32_t actual = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
+    if (actual && actual < gNumGpu) gDcvs.curOpp = actual;
+    gDcvs.idleMs = gDcvs.fullRunMs = 0;
+    gDcvs.holdTicks = gDcvs.downStreak = 0;
+    gDcvsLastFence = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+    gBwDcvs.init();
+    gpuDcvsRebase();
+    return true;
+}
+
 static void deadlineWait(uint32_t us, uint32_t generation) {
     assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, us, 1000u);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -2589,7 +2764,7 @@ static void deadlineWait(uint32_t us, uint32_t generation) {
 }
 
 static bool deadlinePending(uint32_t target) {
-    return __atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
+    return !gParkWant && !gParkState && opd2515_power_gpu_ready() && __atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
            __atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE) &&
            __atomic_load_n(&gDisplayWatch.armed, __ATOMIC_ACQUIRE) &&
            __atomic_load_n(&gDisplayWatch.target, __ATOMIC_ACQUIRE) == target &&
@@ -2600,7 +2775,7 @@ __attribute__((noinline))
 static void deadlineSleep(uint32_t waitMs) {
     using namespace opd2515_power;
     const uint64_t tick = deadlineNowUs() + waitMs * 1000u;
-    while (__atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
+    while (!(opd2515_optional_epoch() & 1u) && !gParkWant && __atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
            __atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE)) {
         const uint32_t gen = __atomic_load_n(&gDeadline.generation, __ATOMIC_ACQUIRE);
         const uint64_t due = __atomic_load_n(&gDeadline.dueUs, __ATOMIC_ACQUIRE);
@@ -2619,8 +2794,8 @@ static void deadlineSleep(uint32_t waitMs) {
                 const uint32_t base = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
                 const uint32_t bw = __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE);
                 const uint32_t ab = __atomic_load_n(&gLastGpuVotedAb, __ATOMIC_ACQUIRE);
-                const uint32_t opp = deadlineOpp(due, deadlineNowUs(), base, gDcvs.thermalCapOpp,
-                    gBwDcvs.gxCapOpp, !deadlinePending(target), opd2515_thermal_get_pressure() != 0);
+                const uint32_t opp = gpuBoundedOpp(deadlineOpp(due, deadlineNowUs(), base, gDcvs.thermalCapOpp,
+                    gBwDcvs.gxCapOpp, !deadlinePending(target), opd2515_thermal_get_pressure() != 0), true);
                 if (opp <= base || opp >= gNumGpu || !gmuReadable() || opd2515_buttons_is_screen_off() ||
                     __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE)) continue;
                 const uint32_t floor = gpuDefaultBwIdxForOpp(opp);
@@ -2636,12 +2811,12 @@ static void deadlineSleep(uint32_t waitMs) {
                         // Do not overwrite an intervening manual vote or a reset.
                         if (__atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE) == opp &&
                             __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE) == bus) {
-                            if (gpuVoteOppBw(base, bw, ab, true)) {
+                            const uint32_t back = gpuBoundedOpp(base, true);
+                            if (gpuVoteOppBw(back, bw, ab, true)) {
                                 __atomic_fetch_add(&gDeadline.restored, 1u, __ATOMIC_RELAXED);
                             } else {
                                 __atomic_fetch_add(&gDeadline.failed, 1u, __ATOMIC_RELAXED);
                                 __atomic_store_n(&gDeadline.enabled, 0u, __ATOMIC_RELEASE);
-                                __atomic_store_n(&gGpuDcvsWant, 0u, __ATOMIC_RELEASE);
                             }
                         }
                     } else {
@@ -2952,20 +3127,12 @@ static uint32_t restoreOpp() {
     if (saved < 1) saved = 1;
     if (saved >= gNumGpu) saved = gFixedGpuOpp;
     const auto flags = opd2515_power_experiments();
-    // Without the DCVS nobody would raise it again, and its cap below is not kept.
-    if (!__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) ||
-        (!flags && opd2515_thermal_get_profile() != opd2515_power::kThermalProfileBoard)) return saved;
+    if (!opd2515_gpu_optional_active()) return saved;
     if (flags & opd2515_power::Frames) {
         const auto resume = opd2515_power::gpuOppForMhz(gGpuMhz, gNumGpu - 1, 700);
         if (saved < resume) saved = resume;
     }
-    const auto cap = __atomic_load_n(&gDemandGpu.cap, __ATOMIC_ACQUIRE);
-    int32_t passive = 0;
-    opd2515_thermal_get_gpu_policy(nullptr, &passive, nullptr, nullptr);
-    const auto temp = opd2515_thermal_get_gpu_deci();
-    return opd2515_power::wakeLevel(saved, __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE), cap,
-        opd2515_power_gpu_ready() && temp > opd2515_power::kTsensInvalidDeciC && temp < passive &&
-        !opd2515_thermal_get_pressure() && !opd2515_buttons_is_screen_off());
+    return gpuBoundedOpp(saved, true);
 }
 
 static void prepareWorker() {
@@ -2973,10 +3140,10 @@ static void prepareWorker() {
         !(opd2515_power_experiments() & opd2515_power::Wake) || !gSubmitLock ||
         !opd2515_power_gpu_ready() || opd2515_buttons_is_screen_off()) return;
     IOLockLock(gSubmitLock);
-    if (gGpuMinbwActive && gGpuIfpcOn && gGpuIfpcFast && gGpuDcvsOn && gGpuDcvsWant) {
+    if (!gParkWant && !gParkState && opd2515_power_gpu_ready() && gGpuMinbwActive && gGpuIfpcOn && gGpuIfpcFast && gGpuDcvsOn && gGpuDcvsWant) {
         const auto opp = restoreOpp();
         if (gpuVoteOpp(opp, true)) {
-            gDcvs.curOpp = opp;
+            gDcvs.curOpp = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
             gDcvs.idleMs = 0;
             gDcvs.downStreak = 0;
             gIfpcIdleSinceNs = 0;
@@ -3000,7 +3167,7 @@ bool coreEnsureOobLocked() {
             if (opd2515_power_experiments() & opd2515_power::Wake)
                 __atomic_fetch_add(&gDemandGpu.fallback, 1u, __ATOMIC_RELAXED);
             if (gpuVoteOpp(opp, true, false)) {
-                gDcvs.curOpp = opp;
+                gDcvs.curOpp = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
                 gDcvs.idleMs = 0ULL;
                 gDcvs.downStreak = 0u;
             }
@@ -3101,7 +3268,10 @@ void gpuIfpcTick() {
         __atomic_store_n(&gGpuIfpcOn, 1u, __ATOMIC_RELEASE);
         const bool fast = (__atomic_load_n(&gGpuIfpcFast, __ATOMIC_ACQUIRE) != 0u);
         if (fast) {
-            IOLockLock(gSubmitLock);
+            if (!submitLockAwake()) {
+                __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
+                return;
+            }
             if (gCoreOob) {
                 const bool prevQ = gWlogQuiet;
                 gWlogQuiet = true;
@@ -3114,13 +3284,14 @@ void gpuIfpcTick() {
         }
         sm8845_usbcon_printf("\r\n[gpu] ifpc ON (mode=%s)\r\n", fast ? "fast-autonomous-0.3ms" : "legacy-120ms");
     } else if (!want && isOn) {
-        IOLockLock(gSubmitLock);
+        if (!submitLockAwake()) return;
         (void)coreEnsureOobLocked();
+        const bool gx = (rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u;
         IOLockUnlock(gSubmitLock);
         __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
         sm8845_usbcon_printf("\r\n[gpu] ifpc OFF (collapses=%u wakeups=%u fast_wakes=%u retries=%u fb=%u win=%u%% cum=%u%% gx=%u)\r\n",
                              gIfpcCollapses, gIfpcWakeups, gIfpcFastWakeups, gIfpcFenceRetries, gIfpcFenceFallback,
-                             gIfpcPct, gIfpcCumPct, ((rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) ? 1u : 0u);
+                             gIfpcPct, gIfpcCumPct, gx ? 1u : 0u);
         return;
     }
     if (!__atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE)) return;
@@ -3136,7 +3307,7 @@ void gpuIfpcTick() {
         // Stock-KGSL autonomous per-frame IFPC: ensure OOB_GPU_CLEAR stays released so GMU
         // collapses GX 0.3ms after every frame; after 80ms full idle drop to OPP 1 + MINBW.
         if (gCoreOob) {
-            IOLockLock(gSubmitLock);
+            if (!submitLockAwake()) return;
             if (gCoreOob) {
                 const bool prevQ = gWlogQuiet;
                 gWlogQuiet = true;
@@ -3154,7 +3325,7 @@ void gpuIfpcTick() {
             if (gIfpcIdleSinceNs == 0ULL) gIfpcIdleSinceNs = nowNs;
             if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) == 0u &&
                 (nowNs - gIfpcIdleSinceNs) >= 80ULL * NSEC_PER_MSEC) {
-                IOLockLock(gSubmitLock);
+                if (!submitLockAwake()) return;
                 const uint32_t iss2 = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
                 const uint32_t ret2 = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
                 if (iss2 == ret2 && (rdG(GPU_GMU_AO_GPU_CX_BUSY_STATUS) & kCxBusyGpu) == 0u &&
@@ -3175,7 +3346,7 @@ void gpuIfpcTick() {
         } else {
             if (gIfpcIdleSinceNs == 0ULL) gIfpcIdleSinceNs = nowNs;
             if (gCoreOob && (nowNs - gIfpcIdleSinceNs) >= 120ULL * NSEC_PER_MSEC) {
-                IOLockLock(gSubmitLock);
+                if (!submitLockAwake()) return;
                 const uint32_t iss2 = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
                 const uint32_t ret2 = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
                 const uint32_t rptr2 = gFenceView ? (gFenceView[0] & (kRingWords - 1u)) : gRingAt;
@@ -3197,6 +3368,7 @@ void gpuIfpcTick() {
         }
     }
 
+    if (!gmuReadable()) return;
     const bool gxOn = ((rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u);
     const uint64_t tot = __atomic_add_fetch(&gIfpcSamples, 1ULL, __ATOMIC_RELAXED);
     const uint64_t off = gxOn ? __atomic_load_n(&gIfpcOffSamples, __ATOMIC_RELAXED)
@@ -3310,6 +3482,7 @@ bool cb0TlbSync() {
 }
 
 bool cb0TlbInvAsid(uint32_t asid) {
+    if (!smmuReadable()) return true;   // off: nothing cached, and gpuUnpark() clears every space
     wr32(gSmmu + smmuCb(0) + kCbTlbiasid, asid);
     ++gWriteCount;
     return cb0TlbSync();
@@ -3648,8 +3821,13 @@ bool zapLoad() {
 
     uint64_t answer = ~0ULL;
     // QCOM_SCM_PAS_INIT_IMAGE (svc 2 cmd 1, arginfo = 2 | (2<<6): arg0=VAL, arg1=RW_PTR)
-    int32_t r = scmCall((1ULL << 30) | (2ULL << 24) | (2ULL << 8) | 1ULL,
-                        2ULL | (2ULL << 6), kPasGpu, metaPa, 0, 0, &answer);
+    int32_t r = -1;
+    const uint32_t most = __atomic_load_n(&gParkState, __ATOMIC_ACQUIRE) != 0u ? 3u : 1u;   // while everything else wakes as well
+    for (uint32_t tries = 0; tries < most && (r != 0 || answer != 0); ++tries) {
+        if (tries != 0u) IOSleep(50);
+        r = scmCall((1ULL << 30) | (2ULL << 24) | (2ULL << 8) | 1ULL,
+                    2ULL | (2ULL << 6), kPasGpu, metaPa, 0, 0, &answer);
+    }
     IOLog("OPD2515-GPU: zap TZ PAS_INIT_IMAGE(13, pa=0x%llx, %u B) ret=%d ans=0x%llx\n",
           (unsigned long long)metaPa, metaSize, r, (unsigned long long)answer);
     if (r != 0 || answer != 0) {
@@ -3879,7 +4057,7 @@ bool perProcessSmmuSelfTest() {
 }
 
 __attribute__((noinline))
-bool coreUp(unsigned level) {
+bool coreUp(unsigned level, bool again = false) {
     const uint8_t *sqeImg = reinterpret_cast<const uint8_t *>(reinterpret_cast<uintptr_t>(opd2515_sqe_fw_image));
     if (opd2515_sqe_fw_size < 8 || (opd2515_sqe_fw_size - 4) > kSqeSize) {
         IOLog("OPD2515-GPU: gen80900_sqe.fw invalid size %llu\n", (unsigned long long)opd2515_sqe_fw_size);
@@ -3891,9 +4069,9 @@ bool coreUp(unsigned level) {
     memcpy(reinterpret_cast<void *>(gCoreSqe.va), sqeImg + 4, opd2515_sqe_fw_size - 4);
     toMemory(gCoreSqe.va, kSqeSize);
 
-    gFenceView = reinterpret_cast<volatile uint32_t *>(ml_io_map_unmappable(gCoreScratch.pa0, kScratchSize, VM_WIMG_WCOMB));
+    if (!gFenceView) gFenceView = reinterpret_cast<volatile uint32_t *>(ml_io_map_unmappable(gCoreScratch.pa0, kScratchSize, VM_WIMG_WCOMB));
     if (!gFenceView) return false;
-    gRingView = reinterpret_cast<volatile uint32_t *>(ml_io_map_unmappable(gCoreRing.pa0, kRingSize, VM_WIMG_WCOMB));
+    if (!gRingView) gRingView = reinterpret_cast<volatile uint32_t *>(ml_io_map_unmappable(gCoreRing.pa0, kRingSize, VM_WIMG_WCOMB));
     if (!gRingView) return false;
 
     if (!coreOobGet()) return false;
@@ -3936,6 +4114,23 @@ bool coreUp(unsigned level) {
         (void)coreHwClockGating();
         coreIrqOn();
         coreFillPwrupList();
+    }
+
+    if (again) {   // after a sleep: the fence goes on counting where it was
+        // After a hang the first number is the lost job's: those behind it come back with their own ones when they have run again.
+        const uint32_t f = gPlan.again ? gPlan.hung : __atomic_add_fetch(&gLastFence, 1u, __ATOMIC_ACQ_REL);
+        if (gPlan.again) {
+            gFenceView[kFenceOff / 4u] = f - 1u;
+            settle();
+        }
+        ringPkt7(kCpEventWrite7, 4);
+        ringPush(kEvCacheClean | kEv7WriteEnabled);
+        ringPush(kScratchIova + kFenceOff);
+        ringPush(0u);
+        ringPush(f);
+        if (!ringRun("fence after a sleep")) return false;
+        for (int i = 0; i < 100 && gFenceView[kFenceOff / 4u] != f; ++i) IOSleep(1);
+        return gFenceView[kFenceOff / 4u] == f;
     }
 
     // First fence: CP_NOP + CP_MEM_WRITE + CP_EVENT_WRITE7
@@ -4026,14 +4221,17 @@ void coreDown() {
         W_G(GBIF_HALT, 0);
         W_G(CP_SQE_CNTL, 0);
     }
-    if (__atomic_exchange_n(&gGpuLlccOn, 0u, __ATOMIC_ACQ_REL) != 0u) {
+    // Not for a sleep: a second after the GPU's cache slices were deactivated the audio processor hung for good (found with a pause after every
+    // step of the switching off). They stay active, and llccConfigAndActivate() leaves an active slice as it is.
+    const bool sleeping = __atomic_load_n(&gParkState, __ATOMIC_ACQUIRE) != 0u;
+    if (!sleeping && __atomic_exchange_n(&gGpuLlccOn, 0u, __ATOMIC_ACQ_REL) != 0u) {
         if (gGpu && gmuReadable()) {
             W_G(GBIF_SCACHE_CNTL0, 0u);
             W_G(GBIF_SCACHE_CNTL1, 0u);
         }
         llccDeactivate(opd2515_power::kAlorLlccGpuScid);
     }
-    if (__atomic_exchange_n(&gGpuHtwLlccOn, 0u, __ATOMIC_ACQ_REL) != 0u) {
+    if (!sleeping && __atomic_exchange_n(&gGpuHtwLlccOn, 0u, __ATOMIC_ACQ_REL) != 0u) {
         llccDeactivate(opd2515_power::kAlorLlccGpuHtwScid);
     }
     // NEVER deactivate CPUSS SCID=1 while CPUs are live (matches stock llcc-qcom.ko qcom_llcc_remove).
@@ -4048,6 +4246,7 @@ void coreDown() {
         W_G(GMU_HOST2GMU_INTR_SET, kOobGpuClear);
     }
     gCoreOob = false;
+    if (__atomic_load_n(&gParkState, __ATOMIC_ACQUIRE) != 0u) return;   // the views stay: others read the fence at any time
     if (gRingView) {
         ml_io_unmap(reinterpret_cast<vm_offset_t>(gRingView), kRingSize);
         gRingView = nullptr;
@@ -4056,6 +4255,302 @@ void coreDown() {
         ml_io_unmap(reinterpret_cast<vm_offset_t>(gFenceView), kScratchSize);
         gFenceView = nullptr;
     }
+}
+
+// ---- Off for a system sleep ----
+// An idle GMU keeps its power controller awake, and with it the SoC's supplies (the firmware's monitor lists GPU next to the CPUs). The service
+// thread takes the GPU down before a deep sleep and brings it back for the first frame after it; who wants to submit meanwhile waits in gSubmitLock.
+int gParkRc = 1;
+uint32_t gParkRuns = 0u, gParkFails = 0u, gParkMs[2] = {0u, 0u};
+uint32_t gParkSeen[3] = {0u, 0u, 0u};   // after going down: power controller, CX switch, GX switch
+
+uint32_t msSince(uint64_t t0) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    return static_cast<uint32_t>(ns / NSEC_PER_MSEC);
+}
+
+// ---- A program's job on the ring ----
+// Full A8XX Turnip submission form: BR/BV sync, per-process TTBR0 switch, IFPC markers,
+// CCU depth/color invalidate, BV fence + BR wait_timestamp, main EV7_IRQ fence.
+void ringJobBegin(uint32_t space, uint64_t tables, uint32_t asid) {
+    ringPkt7(kCpThreadControl, 1);
+    ringPush(kThreadSync | kThreadBr);
+    if (space != gCurSpace) {
+        ringTableSwitch(tables, asid);
+        gCurSpace = space;
+    }
+    ringPkt7(kCpThreadControl, 1);
+    ringPush(kThreadBoth);
+    ringPkt7(kCpSetMarker, 1);
+    ringPush(0x101u);  // IFPC off
+}
+
+void ringJobIb(uint64_t ib, uint32_t dwords) {
+    ringPkt7(kCpIndirectBuffer, 3);
+    ringPush(static_cast<uint32_t>(ib));
+    ringPush(static_cast<uint32_t>(ib >> 32));
+    ringPush(dwords & 0xfffffu);
+}
+
+void ringJobEnd(uint32_t f) {
+    ringPkt7(kCpThreadControl, 1);
+    ringPush(kThreadBr);
+    ringPkt7(kCpEventWrite7, 1);
+    ringPush(kEvCcuInvalidateDepth);
+    ringPkt7(kCpEventWrite7, 1);
+    ringPush(kEvCcuInvalidateColor);
+    ringPkt7(kCpThreadControl, 1);
+    ringPush(kThreadBv);
+    ringPkt7(kCpEventWrite7, 4);
+    ringPush(kEvCacheClean | kEv7WriteEnabled);
+    ringPush(kScratchIova + kBvFenceOff);
+    ringPush(0);
+    ringPush(f);
+    ringPkt7(kCpThreadControl, 1);
+    ringPush(kThreadBr);
+    ringPkt7(kCpWaitTimestamp, 4);
+    ringPush(0);
+    ringPush(kScratchIova + kBvFenceOff);
+    ringPush(0);
+    ringPush(f);
+    ringPkt7(kCpEventWrite7, 4);
+    ringPush(kEvCacheClean | kEv7WriteEnabled | kEv7Irq);
+    ringPush(kScratchIova + kFenceOff);
+    ringPush(0);
+    ringPush(f);
+    ringPkt7(kCpThreadControl, 1);
+    ringPush(kThreadBoth);
+    ringPkt7(kCpSetMarker, 1);
+    ringPush(0x100u);  // IFPC on
+}
+
+void parkDown() {   // everything off, in the order of the bring-up tests
+    coreDown();
+    if (gmuReadable()) {
+        (void)gmuShutdownClean();
+        gParkSeen[0] = rdRscc(GPU_RSCC_RSC_STATUS0_DRV0);
+        gParkSeen[2] = rdG(GMU_PWR_CLK_STATUS);
+        gxCheck();
+    }
+    if (gHfi) {
+        ml_io_unmap(reinterpret_cast<vm_offset_t>(gHfi), kHfiSize);
+        gHfi = nullptr;
+    }
+    coreSmmuOff();
+    smmuContextOff();
+    powerBack();
+    gParkSeen[1] = rdCc(kCxGdsHwCtrl);
+}
+
+// From here on nobody else uses the registers. A vote of another thread (console) is finished first; later ones see the state.
+void parkBegin() {
+    gParkThread = current_thread();
+    if (gHfiLock) IOLockLock(gHfiLock);
+    __atomic_store_n(&gParkState, 1u, __ATOMIC_SEQ_CST);
+    if (gHfiLock) IOLockUnlock(gHfiLock);
+}
+
+// Keeps gSubmitLock when it succeeds.
+void gpuPark() {
+    const uint64_t t0 = mach_absolute_time();
+    IOLockLock(gSubmitLock);
+    for (int i = 0; i < 40 && gFenceView[kFenceOff / 4u] != __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE); ++i) IOSleep(5);
+    if (gFenceView[kFenceOff / 4u] != __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE)) {
+        gParkRc = -16;
+        __atomic_store_n(&gParkWant, 0u, __ATOMIC_RELEASE);
+        IOLockUnlock(gSubmitLock);
+        return;
+    }
+    gpuDcvsDisable("sleep", true);
+    __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
+    IOLockLock(gSpaceLock);
+    parkBegin();
+    IOSleep(3);   // whoever had just checked the clocks is done with its registers now
+    parkDown();
+    if (__atomic_load_n(&gGpuAcdQmpOk, __ATOMIC_ACQUIRE) != 0u) (void)sendAopAcdQmp(false);
+    __atomic_store_n(&gParkState, 2u, __ATOMIC_SEQ_CST);
+    IOLockUnlock(gSpaceLock);
+    gParkRuns++;
+    gParkMs[0] = msSince(t0);
+    gParkRc = 0;
+}
+
+void gpuHandOverAgain();
+GpuSpace *spaceGetLocked(uint32_t id);
+
+void gpuUnpark() {
+    const uint64_t t0 = mach_absolute_time();
+    IOLockLock(gSpaceLock);
+    __atomic_store_n(&gParkState, 3u, __ATOMIC_SEQ_CST);
+    bool ok = false;
+    for (uint32_t i = 0; i < 6u && !ok; ++i) {
+        if (i) { gParkFails++; parkDown(); IOSleep(i < 3u ? 20u : 500u); }   // 3 quick tries, then with a pause for the supplies to fall
+        if (__atomic_load_n(&gGpuAcdReq, __ATOMIC_ACQUIRE) != 0u)
+            __atomic_store_n(&gGpuAcdQmpOk, sendAopAcdQmp(true) ? 1u : 0u, __ATOMIC_RELEASE);
+        uint32_t start = gDcvs.parkOpp(gFixedGpuOpp, gDcvsResuming);
+        if (opd2515_gpu_optional_active()) start = gpuBoundedOpp(start, false);
+        ok = powerUp() && smmuContextOn() && gmuUp(start) && coreUp(5u, true);
+    }
+    gCurSpace = kSpaceKernel;
+    __atomic_store_n(&gGpuMinbwActive, 0u, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; ok && i < kMaxSpaces; ++i)
+        if (gSpaces[i].used) (void)cb0TlbInvAsid(gSpaces[i].asid);
+    __atomic_store_n(&gParkState, ok ? 0u : 4u, __ATOMIC_SEQ_CST);
+    if (!ok) __atomic_store_n(&gApiUp, false, __ATOMIC_RELEASE);
+    IOLockUnlock(gSpaceLock);
+    if (ok) {
+        gpuHandOverAgain();
+    } else {   // whoever waits for a job goes on, or the restart would wait for them
+        const uint32_t all = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+        gFenceView[kBvFenceOff / 4u] = all;
+        gFenceView[kFenceOff / 4u] = all;
+        settle();
+    }
+    gPlan.again = false;
+    IOLockUnlock(gSubmitLock);
+    if (!ok) {
+        thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
+        checkDisplayWatchRetired();
+    }
+    gParkMs[1] = msSince(t0);
+    if (!ok) gParkRc = -5;
+    sm8845_usbcon_printf("\r\n[gpu] back after a sleep: ok=%u in %u ms (tries again %u)\r\n", ok ? 1u : 0u, gParkMs[1], gParkFails);
+    if (ok) return;
+    // No picture until a restart, and tearing the service down under its users would be worse: files are written, then the tablet restarts.
+    IOLog("opd2515 gpu: it did not come back, restarting\n");
+    IOSleep(5000);
+    static char why[] = "GPU lost";
+    (void)reboot_kernel(0, why);
+    for (;;) IOSleep(60000);
+}
+
+// ---- A job that never ends ----
+// Only with the boot argument opd-gpu-restart=1, as KeyStoreProbe.cpp has it, or after `gpu hang 1`. Without it the picture stands still until the next restart.
+// The GPU is switched off and on as for a sleep, which also resets it. The job it stood in is given up, with the others of its program;
+// those of all other programs run again (Opd2515GpuJobs.h). Where that does not work, every job that was queued counts as done (a picture
+// or two may show garbage). The answer to GetStatus says "a restart came back".
+constexpr uint32_t kHangMs = 6000u;
+volatile uint32_t gHangMs = 0u;         // so long without any progress; 0 = off: a hang is only reported, as before
+volatile uint32_t gHangWant = 0u;       // console: 1 = queue a job that never ends
+volatile uint32_t gHangReplay = 1u;     // 0 = everything counts as done, as before
+uint32_t gHangSeen = 0u, gHangLostJobs = 0u, gHangLastMs = 0u, gHangRepeated = 0u, gHangBegan = 0u;
+opd2515_gpu_jobs::Watch gHangWatch = {};
+
+bool gpuStuck() {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return opd2515_gpu_jobs::stuck(gHangWatch, __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE), gFenceView[kFenceOff / 4u], gFenceView[0],
+                                   ns / NSEC_PER_MSEC, gHangMs);
+}
+
+// gSubmitLock and gSpaceLock held, the GPU stands still: who has to go, and who runs again.
+__attribute__((noinline))
+void gpuPlanRestart(uint32_t retired, uint32_t issued) {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    gPlan = opd2515_gpu_jobs::plan(gHangReplay != 0u ? gJobs : nullptr, retired, issued, gHangBegan, kRingWords - 64u);
+    gHangBegan = opd2515_gpu_jobs::began(gPlan);
+    gHangLostJobs += gPlan.lost;
+    gHangRepeated += gPlan.repeated;
+    GpuSpace *const s = spaceGetLocked(gPlan.space);
+    if (s && gPlan.again) opd2515_gpu_jobs::strike(s->strikes, ns);
+    sm8845_usbcon_printf("[gpu] stood in a job of %s[%d], its hangs in a row %u%s: %u jobs lost, %u run again%s\r\n", s ? s->name : "the driver",
+                         s ? s->pid : 0, s ? s->strikes.inARow : 0u, s && opd2515_gpu_jobs::refused(s->strikes, s->compositor) ? ", it gets no more" : "",
+                         gPlan.lost, gPlan.repeated, gPlan.again ? "" : " (all of them count as done)");
+}
+
+struct GpuReplay {
+    void job(const opd2515_gpu_jobs::Job &job, const opd2515_gpu_jobs::Journal &from) {
+        ringJobBegin(job.space, job.tables, gSpaces[job.space].asid);
+        for (uint32_t i = 0; i < job.ibs; ++i) {
+            const opd2515_gpu_jobs::Ib &ib = from.ibs[(job.first + i) & (opd2515_gpu_jobs::kIbs - 1u)];
+            ringJobIb(ib.at, ib.dwords);
+        }
+        ringJobEnd(job.fence);
+    }
+    void fence(uint32_t f) {
+        ringPkt7(kCpEventWrite7, 4);
+        ringPush(kEvCacheClean | kEv7WriteEnabled | kEv7Irq);
+        ringPush(kScratchIova + kFenceOff);
+        ringPush(0);
+        ringPush(f);
+    }
+};
+
+// gSubmitLock held, the GPU runs again and its ring is empty.
+void gpuHandOverAgain() {
+    GpuReplay ring;
+    if (!gPlan.again || gPlan.last == gPlan.hung) return;
+    if (gJobs && ringRoom(gPlan.words)) opd2515_gpu_jobs::replay(*gJobs, gPlan, ring);
+    else ring.fence(gPlan.last);    // cannot be: the plan was made for an empty ring
+    ringKick();
+}
+
+void gpuRestartStuck(uint32_t fsr) {
+    const uint64_t t0 = mach_absolute_time();
+    const uint32_t retired = gFenceView[kFenceOff / 4u];
+    IOLockLock(gSubmitLock);
+    const uint32_t issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+    if (gFenceView[kFenceOff / 4u] != retired) {   // it went on after all
+        IOLockUnlock(gSubmitLock);
+        return;
+    }
+    gHangSeen++;
+    sm8845_usbcon_printf("\r\n[gpu] STUCK (issued=%u done=%u irqs=%u fsr=0x%x curSpace=%u), restarting it\r\n",
+                         issued, retired, gIrqCount, fsr, gCurSpace);
+    if (gmuReadable() && (rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u && gCoreOob) coreDumpState("stuck");
+    gpuDcvsDisable("stuck", true);
+    __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
+    IOLockLock(gSpaceLock);
+    parkBegin();
+    IOSleep(3);
+    parkDown();
+    if (__atomic_load_n(&gGpuAcdQmpOk, __ATOMIC_ACQUIRE) != 0u) (void)sendAopAcdQmp(false);
+    // gParkState stays 1 until gpuUnpark() makes it 3: with 2 a sleep that begins now would take the GPU for off while it comes up again.
+    gpuPlanRestart(retired, issued);
+    IOLockUnlock(gSpaceLock);
+    // Up to here everything is over. With jobs to run again the GPU itself brings the lost one's number back, as its first fence; the other
+    // pipe's fence must not be ahead of them, or their last step would not wait for it.
+    gFenceView[kBvFenceOff / 4u] = gPlan.again ? gPlan.hung : issued;
+    if (!gPlan.again) gFenceView[kFenceOff / 4u] = issued;
+    settle();
+    if (opd2515_power_options_active()) opd2515_gpu_optional_reset();
+    __atomic_add_fetch(&gRestartDone, 1u, __ATOMIC_ACQ_REL);
+    gpuUnpark();                                    // hands the others' jobs over again and gives gSubmitLock back
+    statPublish();
+    thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
+    checkDisplayWatchRetired();
+    gHangLastMs = msSince(t0);
+    sm8845_usbcon_printf("[gpu] restarted in %u ms, jobs run again\r\n", gHangLastMs);
+}
+
+void gpuQueueEndless() {   // the test: waits for a number that never comes
+    if (!submitLockAwake()) return;
+    if (coreEnsureOobLocked() && ringRoom(32u)) {
+        gFenceView[kTest1Off / 4u] = 0u;
+        settle();
+        const uint32_t f = __atomic_add_fetch(&gLastFence, 1u, __ATOMIC_ACQ_REL);
+        ringPkt7(kCpWaitTimestamp, 4);
+        ringPush(0);
+        ringPush(kScratchIova + kTest1Off);
+        ringPush(0);
+        ringPush(0x7ffffff0u);
+        ringPkt7(kCpEventWrite7, 4);
+        ringPush(kEvCacheClean | kEv7WriteEnabled | kEv7Irq);
+        ringPush(kScratchIova + kFenceOff);
+        ringPush(0);
+        ringPush(f);
+        ringKick();
+    }
+    IOLockUnlock(gSubmitLock);
+}
+
+// One turn of the service thread while the GPU is off. Whoever waits gets it back at once unless a sleep is on its way.
+void parkTurn() {
+    assert_wait_timeout(parkEvent(), THREAD_UNINT, 100, NSEC_PER_MSEC);
+    (void)thread_block(THREAD_CONTINUE_NULL);
+    if (__atomic_load_n(&gParkWant, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gParkWaiters, __ATOMIC_ACQUIRE) != 0u) gpuUnpark();
 }
 
 volatile uint32_t gCcLive = 0u;
@@ -4341,6 +4836,9 @@ void runGpuProbe(void *arg, wait_result_t) {
                 gSpaceLock = IOLockAlloc();
                 gHfiLock = IOLockAlloc();
                 gSpaces = static_cast<GpuSpace *>(IOMallocZero(sizeof(GpuSpace) * kMaxSpaces));
+                gJobs = static_cast<opd2515_gpu_jobs::Journal *>(IOMallocZero(sizeof(opd2515_gpu_jobs::Journal)));   // without it: as before
+                uint32_t restart = 0u;
+                if (PE_parse_boot_argn("opd-gpu-restart", &restart, sizeof(restart)) && restart == 1u) gHangMs = kHangMs;
                 if (gSubmitLock && gSpaceLock && gHfiLock && gSpaces) {
                     gLastFence = gFenceView ? gFenceView[kFenceOff / 4u] : 32u;
                     gCurSpace = kSpaceKernel;
@@ -4361,11 +4859,30 @@ void runGpuProbe(void *arg, wait_result_t) {
                     uint32_t ipsPoll = 0;
                     uint64_t lastWatchAbs = mach_absolute_time();
                     for (;;) {
+                        if (__atomic_load_n(&gParkState, __ATOMIC_ACQUIRE) == 2u) {
+                            parkTurn();
+                            lastWatchAbs = mach_absolute_time();
+                            stallTicks = 0;
+                            gHangWatch.sinceMs = 0ULL;
+                            continue;
+                        }
+                        if (__atomic_exchange_n(&gHangWant, 0u, __ATOMIC_ACQ_REL) != 0u) gpuQueueEndless();
+                        if (gpuStuck()) {
+                            gpuRestartStuck(smmuReadable() ? rd32(gSmmu + smmuCb(0) + kCbFsr) : 0u);
+                            gHangWatch.sinceMs = 0ULL;
+                            stallTicks = 0;
+                            continue;
+                        }
+                        if (__atomic_load_n(&gParkWant, __ATOMIC_ACQUIRE) != 0u) {
+                            gpuPark();
+                            continue;
+                        }
                         const bool wantDcvs = (__atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE) != 0u);
                         const bool isDcvs   = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u);
                         if (wantDcvs && !isDcvs) gpuDcvsEnable();
                         else if (!wantDcvs && isDcvs) gpuDcvsDisable("cmd");
 
+                        if (!gpuResetEpoch()) { IOSleep(1); continue; }
                         prepareWorker();
                         const uint32_t waitMs = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u ||
                                                  __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u ||
@@ -4377,15 +4894,18 @@ void runGpuProbe(void *arg, wait_result_t) {
                                 (void)opd_park_step(&gGpuPark, 0, kGpuParkTicks);
                                 continue;
                             }
-                        } else if (__atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
+                        } else if (!(opd2515_optional_epoch() & 1u) && __atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
                             __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE)) {
                             deadlineSleep(waitMs);
                         } else {
-                            assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, waitMs, NSEC_PER_MSEC);
+                            const uint32_t quietMs = (waitMs == 16u) ? gpuQuietMs() : 0u;
+                            assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, quietMs != 0u ? quietMs : waitMs, NSEC_PER_MSEC);
                             (void)thread_block(THREAD_CONTINUE_NULL);
                         }
                         if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) break;
+                        if ((opd2515_optional_epoch() & 1u) && (gParkWant || gParkState == 2u)) continue;
 
+                        if (!gpuResetEpoch()) { IOSleep(1); continue; }
                         prepareWorker();
                         opd2515_quiet_count[6].loops++;
                         if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u) {
@@ -4527,6 +5047,47 @@ void spaceFreeResources(GpuSpace &s) {
 
 extern "C" {
 
+// The last step before a system sleep (boot core alone, interrupts off). The last frame before the screen goes off raises the GPU's vote
+// for memory bandwidth; the tick that takes it back after 80 ms never comes, and the vote alone kept the memory running all night.
+// 0 = given back, 1 = nothing to do, negative = kept. The next submission votes as usual (gGpuMinbwActive).
+int opd2515_gpu_sleep_vote(void) {
+    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) || !gHfi || !gGpu || !gmuReadable()) return 1;
+    if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u) return 1;
+    if (__atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE) != (gFenceView ? gFenceView[kFenceOff / 4u] : 0u)) return -16;
+    if (gHfiLock) {
+        if (!IOLockTryLock(gHfiLock)) return -35;
+        IOLockUnlock(gHfiLock);
+    }
+    const uint32_t cur = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gIfpcSavedOpp, cur >= 1u && cur < gNumGpu ? cur : 1u, __ATOMIC_RELEASE);
+    gHfiNoThreads = true;
+    const bool ok = gpuVoteOpp(1u, true, true);
+    gHfiNoThreads = false;
+    return ok ? 0 : -5;
+}
+
+// Thread context. on = 1: switch the GPU off and keep it off, waits up to ms for it; 0 = the next frame may have it again.
+// 0 = off (or allowed again), 1 = no GPU service, negative = it stayed on.
+int opd2515_gpu_park(int on, uint32_t ms) {
+    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) return 1;
+    __atomic_store_n(&gParkWant, on ? 1u : 0u, __ATOMIC_RELEASE);
+    if (on) thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+    else thread_wakeup(parkEvent());
+    if (!on) return 0;
+    for (uint32_t i = 0; i < ms / 5u; ++i) {
+        if (__atomic_load_n(&gParkState, __ATOMIC_ACQUIRE) == 2u) return 0;
+        if (__atomic_load_n(&gParkWant, __ATOMIC_ACQUIRE) == 0u) return gParkRc;   // refused: busy
+        IOSleep(5);
+    }
+    __atomic_store_n(&gParkWant, 0u, __ATOMIC_RELEASE);
+    return -60;
+}
+
+void opd2515_gpu_park_line(char *out, uint32_t size) {
+    snprintf(out, size, "state=%u rc=%d runs=%u retries=%u down=%ums up=%ums rsc=0x%x cx=0x%x gx=0x%x", gParkState, gParkRc, gParkRuns, gParkFails,
+             gParkMs[0], gParkMs[1], gParkSeen[0], gParkSeen[1], gParkSeen[2]);
+}
+
 bool opd2515_gpu_agx_up(void) {
     return __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) &&
            __atomic_load_n(&gApertureOk, __ATOMIC_ACQUIRE) &&
@@ -4590,11 +5151,24 @@ int opd2515_gpu_space_create(uint32_t *space) {
     return 0;
 }
 
+// Whose space it is: for the messages, and because the compositor is never locked out.
+void opd2515_gpu_space_owner(uint32_t space, const char *name, int pid, bool compositor) {
+    if (!gSpaceLock || !name) return;
+    IOLockLock(gSpaceLock);
+    if (GpuSpace *s = spaceGetLocked(space)) {
+        strlcpy(s->name, name, sizeof(s->name));
+        s->pid = pid;
+        s->compositor = compositor;
+    }
+    IOLockUnlock(gSpaceLock);
+}
+
 void opd2515_gpu_space_destroy(uint32_t space) {
     if (!gSpaceLock || !gSubmitLock || !gSpaces || space >= kMaxSpaces) return;
 
     // Ensure the GPU is no longer pointing CB0 TTBR0 at this space before freeing its L1.
-    IOLockLock(gSubmitLock);
+    submitLock();
+    if (gJobs) opd2515_gpu_jobs::quit(*gJobs, space);
     if (opd2515_gpu_agx_up() && gCurSpace == space && ringRoom(28)) {
         ringPkt7(kCpSetMarker, 1);
         ringPush(0x101u);  // IFPC off
@@ -4772,11 +5346,16 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     GpuSpace *s = spaceGetLocked(id);
     const uint64_t ttbrPa = s ? s->l1Pa : 0ULL;
     const uint32_t asid = s ? s->asid : 0u;
+    const bool refused = s && opd2515_gpu_jobs::refused(s->strikes, s->compositor);
     IOLockUnlock(gSpaceLock);
     if (!ttbrPa) return -1;
+    if (refused) {
+        __atomic_add_fetch(&gHangRefused, 1u, __ATOMIC_RELAXED);
+        return -3;   // kIOReturnNotPermitted: it hung the GPU three times in a row
+    }
 
     const uint32_t need = 16u + 4u * n + 5u + 40u;
-    IOLockLock(gSubmitLock);
+    submitLock();
     if (!opd2515_gpu_agx_up()) {
         IOLockUnlock(gSubmitLock);
         return -1;
@@ -4793,7 +5372,7 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
         if (opd2515_power_experiments() & opd2515_power::Wake)
             __atomic_fetch_add(&gDemandGpu.fallback, 1u, __ATOMIC_RELAXED);
         if (gpuVoteOpp(opp, true, false)) {
-            gDcvs.curOpp = opp;
+            gDcvs.curOpp = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
             gDcvs.idleMs = 0ULL;
             gDcvs.downStreak = 0u;
         }
@@ -4803,58 +5382,12 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
         return -2;  // kIOReturnBusy: ring full, Turnip retries cleanly
     }
 
-    // Full A8XX Turnip submission form: BR/BV sync, per-process TTBR0 switch, IFPC markers,
-    // CCU depth/color invalidate, BV fence + BR wait_timestamp, main EV7_IRQ fence.
-    ringPkt7(kCpThreadControl, 1);
-    ringPush(kThreadSync | kThreadBr);
-    if (id != gCurSpace) {
-        ringTableSwitch(ttbrPa, asid);
-        gCurSpace = id;
-    }
-    ringPkt7(kCpThreadControl, 1);
-    ringPush(kThreadBoth);
-    ringPkt7(kCpSetMarker, 1);
-    ringPush(0x101u);  // IFPC off
-
-    for (uint32_t i = 0; i < n; ++i) {
-        ringPkt7(kCpIndirectBuffer, 3);
-        ringPush(static_cast<uint32_t>(ib[i]));
-        ringPush(static_cast<uint32_t>(ib[i] >> 32));
-        ringPush(dwords[i] & 0xfffffu);
-    }
-
+    ringJobBegin(id, ttbrPa, asid);
+    for (uint32_t i = 0; i < n; ++i) ringJobIb(ib[i], dwords[i]);
     const uint32_t f = __atomic_add_fetch(&gLastFence, 1u, __ATOMIC_ACQ_REL);
-    ringPkt7(kCpThreadControl, 1);
-    ringPush(kThreadBr);
-    ringPkt7(kCpEventWrite7, 1);
-    ringPush(kEvCcuInvalidateDepth);
-    ringPkt7(kCpEventWrite7, 1);
-    ringPush(kEvCcuInvalidateColor);
-    ringPkt7(kCpThreadControl, 1);
-    ringPush(kThreadBv);
-    ringPkt7(kCpEventWrite7, 4);
-    ringPush(kEvCacheClean | kEv7WriteEnabled);
-    ringPush(kScratchIova + kBvFenceOff);
-    ringPush(0);
-    ringPush(f);
-    ringPkt7(kCpThreadControl, 1);
-    ringPush(kThreadBr);
-    ringPkt7(kCpWaitTimestamp, 4);
-    ringPush(0);
-    ringPush(kScratchIova + kBvFenceOff);
-    ringPush(0);
-    ringPush(f);
-    ringPkt7(kCpEventWrite7, 4);
-    ringPush(kEvCacheClean | kEv7WriteEnabled | kEv7Irq);
-    ringPush(kScratchIova + kFenceOff);
-    ringPush(0);
-    ringPush(f);
-    ringPkt7(kCpThreadControl, 1);
-    ringPush(kThreadBoth);
-    ringPkt7(kCpSetMarker, 1);
-    ringPush(0x100u);  // IFPC on
-
+    ringJobEnd(f);
     noteKick(f);
+    if (gJobs && gHangMs != 0u) (void)opd2515_gpu_jobs::note(*gJobs, gFenceView[kFenceOff / 4u], f, id, ttbrPa, ib, dwords, n);
     ringKick();
     statPublish();
     IOLockUnlock(gSubmitLock);
@@ -4868,6 +5401,23 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     }
     *fence = f;
     return 0;
+}
+
+bool opd2515_gpu_optional_active(void) {
+    return opd2515_power_experiments() || opd2515_thermal_get_profile() == opd2515_power::kThermalProfileBoard ||
+           __atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) || (opd2515_optional_epoch() & 1u);
+}
+
+void opd2515_gpu_optional_reset(void) {
+    __atomic_store_n(&gDemandGpu.prepare, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDemandGpu.asks, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDeadline.latchUs, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDeadline.dueUs, 0ull, __ATOMIC_RELEASE);
+    deadlineNotify();
+    if (gHfiLock) IOLockLock(gHfiLock);
+    __atomic_store_n(&gDemandGpu.cap, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIfpcSavedOpp, 1u, __ATOMIC_RELEASE);
+    if (gHfiLock) IOLockUnlock(gHfiLock);
 }
 
 void opd2515_gpu_prepare_submit(void) {
@@ -4904,6 +5454,10 @@ int opd2515_gpu_is_parked(void) {
     return __atomic_load_n(&gGpuParked, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
 }
 
+void opd2515_gpu_quiet_over(void) {
+    thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+}
+
 void opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx) {
     if (!cb) {
         __atomic_store_n(&gDisplayWatch.armed, 0u, __ATOMIC_SEQ_CST);
@@ -4920,6 +5474,7 @@ void opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx) {
 void opd2515_gpu_display_latch(uint64_t us, uint32_t hz) {
     if (!__atomic_load_n(&gDeadline.enabled, __ATOMIC_RELAXED) &&
         !framesOn()) return;
+    if (opd2515_optional_epoch() & 1u) return;
     __atomic_store_n(&gDeadline.hz, hz, __ATOMIC_RELAXED);
     __atomic_store_n(&gDeadline.latchUs, us, __ATOMIC_RELEASE);
 }
@@ -4933,7 +5488,7 @@ void opd2515_gpu_arm_display_watch(uint32_t r0Target, uint32_t r1Target, uint32_
     (void)r0Target;
     (void)r1Target;
     __atomic_store_n(&gDisplayWatch.armed, 0u, __ATOMIC_RELEASE);
-    const bool predict = !opd2515_power_experiments() && opd2515_thermal_get_profile() != opd2515_power::kThermalProfileBoard && !useSurface && __atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
+    const bool predict = !(opd2515_optional_epoch() & 1u) && !opd2515_power_experiments() && opd2515_thermal_get_profile() != opd2515_power::kThermalProfileBoard && !useSurface && __atomic_load_n(&gDeadline.enabled, __ATOMIC_ACQUIRE) &&
                          __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE);
     uint64_t due = 0;
     if (predict) {
@@ -5019,6 +5574,10 @@ void opd2515_gpu_agx_stat(void *line) {
     statPublish();
 }
 
+void opd2515_gpu_tune_max(uint32_t mhz) { gCapMhz = mhz; }
+void opd2515_gpu_tune_min(uint32_t mhz) { gMinMhz = mhz; }
+void opd2515_gpu_tune_mem(uint32_t preference) { gGpuMemPref = preference; }
+
 void opd2515_gpu_set_dcvs(int on) {
     __atomic_store_n(&gGpuDcvsWant, on ? 1u : 0u, __ATOMIC_RELEASE);
     thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
@@ -5072,7 +5631,7 @@ static void gpuOppWorker(void *, wait_result_t) {
     if (opp >= 1u && opp < gNumGpu) {
         const bool ok = gpuVoteOpp(opp, true);
         if (ok && __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u) {
-            gDcvs.curOpp = opp;
+            gDcvs.curOpp = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
         }
         sm8845_usbcon_printf("\r\n[gpu] opp set -> opp=%u (%u MHz, bw=%uK) ok=%u\r\n",
                              opp, gGpuMhz[opp], __atomic_load_n(&gCurGpuBwKbps, __ATOMIC_ACQUIRE), ok ? 1u : 0u);
@@ -5214,9 +5773,10 @@ static int opd2515GpuUsbconCmd(const char *line) {
     if (strcmp(arg, "ifpc legacy") == 0) {
         __atomic_store_n(&gGpuIfpcFast, 0u, __ATOMIC_RELEASE);
         if (gSubmitLock && __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) {
-            IOLockLock(gSubmitLock);
-            (void)coreEnsureOobLocked();
-            IOLockUnlock(gSubmitLock);
+            if (submitLockAwake()) {
+                (void)coreEnsureOobLocked();
+                IOLockUnlock(gSubmitLock);
+            }
         }
         gIfpcIdleSinceNs = 0ULL;
         __atomic_store_n(&gGpuIfpcWant, 1u, __ATOMIC_RELEASE);
@@ -5264,7 +5824,7 @@ static int opd2515GpuUsbconCmd(const char *line) {
         sm8845_usbcon_printf("\r\n[agx] rtnc=%u\r\n", opd2515_agx_get_rt_nc());
         return 1;
     }
-    if (strcmp(arg, "surfsync") == 0)     { opd2515_agx_surfsync(-1); return 1; }
+    if (strcmp(arg, "surfsync") == 0 || strcmp(arg, "surfsync status") == 0) { opd2515_agx_surfsync(-1); return 1; }
     if (strcmp(arg, "surfsync on") == 0)  { opd2515_agx_surfsync(1);  return 1; }
     if (strcmp(arg, "surfsync off") == 0) { opd2515_agx_surfsync(0);  return 1; }
     if (strncmp(arg, "abq", 3) == 0 && (arg[3] == '\0' || arg[3] == ' ')) {
@@ -5375,6 +5935,10 @@ static int opd2515GpuUsbconCmd(const char *line) {
         opd2515_agx_usbcon_dump();
         return 1;
     }
+    if (strncmp(arg, "cpulock", 7) == 0) {      // a CPU lock of an IOSurface waits for the GPU's last write (Opd2515AgxSurface.h)
+        opd2515_agx_cpulock(strcmp(arg + 7, " on") == 0 ? 1 : strcmp(arg + 7, " off") == 0 ? 0 : -1);
+        return 1;
+    }
     if (*arg == '\0' || strcmp(arg, "status") == 0) {
         const bool up = __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE);
         const uint32_t issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
@@ -5425,7 +5989,25 @@ static int opd2515GpuUsbconCmd(const char *line) {
                              __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE));
         return 1;
     }
-    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu work | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90>\r\n");
+    if (strncmp(line, "gpu hang", 8) == 0 && (line[8] == '\0' || line[8] == ' ')) {   // gpu hang [0 off | 1 on | <ms> | test | replay 0|1]
+        const char *a = line + 8;
+        while (*a == ' ') ++a;
+        if (strcmp(a, "test") == 0 && gHangMs == 0u) sm8845_usbcon_printf("\r\n[gpu] hang: switch it on first (gpu hang 1), nothing would end the test\r\n");
+        else if (strcmp(a, "test") == 0) __atomic_store_n(&gHangWant, 1u, __ATOMIC_RELEASE);
+        else if (*a >= '0' && *a <= '9') {
+            const uint32_t ms = static_cast<uint32_t>(strtoul(a, nullptr, 0));
+            gHangMs = ms == 1u ? kHangMs : ms;
+        }
+        else if (strcmp(a, "replay 0") == 0 || strcmp(a, "replay 1") == 0) gHangReplay = static_cast<uint32_t>(a[7] - '0');
+        thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+        sm8845_usbcon_printf("\r\n[gpu] hang: %s, limit=%u ms seen=%u jobs lost=%u last restart took %u ms, done=%u failed=%u\r\n",
+                             gHangMs != 0u ? "a GPU that stands still is restarted" : "off", gHangMs, gHangSeen, gHangLostJobs,
+                             gHangLastMs, gRestartDone, gRestartLost);
+        sm8845_usbcon_printf("[gpu] hang: replay=%u (run again %u, not written down %u, refused %u)\r\n", gHangReplay, gHangRepeated,
+                             gJobs ? gJobs->missed : ~0u, gHangRefused);
+        return 1;
+    }
+    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90> | gpu hang [0|1|<ms>|test|replay 0|1]\r\n");
     return 1;
 }
 

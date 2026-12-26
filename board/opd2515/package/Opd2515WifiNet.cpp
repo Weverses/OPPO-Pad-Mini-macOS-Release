@@ -5,6 +5,7 @@
 // Uses Opd2515WifiScan.h (shared with tests/wifi_host_test.cpp) for all Apple80211
 // wire ABI layouts, capability bitmap, and scan result timestamp/IE framing.
 #include "Opd2515Wifi.h"
+#include "Opd2515Quiet.h"
 #include "Opd2515WifiRecoveryProto.h"
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiDiagProto.h"
@@ -48,6 +49,7 @@ struct WifiNetState {
     bool power = true;
     OpdWifiRecovery recovery;
     bool linkSuppressed = false;
+    bool sleeping = false;   // platform sleep: link closed, joins refused until the wake
     bool keyed = false;
     bool assocModern = true;
     volatile bool announceDriver = false;
@@ -303,6 +305,7 @@ void onConnectDone(int result) {
     }
     if (manual && result == OPD_WIFI_RES_OK && !opd2515_wifi_teardown_pending()) {
         gNet.recovery.setPower(true);
+        if (opd_quiet(OPD_QUIET_WIFI)) opd2515_wifi_kick();
         // Manual serial `s6 wifi join` explicitly clears boot-time suppression/power-off for testing
         gNet.linkSuppressed = false;
         if (!gNet.power) {
@@ -653,6 +656,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                 disconnectUser();
             } else {
                 gNet.recovery.setPower(true);
+                if (opd_quiet(OPD_QUIET_WIFI)) opd2515_wifi_kick();
                 if (gNet.recovery.acceptsRequests(true)) gNet.linkSuppressed = false;
             }
             opd2515_wifi_awdl_radio_power(next ? 1 : 0);
@@ -662,7 +666,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
         }
         case kScanReq:
         case kScanReqMultiple: {
-            if (!gNet.recovery.acceptsRequests(gNet.power)) {
+            if (gNet.sleeping || !gNet.recovery.acceptsRequests(gNet.power)) {
                 rc = ENETDOWN;
                 break;
             }
@@ -773,7 +777,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             break;
         }
         case kAssociate: {
-            rc = gNet.recovery.associateError(gNet.power);
+            rc = gNet.sleeping ? ENETDOWN : gNet.recovery.associateError(gNet.power);
             if (rc) break;
             if (rq.req_len != sizeof(AssocReqLegacy) && rq.req_len != sizeof(AssocReq27)) {
                 rc = EINVAL;
@@ -1061,7 +1065,8 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                 bool ok = opd2515_wifi_bss_get(static_cast<int>(gNet.scanCursor), &gNet.bssTmp);
                 gNet.scanCursor++;
                 if (!ok) break;
-                if (isCurrentBss(gNet.bssTmp, st) || bssIsFresh(nowMsVal, gNet.bssTmp.lastSeenMs)) {
+                if (bssIsFresh(nowMsVal, gNet.bssTmp) ||
+                    (isCurrentBss(gNet.bssTmp, st) && !bssNeedsRevalidation(gNet.bssTmp))) {
                     found = true;
                     break;
                 }
@@ -1202,6 +1207,44 @@ extern "C" void opd2515_wifi_net_on_manual_leave(void) {
     IOLockUnlock(gNet.ioctlLock);
 }
 
+// Platform sleep (Opd2515Sleep.cpp). Before it the link is closed the way a user turns Wi-Fi off, but the power switch keeps its
+// position: an access point that was not told keeps the old session and ignores new joins for a while. After it airportd hears that the
+// radio is back and joins by itself.
+extern "C" void opd2515_wifi_net_sleep(int sleeping) {
+    if (!gNet.attached) return;
+    ensureLocks();
+    if (!sleeping) (void)opd2515_wifi_soc_sleep(0);   // the registers answer again before anybody asks for a scan
+    IOLockLock(gNet.ioctlLock);
+    if (sleeping) {
+        const bool act = gNet.power && !gNet.sleeping;
+        if (act) {
+            gNet.sleeping = true;
+            disconnectUser();
+        }
+        IOLockUnlock(gNet.ioctlLock);
+        uint32_t ms = 0u;
+        for (; act && ms < 2000u && opd2515_wifi_teardown_pending(); ms += 10u) IOSleep(10);
+        const int rc = opd2515_wifi_soc_sleep(1);
+        sm8845_usbcon_printf("[wifi-net] link closed for sleep (%u ms%s, processor rc=%d)\r\n", ms,
+                             opd2515_wifi_teardown_pending() ? ", still pending" : "", rc);
+        return;
+    }
+    if (gNet.sleeping) {
+        gNet.sleeping = false;
+        if (gNet.power) {
+            gNet.recovery.setPower(true);
+            if (opd_quiet(OPD_QUIET_WIFI)) opd2515_wifi_kick();
+            if (gNet.recovery.acceptsRequests(true)) {
+                gNet.linkSuppressed = false;
+                postDriverAvailable(true);
+                postEvent(kEvPowerChanged, nullptr, 0u);
+            }
+            sm8845_usbcon_printf("[wifi-net] radio back after sleep\r\n");
+        }
+    }
+    IOLockUnlock(gNet.ioctlLock);
+}
+
 extern "C" void opd2515_wifi_net_dump_stats(void) {
     if (!gNet.ifp) gNet.ifp = static_cast<ifnet_t>(opd2515_ethernet_ifnet());
     uint32_t flags = gNet.ifp ? static_cast<uint32_t>(ifnet_flags(gNet.ifp)) : 0u;
@@ -1246,6 +1289,7 @@ extern "C" bool opd2515_wifi_net_retry_offline(void) {
     if (retry) {
         gNet.power = true;
         gNet.recovery.setPower(true);
+        if (opd_quiet(OPD_QUIET_WIFI)) opd2515_wifi_kick();
     }
     IOLockUnlock(gNet.ioctlLock);
     return retry;

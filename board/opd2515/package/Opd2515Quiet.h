@@ -145,6 +145,21 @@ static inline int opd_rate_busy(OpdRateGate *g, uint64_t nowMs, uint64_t packets
     return nowMs < g->busyUntilMs;
 }
 
+/* ArmCpu retains an attached handler until shutdown. Close admission before
+ * restoring polling registers; an IRQ already past the gate must leave first. */
+typedef struct { uint32_t active, users; } OpdIrqGate;
+static inline int opd_irq_active(const OpdIrqGate *g) { return __atomic_load_n(&g->active, __ATOMIC_SEQ_CST) != 0; }
+static inline void opd_irq_open(OpdIrqGate *g) { __atomic_store_n(&g->active, 1u, __ATOMIC_SEQ_CST); }
+static inline void opd_irq_close(OpdIrqGate *g) { __atomic_store_n(&g->active, 0u, __ATOMIC_SEQ_CST); }
+static inline int opd_irq_drained(const OpdIrqGate *g) { return !__atomic_load_n(&g->users, __ATOMIC_SEQ_CST); }
+static inline void opd_irq_leave(OpdIrqGate *g) { __atomic_fetch_sub(&g->users, 1u, __ATOMIC_SEQ_CST); }
+static inline int opd_irq_enter(OpdIrqGate *g) {
+    __atomic_fetch_add(&g->users, 1u, __ATOMIC_SEQ_CST);
+    if (opd_irq_active(g)) return 1;
+    opd_irq_leave(g);
+    return 0;
+}
+
 /* ---- Parking a periodic control loop ---- */
 typedef struct {
     uint32_t calm;   /* ticks in a row with nothing to control */
@@ -317,7 +332,7 @@ void opd2515_dpaud_kick(void);
 }
 #endif
 
-static inline int opd_quiet(uint32_t bit) { return (opd2515_quiet_mask & bit) != 0u; }
+static inline int opd_quiet(uint32_t bit) { return (__atomic_load_n(&opd2515_quiet_mask, __ATOMIC_ACQUIRE) & bit) != 0u; }
 
 static inline uint64_t opd_quiet_ms(void) {
     uint64_t ns = 0;
@@ -381,7 +396,8 @@ __attribute__((noinline)) static void opd_mmio_wr(volatile uint8_t *base, uint32
  */
 struct OpdTlmmPin {
     volatile uint8_t *page; /* the pin's registers, CTL at +0 */
-    uint32_t armedCfg, maskedCfg;
+    uint32_t armedCfg, maskedCfg, savedCfg;
+    OpdIrqGate gate;
     OpdWake *wake;
     OpdQuietCount *count;
     OpdStormGuard storm;
@@ -390,38 +406,57 @@ struct OpdTlmmPin {
 
     static void irq(void *ctx) {
         OpdTlmmPin *p = static_cast<OpdTlmmPin *>(ctx);
+        if (!opd_irq_enter(&p->gate)) return;
         if (!(opd_mmio_rd(p->page, OPD_TLMM_INTR_CFG) & OPD_TLMM_CFG_ENABLE) || !latched(p->page)) {
             if (opd_storm(&p->storm, mach_absolute_time(), p->stormTicks, 2000u)) {
                 (void)armcpu_spi_mask(OPD_TLMM_SUMMARY_INTID, true);
                 opd2515_tlmm_dead = 1u;
                 p->count->armed = 2u;
             }
-            return;
+        } else {
+            opd_mmio_wr(p->page, OPD_TLMM_INTR_CFG, p->maskedCfg);
+            p->count->irqs++;
+            opd_wake_kick(p->wake);
         }
-        opd_mmio_wr(p->page, OPD_TLMM_INTR_CFG, p->maskedCfg);
-        p->count->irqs++;
-        opd_wake_kick(p->wake);
+        opd_irq_leave(&p->gate);
     }
     static bool latched(volatile uint8_t *page) { return (opd_mmio_rd(page, OPD_TLMM_INTR_STATUS) & 1u) != 0u; }
 
     /* Once: a line that cannot be had now will not be had later either. */
-    bool open(volatile uint8_t *va, OpdWake *w, OpdQuietCount *c) {
-        if (tried) return attached;
-        tried = true;
-        const uint32_t found = opd_mmio_rd(va, OPD_TLMM_INTR_CFG);
+    bool open(volatile uint8_t *va, OpdWake *w, OpdQuietCount *c, bool keepLatch = false) {
+        if (opd_irq_active(&gate)) return live();
+        if ((tried && !attached) || opd2515_tlmm_dead) return false;
+        savedCfg = opd_mmio_rd(va, OPD_TLMM_INTR_CFG);
         page = va;
         wake = w;
         count = c;
-        maskedCfg = opd_tlmm_falling_cfg(found, 0);
-        armedCfg = opd_tlmm_falling_cfg(found, 1);
+        maskedCfg = opd_tlmm_falling_cfg(savedCfg, 0);
+        armedCfg = opd_tlmm_falling_cfg(savedCfg, 1);
         nanoseconds_to_absolutetime(100000000ull, &stormTicks); /* 2000 stray interrupts in 100 ms */
         opd_mmio_wr(page, OPD_TLMM_INTR_CFG, maskedCfg);
-        opd_mmio_wr(page, OPD_TLMM_INTR_STATUS, 0u);
-        attached = armcpu_spi_share(OPD_TLMM_SUMMARY_INTID, irq, this) == 0;
-        count->armed = attached ? 1u : 0u;
-        return attached;
+        if (!tried) {
+            tried = true;
+            attached = armcpu_spi_share(OPD_TLMM_SUMMARY_INTID, irq, this) == 0;
+        }
+        if (!attached) {
+            opd_mmio_wr(page, OPD_TLMM_INTR_CFG, savedCfg);
+            return false;
+        }
+        if (!keepLatch) clear();
+        storm = {};
+        count->armed = 1u;
+        opd_irq_open(&gate);
+        return true;
     }
-    bool live() const { return attached && opd2515_tlmm_dead == 0u; }
+    void close() {
+        if (!opd_irq_active(&gate)) return;
+        opd_irq_close(&gate);
+        mask(); // never mask the shared summary line to retire one pin
+        while (!opd_irq_drained(&gate)) delay_for_interval(1, NSEC_PER_MSEC);
+        opd_mmio_wr(page, OPD_TLMM_INTR_CFG, savedCfg);
+        count->armed = 0u;
+    }
+    bool live() const { return opd_irq_active(&gate) && opd2515_tlmm_dead == 0u; }
     void clear() { opd_mmio_wr(page, OPD_TLMM_INTR_STATUS, 0u); }
     void arm() { opd_mmio_wr(page, OPD_TLMM_INTR_CFG, armedCfg); }
     void mask() { opd_mmio_wr(page, OPD_TLMM_INTR_CFG, maskedCfg); }

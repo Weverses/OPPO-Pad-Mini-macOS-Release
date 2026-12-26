@@ -21,19 +21,34 @@
 
 typedef CGError (*SLSSetDisplayRotationFn)(CGDirectDisplayID display, uint32_t rotation);
 
+static CGDirectDisplayID resolveBuiltinDisplayID(void) {
+    CGDirectDisplayID ids[16] = {0};
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(16, ids, &count) == kCGErrorSuccess && count > 0) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (CGDisplayIsBuiltin(ids[i])) return ids[i];
+        }
+    }
+    return CGMainDisplayID();
+}
+
 static double now_ms(void) {
     static mach_timebase_info_data_t tb = {0, 0};
     if (tb.denom == 0) mach_timebase_info(&tb);
     return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom / 1e6;
 }
 
-static double currentEffectiveScale(CGDirectDisplayID d) {
+static void snapshotDisplayScaleAndHz(CGDirectDisplayID d, double *outEff, double *outHz) {
+    if (outEff) *outEff = 0.0;
+    if (outHz) *outHz = 0.0;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
-    if (!cur) return 0.0;
+    if (!cur) return;
     size_t w = CGDisplayModeGetWidth(cur), h = CGDisplayModeGetHeight(cur);
+    double hz = CGDisplayModeGetRefreshRate(cur);
     CGDisplayModeRelease(cur);
     size_t shortSide = w < h ? w : h;
-    return shortSide ? (1680.0 / (double)shortSide) : 0.0;
+    if (outEff) *outEff = shortSide ? (1680.0 / (double)shortSide) : 0.0;
+    if (outHz) *outHz = (hz > 0.0 && isfinite(hz)) ? hz : 0.0;
 }
 
 static void printDisplayStatus(const char *tag, CGDirectDisplayID d) {
@@ -99,21 +114,28 @@ static id loadMPDisplay(CGDirectDisplayID d, BOOL verbose) {
     return mp;
 }
 
-static int applyScale(CGDirectDisplayID d, double targetEff) {
+static int applyScale(CGDirectDisplayID d, double targetEff, double targetHz) {
     if (targetEff <= 0.5) return 0;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
     if (!cur) return -1;
     size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
+    double curHz = CGDisplayModeGetRefreshRate(cur);
     BOOL landscape = (cw > ch);
     CGDisplayModeRelease(cur);
+
+    double desiredHz = (targetHz > 0.0 && isfinite(targetHz))
+        ? targetHz
+        : ((curHz > 0.0 && isfinite(curHz)) ? curHz : 0.0);
 
     size_t shortTarget = (size_t)llround(1680.0 / targetEff);
     size_t longTarget  = (size_t)llround(2520.0 / targetEff);
     size_t tw = landscape ? longTarget : shortTarget;
     size_t th = landscape ? shortTarget : longTarget;
 
-    if (cw == tw && ch == th) {
-        printf("[scale] already at %zux%zu pt (eff=%.2fx)\n", tw, th, targetEff);
+    if (cw == tw && ch == th &&
+        (targetHz <= 0.0 || !isfinite(targetHz) ||
+         (curHz > 0.0 && isfinite(curHz) && fabs(curHz - targetHz) <= 0.5))) {
+        printf("[scale] already at %zux%zu pt @ %.1f Hz (eff=%.2fx)\n", tw, th, curHz, targetEff);
         return 0;
     }
 
@@ -123,6 +145,8 @@ static int applyScale(CGDirectDisplayID d, double targetEff) {
 
     CGDisplayModeRef best = NULL;
     double bestDiff = 1e9;
+    double bestHzDiff = 1e9;
+    double bestHz = -1.0;
     for (CFIndex i = 0; i < CFArrayGetCount(modes); i++) {
         CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
@@ -130,8 +154,25 @@ static int applyScale(CGDirectDisplayID d, double targetEff) {
         if (pw != w * 2) continue;
         if ((landscape && w <= h) || (!landscape && h <= w)) continue;
         double diff = fabs((double)w - (double)tw) + fabs((double)h - (double)th);
-        if (diff < bestDiff) {
+        double hz = CGDisplayModeGetRefreshRate(m);
+        double hzDiff = (desiredHz > 0.0) ? fabs(hz - desiredHz) : 0.0;
+        BOOL better = NO;
+        if (!best || diff < bestDiff - 0.01) {
+            better = YES;
+        } else if (fabs(diff - bestDiff) <= 0.01) {
+            if (desiredHz > 0.0) {
+                if (hzDiff < bestHzDiff - 0.01 ||
+                    (fabs(hzDiff - bestHzDiff) <= 0.01 && hz > bestHz)) {
+                    better = YES;
+                }
+            } else if (hz > bestHz) {
+                better = YES;
+            }
+        }
+        if (better) {
             bestDiff = diff;
+            bestHzDiff = hzDiff;
+            bestHz = hz;
             best = m;
         }
     }
@@ -141,8 +182,9 @@ static int applyScale(CGDirectDisplayID d, double targetEff) {
         CGBeginDisplayConfiguration(&cfg);
         CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL);
         CGError err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-        printf("[scale] restored %zux%zu pt (diff=%.0f) -> err=%d\n",
-               CGDisplayModeGetWidth(best), CGDisplayModeGetHeight(best), bestDiff, err);
+        printf("[scale] restored %zux%zu pt @ %.1f Hz (diff=%.0f) -> err=%d\n",
+               CGDisplayModeGetWidth(best), CGDisplayModeGetHeight(best),
+               CGDisplayModeGetRefreshRate(best), bestDiff, err);
         rc = (err == kCGErrorSuccess) ? 0 : (int)err;
     } else {
         fprintf(stderr, "[scale] no HiDPI mode near %zux%zu (bestDiff=%.1f)\n", tw, th, bestDiff);
@@ -159,7 +201,7 @@ static int applyScale(CGDirectDisplayID d, double targetEff) {
 @implementation OPDTouchProbeView
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)logEvent:(const char *)kind event:(NSEvent *)ev {
-    CGDirectDisplayID d = CGMainDisplayID();
+    CGDirectDisplayID d = resolveBuiltinDisplayID();
     CGRect b = CGDisplayBounds(d);
     double rot = CGDisplayRotation(d);
     NSPoint nsLoc = [NSEvent mouseLocation];
@@ -182,7 +224,7 @@ static int applyScale(CGDirectDisplayID d, double targetEff) {
 static int runTouchProbe(double seconds, int maxEvents) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    CGDirectDisplayID d = CGMainDisplayID();
+    CGDirectDisplayID d = resolveBuiltinDisplayID();
     printDisplayStatus("probe-start", d);
     NSScreen *scr = [NSScreen mainScreen];
     NSRect frame = scr ? scr.frame : NSMakeRect(0, 0, 672, 1008);
@@ -228,7 +270,7 @@ static int runTouchProbe(double seconds, int maxEvents) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        CGDirectDisplayID d = CGMainDisplayID();
+        CGDirectDisplayID d = resolveBuiltinDisplayID();
         if (argc < 2 || strcmp(argv[1], "status") == 0) {
             printDisplayStatus("status", d);
             (void)loadMPDisplay(d, YES);
@@ -272,7 +314,9 @@ int main(int argc, const char *argv[]) {
             return 2;
         }
 
-        double prevScale = currentEffectiveScale(d);
+        double prevScale = 0.0;
+        double prevHz = 0.0;
+        snapshotDisplayScaleAndHz(d, &prevScale, &prevHz);
         printDisplayStatus("before", d);
         double t0 = now_ms();
         int rc = 0;
@@ -312,7 +356,7 @@ int main(int argc, const char *argv[]) {
 
         double wantScale = explicitScale > 0.5 ? explicitScale : (keepScale ? prevScale : 0.0);
         if (wantScale > 0.5) {
-            applyScale(d, wantScale);
+            applyScale(d, wantScale, prevHz);
             printDisplayStatus("after-scale", d);
         }
         return rc;

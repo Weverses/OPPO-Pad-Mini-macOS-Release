@@ -7,6 +7,7 @@ import sys
 import tempfile
 import tomllib
 
+import nativemetal as nm
 from patch_bootimg_args import patch_toml_args
 from prepare_runtime_inputs import DEFAULT_UNIXNU, _codesign_cdhash, validate_gpu_addon, validate_trust_bundle
 
@@ -37,6 +38,14 @@ def route(config: str) -> str:
     return updated
 
 
+def prepare_base(gpu: Path, trust: Path) -> tuple[dict, dict]:
+    """Remove the optional NativeMetal pair only from the extracted RAM copy."""
+    nm.check_base(gpu, trust)
+    gpu.write_bytes(nm.addon_without(gpu.read_bytes()))
+    trust.write_bytes(nm.trust_without(trust.read_bytes()))
+    return validate_gpu_addon(gpu), validate_trust_bundle(trust)
+
+
 def inject(payload: Path) -> None:
     scripts = DEFAULT_UNIXNU / "scripts"
     with tempfile.TemporaryDirectory(prefix="opd-turnipmetal-") as tmp:
@@ -50,14 +59,7 @@ def inject(payload: Path) -> None:
 
         gpu = work / Path(GPU).name
         trust = work / Path(TRUST).name
-        base = validate_gpu_addon(gpu)
-        # kern_exec.c checks the stock plugin before mounting the directory.
-        if not base["has_native_adreno_metal"] or "GPUBundles/NativeAdrenoMetal.primelist" not in base["entries"]:
-            raise ValueError("Missing base GPU plugin or primelist")
-        if any(e.startswith(("GPUBundles/TurnipMetal.bundle/", "GPUBundles/NMAdrenoMetal.bundle/"))
-               for e in base["entries"]):
-            raise ValueError("Expected a clean base payload, not an already patched addon")
-        before = validate_trust_bundle(trust)
+        base, before = prepare_base(gpu, trust)
 
         stage = work / "stage"
         bundle = stage / BUNDLE.name

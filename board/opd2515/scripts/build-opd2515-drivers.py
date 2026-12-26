@@ -19,13 +19,15 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 
-from kernel_target import ARCH, TRIPLE, check_object
+from kernel_target import ARCH, IOS_VERSION, TRIPLE, check_object
 
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '26C5035r'
 MACOS = os.environ.get('UNIXNU_XNU_TARGET') == 'macosx'
@@ -394,6 +396,7 @@ nld_patches = [
         'extern volatile uint32_t opd2515_fb_fence_waits;\n'
         'extern volatile uint32_t opd2515_fb_fence_timeouts;\n'
         'extern volatile uint32_t opd2515_fb_blank_suppressed;\n'
+        'extern uint32_t opd2515_dpu_latch_hz(void);\n'
         'extern void opd2515_gpu_display_latch(uint64_t us, uint32_t hz);\n'
         'extern volatile uint32_t opd2515_fb_perf_active;\n'
         'extern void opd2515_fb_perf_on_latch(uint64_t latchUs, uint32_t fenceWaitUs, uint32_t latchUsDur, uint64_t contentHash, bool pendingTimeout, bool readErr);\n'
@@ -931,15 +934,19 @@ nld_patches = [
         '        const uint32_t us=uint32_t(ns/1000);\n'
         '        if(us>native_legacy_direct[4])native_legacy_direct[4]=us;',
         '        const uint32_t us=uint32_t(ns/1000);\n'
-        '        if(!dpout)opd2515_gpu_display_latch(pending ? 0 : nowUs(), opd2515_dpu_get_fps());\n'
+        '        if(!dpout)opd2515_gpu_display_latch(pending ? 0 : nowUs(), opd2515_dpu_latch_hz());\n'
         '        if(!dpout && __atomic_load_n(&opd2515_fb_perf_active,__ATOMIC_ACQUIRE)) {\n'
         '            opd2515_fb_perf_on_latch(nowUs(), pendingFenceWaitUs, us, pendingContentHash, pending, (pendingDigestFlags & (1u << 4)) != 0);\n'
         '        }\n'
         '        if(!dpout && us>native_legacy_direct[4])native_legacy_direct[4]=us;',
     ),
-    # Phase R0: Truthful IOMFB capability properties (no HW scaler, no HW rotation/flip, single full-frame layer)
-    # so macOS WindowServer/QuartzCore performs 100% GPU rotation (0/90/180/270) & HiDPI scaling (2.5x/2.625x)
-    # into a 1:1 1680x2520 scanout surface for DPU13 120Hz zero-copy direct flips, plus reason=3 diag capture.
+    # Phase R0: Truthful IOMFB capability properties (no HW scaler, no HW rotation/flip, single full-frame layer).
+    # Built-in RGBLayer_MaxScale=2 unlocks 2.5x/2.625x HiDPI modes in SkyLight and is paired with
+    # board/opd2515/board.toml text_fixups (dyld_shared_cache_arm64e.03 +0x5de5d24 in QuartzCore
+    # IOMFBDisplay::use_assembly_surface() const) so scaled backing modes force GPU assembly
+    # (MetalContext::copy_surface -> Context::copy_surface) into a 1:1 1680x2520 scanout surface for
+    # DPU13 direct scanout (when render rect == physical output rect, e.g. native 2.0x 1680x2520,
+    # tbz w9, #4 skips this patch without forcing extra GPU assembly), plus reason=3 diag capture.
     (
         'extern "C" void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);',
         'extern "C" void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);\n'
@@ -968,8 +975,10 @@ nld_patches = [
         '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;\n'
         '            done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&\n'
         '                 setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);',
-        '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",1) || !putNumber(scaling,"RGBLayer_MaxScale",1) ||\n'
-        '               !putNumber(scaling,"YUVLayer_MinScaleFraction",1) || !putNumber(scaling,"YUVLayer_MaxScale",1))break;\n'
+        '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",dpout?opd2515_disp::kDpoutScaleLimit:opd2515_disp::kPanelRgbMinScaleFraction) ||\n'
+        '               !putNumber(scaling,"RGBLayer_MaxScale",dpout?opd2515_disp::kDpoutScaleLimit:opd2515_disp::kPanelRgbMaxScale) ||\n'
+        '               !putNumber(scaling,"YUVLayer_MinScaleFraction",opd2515_disp::kDpoutScaleLimit) ||\n'
+        '               !putNumber(scaling,"YUVLayer_MaxScale",opd2515_disp::kDpoutScaleLimit))break;\n'
         '            done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&\n'
         '                 setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling) &&\n'
         '                 setProperty("IOMFBSupportsRotation",kOSBooleanFalse) && setProperty("SupportsRotation",kOSBooleanFalse) &&\n'
@@ -1107,7 +1116,7 @@ nld_patches = [
         '                if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||\n'
         '                   !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;\n'
         '            } else {\n'
-        '                if(!putString(product,"ManufacturerID","BOE") || !putNumber(product,"ProductID",0x2515) || !putNumber(product,"SerialNumber",0) ||\n'
+        '                if(!putString(product,"ManufacturerID","BOE") || !putNumber(product,"ProductID",opd2515_disp::kPanelProductIdEncoded,64) || !putNumber(product,"SerialNumber",0) ||\n'
         '                   !putString(product,"ProductName","OPD2515 OLED P3"))break;\n'
         '                if(!putPoint(chromaticity,"Red",opd2515_disp::kP3RedX_Q16,opd2515_disp::kP3RedY_Q16) ||\n'
         '                   !putPoint(chromaticity,"Green",opd2515_disp::kP3GreenX_Q16,opd2515_disp::kP3GreenY_Q16) ||\n'
@@ -2358,6 +2367,7 @@ gpu_regs_hdr = KITS / 'Opd2515Gen8Regs.h'
 agx_accel_src = KITS / 'Opd2515AgxAccelerator.cpp'
 crash_dump_src = KITS / 'Opd2515CrashDump.cpp'
 dpu_probe_src = KITS / 'Opd2515DpuProbe.cpp'
+runpy.run_path(str(KITS / 'panel_mask.py'))['write_header'](BOARD_OUT / 'Opd2515PanelMask.h')
 hw_survey_src = KITS / 'Opd2515HwSurvey.cpp'
 buttons_src = KITS / 'Opd2515Buttons.cpp'
 rtc_src = KITS / 'Opd2515Rtc.cpp'
@@ -2366,10 +2376,20 @@ penchg_src = KITS / 'Opd2515PenChg.cpp'
 usb_src = KITS / 'Opd2515Usb.cpp'
 dp_src = KITS / 'Opd2515Dp.cpp'
 lpm_src = KITS / 'Opd2515Lpm.cpp'
+dog_src = KITS / 'Opd2515Dog.cpp'
 bootguard_src = KITS / 'Opd2515BootGuard.cpp'
+sleep_src = KITS / 'Opd2515Sleep.cpp'
+# The board's sleep needs three entry points in UniXNU/ArmCpu. Without them it compiles all the same and stays off.
+armcpu_cpp = ROOT / 'drivers/ArmCpu/ArmCpu.cpp'
+sleep_flags = ('-DOPD_ARMCPU_SLEEP_POLL=1',) if armcpu_cpp.is_file() and 'armcpu_sleep_register_poll' in armcpu_cpp.read_text() else ()
+pcie_idle_src = KITS / 'Opd2515PcieIdle.cpp'
+disp_cold_src = KITS / 'Opd2515DispCold.cpp'
+ufs_park_src = KITS / 'Opd2515UfsPark.cpp'
+pmic_irq_src = KITS / 'Opd2515PmicIrq.cpp'
 flash_src = KITS / 'Opd2515Flash.cpp'
 camera_src = KITS / 'Opd2515Camera.cpp'
 camera_svc_src = KITS / 'Opd2515CameraService.cpp'
+smc_src = KITS / 'Opd2515Smc.cpp'
 
 # 4c2. Stage 5C Wave P4: Remoteproc (SOCCP / ADSP / WPSS) + GLINK + PMIC-GLINK Battery + LUN4 RO Firmware
 QCOM_DIR = KITS / 'qcom'
@@ -2385,7 +2405,7 @@ board_tasks = [
     (compile_cpp, agx_accel_src, BOARD_OUT / 'Opd2515AgxAccelerator.o',
      ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), False),
     (compile_cpp, crash_dump_src, BOARD_OUT / 'Opd2515CrashDump.o', ('-mgeneral-regs-only',), True),
-    (compile_cpp, dpu_probe_src, BOARD_OUT / 'Opd2515DpuProbe.o', ('-mgeneral-regs-only',), True),
+    (compile_cpp, dpu_probe_src, BOARD_OUT / 'Opd2515DpuProbe.o', ('-I', str(BOARD_OUT), '-mgeneral-regs-only'), True),
     (compile_cpp, hw_survey_src, BOARD_OUT / 'Opd2515HwSurvey.o', ('-mgeneral-regs-only',), True),
     (compile_cpp, buttons_src, BOARD_OUT / 'Opd2515Buttons.o', ('-mgeneral-regs-only',), True),
     (compile_cpp, rtc_src, BOARD_OUT / 'Opd2515Rtc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -2394,10 +2414,17 @@ board_tasks = [
     (compile_cpp, usb_src, BOARD_OUT / 'Opd2515Usb.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, dp_src, BOARD_OUT / 'Opd2515Dp.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, lpm_src, BOARD_OUT / 'Opd2515Lpm.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, dog_src, BOARD_OUT / 'Opd2515Dog.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, bootguard_src, BOARD_OUT / 'Opd2515BootGuard.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, sleep_src, BOARD_OUT / 'Opd2515Sleep.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only') + sleep_flags, True),
+    (compile_cpp, pcie_idle_src, BOARD_OUT / 'Opd2515PcieIdle.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, disp_cold_src, BOARD_OUT / 'Opd2515DispCold.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, ufs_park_src, BOARD_OUT / 'Opd2515UfsPark.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, pmic_irq_src, BOARD_OUT / 'Opd2515PmicIrq.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, flash_src, BOARD_OUT / 'Opd2515Flash.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, camera_src, BOARD_OUT / 'Opd2515Camera.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, camera_svc_src, BOARD_OUT / 'Opd2515CameraService.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, smc_src, BOARD_OUT / 'Opd2515Smc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
 ]
 for qname in qcom_c_names:
     qsrc = QCOM_DIR / qname
@@ -2438,15 +2465,14 @@ def _detect_opd_build_identity():
 
     sha_val = env_sha
     rel_val = env_rel
-    repo_used = None
-    for repo_dir in candidates:
-        if not (repo_dir / '.git').exists():
-            continue
-        repo_used = repo_dir
+    # A shallow checkout can have a valid HEAD but no reachable release tag.
+    # Keep the SHA, tag and dirty state tied to the same source checkout.
+    repo_used = next((repo for repo in candidates if (repo / '.git').exists()), None)
+    if repo_used is not None:
         if not sha_val:
             try:
                 sha_val = subprocess.check_output(
-                    ['git', '-C', str(repo_dir), 'rev-parse', '--short=8', 'HEAD'],
+                    ['git', '-C', str(repo_used), 'rev-parse', '--short=8', 'HEAD'],
                     stderr=subprocess.DEVNULL, text=True, timeout=5
                 ).strip()
             except Exception:
@@ -2454,15 +2480,13 @@ def _detect_opd_build_identity():
         if not rel_val:
             try:
                 rel_val = subprocess.check_output(
-                    ['git', '-C', str(repo_dir), 'describe', '--tags', '--abbrev=0'],
+                    ['git', '-C', str(repo_used), 'describe', '--tags', '--abbrev=0'],
                     stderr=subprocess.DEVNULL, text=True, timeout=5
                 ).strip()
             except Exception:
                 pass
-        if sha_val and rel_val:
-            break
     sha_val = sha_val or 'unknown'
-    rel_val = rel_val or 'v0.5.0'
+    rel_val = rel_val or 'unknown'
 
     dirty = False
     dirty_tag = 'clean'
@@ -2620,6 +2644,7 @@ run_parallel(board_tasks)
 agx_accel_late = BOARD_OUT / 'Opd2515AgxAccelerator.late.o'
 battery_late = BOARD_OUT / 'Opd2515Battery.late.o'
 camera_svc_late = BOARD_OUT / 'Opd2515CameraService.late.o'
+smc_late = BOARD_OUT / 'Opd2515Smc.late.o'
 audio_dev_late = BOARD_OUT / 'Opd2515AudioDevice.late.o'
 vt_paravirt_late = BOARD_OUT / 'iris_VtParavirt.late.o'
 run_parallel([
@@ -2633,6 +2658,9 @@ run_parallel([
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515CameraService.cpp',
            BOARD_OUT / 'Opd2515CameraService.o', camera_svc_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+           '--globalize-symbol=__GLOBAL__sub_I_Opd2515Smc.cpp',
+           BOARD_OUT / 'Opd2515Smc.o', smc_late]),
+    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515AudioDevice.cpp',
            BOARD_OUT / 'Opd2515AudioDevice.o', audio_dev_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -2640,21 +2668,37 @@ run_parallel([
            BOARD_OUT / 'iris_VtParavirt.o', vt_paravirt_late]),
 ])
 
-# 4c3. IOSurface.kext functions of AGXAccelerator's surface sync (Opd2515AgxSurfaceSync.h, surface-sync-26C5035r.json)
-surf_abi = json.loads(SURF_ABI_PATH.read_text())
-require(surf_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'Surface sync ABI matches kernelcache')
-surf_used = {n for n, _, k in object_symbols((BOARD_OUT / 'Opd2515AgxAccelerator.o').read_bytes()) if k == 1 and 'IOSurface' in n}
-require(surf_used == set(surf_abi['bindings']),
-        f"IOSurface imports of the GPU driver bound: {sorted(surf_used ^ set(surf_abi['bindings']))}")
-surf_text, surf_addresses = '.text\n.p2align 2\n', ''
-for name, va in sorted(surf_abi['bindings'].items()):
-    surf_addresses += f'.globl {name}.original\n.set {name}.original, {int(va, 16) + slide:#x}\n'
-    surf_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
-write_if_changed(BOARD_OUT / 'surf-bindings.S', surf_text)
-write_if_changed(BOARD_OUT / 'surf-addresses.S', surf_addresses)
-for stem in ('surf-bindings', 'surf-addresses'):
-    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', BOARD_OUT / f'{stem}.S', '-o', BOARD_OUT / f'{stem}.o'])
-print(f'Surface sync: {len(surf_used)} original IOSurface bindings')
+# 4c3. One set of IOSurface.kext thunks for metadata and method 22.
+def build_surface_bindings():
+    surface = json.loads(SURF_ABI_PATH.read_text())
+    require(surface['kernelcache_sha256'] == abi['kernelcache_sha256'] and int(surface['collection_slide'], 16) == slide,
+            'IOSurface bindings do not match the collection')
+    imports = surface['bindings']
+    used = {n for n, _, k in object_symbols((BOARD_OUT / 'Opd2515AgxAccelerator.o').read_bytes())
+            if k == 1 and 'IOSurface' in n}
+    require(used == set(imports), f'IOSurface import mismatch: {sorted(used ^ set(imports))}')
+    text, addresses = '.text\n.p2align 2\n', ''
+    for name, va in sorted(imports.items()):
+        text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+        addresses += f'.globl {name}.original\n.set {name}.original, {int(va, 16) + slide:#x}\n'
+
+    # Mach-O needs an external BR26 relocation: the assembler cannot branch to an absolute .set
+    # in its own input. Combine the two fragments before archiving so neither can be omitted.
+    output = BOARD_OUT / 'surf-bindings.o'
+    with tempfile.TemporaryDirectory(dir=BOARD_OUT) as tmp:
+        parts = []
+        for stem, source in (('thunks', text), ('targets', addresses)):
+            part = Path(tmp) / f'{stem}.o'
+            run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-x', 'assembler', '-c', '-', '-o', part],
+                input=source.encode())
+            parts.append(part)
+        run(['xcrun', 'ld', '-r', '-arch', ARCH, '-platform_version', 'ios', IOS_VERSION, IOS_VERSION,
+             '-o', output, *parts])
+    check_object(output.read_bytes(), output.name)
+    return output
+
+
+surface_bindings = build_surface_bindings()
 
 # 4d. Stage 5B.3 macOS 27.3 IOHIDDevice Touch Screen (Opd2515TouchHid, verified against hid-device-26C5035r.json)
 HID_OUT = ROOT / 'build/opd2515-hid'
@@ -2990,9 +3034,12 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 ram_block_orig = (ROOT / 'drivers/RamBlock/NativeRamBlock.cpp').read_text()
 ram_block_patches = [
     ('#include "SparseDisk.h"',
-     '#include "SparseDisk.h"\n#include "Opd2515RamPagePool.h"'),
+     '#include "SparseDisk.h"\n#include "Opd2515RamPagePool.h"\n#include "Opd2515DiskWorkers.h"'),
     ('  SeedDisk big = {};',
-     '  SeedDisk big = {};\n  Opd2515RamPagePool pagePool;'),
+     '  SeedDisk big = {};\n  Opd2515RamPagePool pagePool;\n  Opd2515DiskWorkers workers;\n  void runJob(const Opd2515DiskJob &job);'),
+    ('          stageFree = (1u << stageCount) - 1;',
+     '          stageFree = (1u << stageCount) - 1;\n'
+     '          workers.start([](const Opd2515DiskJob &job) { static_cast<NativeRamBlock *>(job.disk)->runJob(job); });'),
     ('              if (!self->sparse.pages[i]) {\n'
      '                uint8_t *fresh = static_cast<uint8_t *>(IOMallocZero(4096));',
      '              if (!self->sparse.pages[i]) {\n'
@@ -3025,11 +3072,84 @@ ram_block_patches = [
      '  }\n'
      '  pagePool.release();\n'
      '  if(false){'),
+    # One out-of-line body per disk kind: upstream clang inlines both into directReadWrite (544 B frame, limit 512 B).
+    (
+        '*actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit)',
+        'auto runDisk = [&](auto &disk) __attribute__((noinline)) -> uint64_t {\n'
+        '      uint8_t *const at = bops.zero ? reinterpret_cast<uint8_t *>(kNoStage) : buf;\n'
+        '      return directDiskIO(disk, overlay, store, at, bops.zero ? static_cast<uint32_t>(kMaxTransferBytes / 4096) : kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);\n'
+        '    };\n'
+        '    *actual = isBig ? runDisk(big)',
+    ),
+    (
+        ' : directDiskIO(sparse, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);',
+        ' : runDisk(sparse);',
+    ),
 ]
 ram_block_patched = ram_block_orig
 for old, new in ram_block_patches:
     assert old in ram_block_patched, f'NativeRamBlock RamPagePool patch anchor missing: {old[:60]!r}'
     ram_block_patched = ram_block_patched.replace(old, new, 1)
+for old, new in (
+    # Without a copy: the storage controller gets the pages of the request themselves (opd2515_store_pages). directDiskIO still decides page by
+    # page where the data is; its stage is an address nobody touches (kNoStage), and copying from or to it does nothing.
+    # Virtual GPT split reads pass a non-zero bufferOffset; keep those on the staged path so base + at is preserved.
+    ('    IOMemoryDescriptor *buffer;\n'
+     '    uint64_t base;\n'
+     '    uint64_t read(uint64_t at, void *p, uint64_t n) { return buffer->readBytes(base + at, p, n); }\n'
+     '    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return buffer->writeBytes(base + at, p, n); }\n'
+     '  } bops = {buffer, bufferOffset};',
+     '    IOMemoryDescriptor *buffer;\n    uint64_t base;\n    bool zero;\n'
+     '    static bool nowhere(const void *p) { return reinterpret_cast<uintptr_t>(p) < 2u * kNoStage; }\n'
+     '    uint64_t read(uint64_t at, void *p, uint64_t n) { return zero && nowhere(p) ? n : buffer->readBytes(base + at, p, n); }\n'
+     '    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return zero && nowhere(p) ? n : buffer->writeBytes(base + at, p, n); }\n'
+     '  } bops = {buffer, bufferOffset, false};'),
+    ('  uint8_t *buf = takeStage();\n',
+     '  uint64_t few[16], *pages = few;\n'
+     '  bops.zero = opd2515_disk_zero_copy != 0 && bufferOffset == 0 && ((offset | bytes) & 4095) == 0 && bytes <= kMaxTransferBytes;\n'
+     '  uint8_t *buf = bops.zero && bytes <= sizeof few / sizeof few[0] * 4096 ? nullptr : takeStage();\n'
+     '  if (bops.zero) {\n'
+     '    if (buf) pages = reinterpret_cast<uint64_t *>(buf);\n'
+     '    bops.zero = opd2515_disk_pages(buffer, bytes, pages);\n'
+     '    if (!bops.zero && !buf) buf = takeStage();\n'
+     '    __atomic_fetch_add(&opd2515_disk_zero_count[bops.zero ? 0 : 1], 1, __ATOMIC_RELAXED);\n'
+     '  }\n'),
+    ('  StoreOps store; store.cached = writeBack;\n',
+     '  StoreOps store; store.cached = writeBack;\n'
+     '  if (bops.zero) store.pages = {pages, persist::pageBlock(overlay.pages, first), bytes / 4096};\n'),
+    ('  if (!write && bytes > (uint64_t) kStagePages * 4096) {', '  if (!bops.zero && !write && bytes > (uint64_t) kStagePages * 4096) {'),
+    ('  giveStage(buf);\n  return *actual == bytes', '  if (buf) giveStage(buf);\n  return *actual == bytes'),
+    ('    bool cached = false;\n'
+     '    bool read(uint64_t b, uint32_t n, void *d) { ',
+     '    bool cached = false;\n'
+     '    opd2515_disk::RequestPages pages;\n'
+     '    bool read(uint64_t b, uint32_t n, void *d) { if (const uint64_t *own = pages.at(b, n)) return opd2515_store_pages(b, n, own, 0, 0) != 0; '),
+    ('    bool write(uint64_t b, uint32_t n, const void *s) { return cached',
+     '    bool write(uint64_t b, uint32_t n, const void *s) { if (const uint64_t *own = pages.at(b, n)) return opd2515_store_pages(b, n, own, 1, cached ? 0 : 1) != 0; return cached'),
+    ('  static constexpr unsigned kReadExtra = 3;', '  static constexpr uint64_t kNoStage = 16ull << 20;   // no kernel address is this low\n  static constexpr unsigned kReadExtra = 3;'),
+):
+    require(ram_block_patched.count(old) == 1, f'NativeRamBlock directReadWrite anchor changed: {old[:60]!r}')
+    ram_block_patched = ram_block_patched.replace(old, new)
+# A request in direct mode: what doAsyncReadWrite did on the caller's thread moves into runJob, which one of the disk's own threads
+# (large direct requests, where gate is already released) or still the caller (small / early non-direct seed reads) runs; see Opd2515DiskWorkers.h.
+job_from = '    uint64_t done = 0, waited = gated - entered;\n'
+job_to = '    completion->action(completion->target, completion->parameter, result, done);\n'
+require(ram_block_patched.count(job_from) == 1 and ram_block_patched.count(job_to) == 1, 'NativeRamBlock direct request anchors changed')
+job_at, job_end = ram_block_patched.index(job_from), ram_block_patched.index(job_to) + len(job_to)
+job_body = ram_block_patched[job_at:job_end]
+for old, new in (('gated - entered', 'job.waited'), ('block * 512', 'job.offset'), ('raw * 512', 'job.rawOffset'), ('completion->', 'job.done.')):
+    require(old in job_body, f'NativeRamBlock direct request: {old} missing')
+    job_body = job_body.replace(old, new)
+ram_block_patched = (ram_block_patched[:job_at] +
+                     '    const Opd2515DiskJob job = {this, buffer, block * 512, bytes, entered, gated - entered, *completion, raw * 512, mixed};\n'
+                     '    if (!direct || !workers.give(job, opd2515_disk_async_kb)) runJob(job);\n' + ram_block_patched[job_end:])
+method_at = '// A direct-mode request, without the gate (see stagePool for what it locks).'
+require(ram_block_patched.count(method_at) == 1, 'NativeRamBlock directReadWrite anchor changed')
+ram_block_patched = ram_block_patched.replace(method_at, 'void NativeRamBlock::runJob(const Opd2515DiskJob &job)\n{\n'
+                     '    IOMemoryDescriptor *const buffer = job.buffer;\n'
+                     '    const uint64_t bytes = job.bytes, entered = job.entered;\n'
+                     '    const bool out = buffer->getDirection() == kIODirectionOut;\n'
+                     '    const bool mixed = job.mixed;\n' + job_body + '}\n\n' + method_at)
 assert 'IOMallocZero(4096)' not in ram_block_patched, 'Unpatched IOMallocZero(4096) remains in NativeRamBlock.cpp'
 ram_block_src = STOR_OUT / 'NativeRamBlock.cpp'
 write_if_changed(ram_block_src, ram_block_patched)
@@ -3072,9 +3192,7 @@ objects = [
     ETH_OUT / 'eth-bindings.o',
     ETH_OUT / 'eth-addresses.o',
     BOARD_OUT / 'Opd2515GpuProbe.o',
-    agx_accel_late,
-    BOARD_OUT / 'surf-bindings.o',
-    BOARD_OUT / 'surf-addresses.o',
+    agx_accel_late, surface_bindings,
     BOARD_OUT / 'Opd2515CrashDump.o',
     BOARD_OUT / 'Opd2515DpuProbe.o',
     BOARD_OUT / 'Opd2515HwSurvey.o',
@@ -3085,10 +3203,17 @@ objects = [
     BOARD_OUT / 'Opd2515Usb.o',
     BOARD_OUT / 'Opd2515Dp.o',
     BOARD_OUT / 'Opd2515Lpm.o',
+    BOARD_OUT / 'Opd2515Dog.o',
     BOARD_OUT / 'Opd2515BootGuard.o',
+    BOARD_OUT / 'Opd2515Sleep.o',
+    BOARD_OUT / 'Opd2515PcieIdle.o',
+    BOARD_OUT / 'Opd2515DispCold.o',
+    BOARD_OUT / 'Opd2515UfsPark.o',
+    BOARD_OUT / 'Opd2515PmicIrq.o',
     BOARD_OUT / 'Opd2515Flash.o',
     BOARD_OUT / 'Opd2515Camera.o',
     camera_svc_late,
+    smc_late,
     *qcom_objs,
     BOARD_OUT / 'Opd2515Firmware.o',
     BOARD_OUT / 'Opd2515Rproc.o',
@@ -3195,10 +3320,14 @@ sources = [
     dpu_probe_src,
     hw_survey_src,
     buttons_src,
+    KITS / 'Opd2515ButtonsProto.h',
+    KITS / 'Opd2515BatteryPack.h',
     KITS / 'Opd2515IdleDisplay.h',
     KITS / 'Opd2515IdleDisplayProto.h',
+    KITS / 'Opd2515DispIdle.h',
     KITS / 'Opd2515Dp.h',
     KITS / 'Opd2515Sensors.h',
+    KITS / 'Opd2515Colour.h',
     *qcom_srcs,
     KITS / 'Opd2515FwSlot.h',
     fw_src,
@@ -3230,9 +3359,12 @@ sources = [
     KITS / 'Opd2515Camera.h',
     KITS / 'Opd2515CameraProto.h',
     KITS / 'Opd2515CameraSensorTables.h',
+    KITS / 'Opd2515CameraUse.h',
     flash_src,
     camera_src,
     camera_svc_src,
+    smc_src,
+    KITS / 'Opd2515SmcProto.h',
     KITS / 'Opd2515TelemetryProto.h',
     KITS / 'Opd2515Backlight.cpp', KITS / 'Opd2515Backlight.h',
     KITS / 'Opd2515PowerProto.h',
@@ -3257,7 +3389,8 @@ sources = [
     ABI_PATH,
     AES_ABI_PATH,
     ETH_ABI_PATH,
-    KITS / 'Opd2515AgxSurfaceSync.h',
+    KITS / 'Opd2515AgxSurface.h',
+    KITS / 'Opd2515AgxNmFallback.h',
     KITS / 'Opd2515AgxHandleIndex.h',
     KITS / 'Opd2515BoardPower.h',
     KITS / 'Opd2515FrameGovernor.h',

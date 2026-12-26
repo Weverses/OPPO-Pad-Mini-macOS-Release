@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,11 +48,24 @@ struct Opd2515WifiBss {
     uint16_t beaconInt;
     uint16_t caps;
     uint8_t  secFlags; // bit0:priv, bit1:WPA1, bit2:WPA2/RSN, bit3:SAE/WPA3
-    uint8_t  pad0;
+    uint8_t  cacheFlags;
     uint16_t ieLen;
+    uint16_t failedFreqMhz;
+    uint16_t failedGuardRemMs; // Remaining hold-down at lastSeenMs after a channel move.
     uint64_t lastSeenMs;
     uint8_t  ie[1024];
 };
+
+#ifdef __cplusplus
+constexpr uint8_t kBssFlagRevalidate = 0x01u;
+static_assert(sizeof(Opd2515WifiBss) == 0x440, "BSS cache slot size");
+static_assert(offsetof(Opd2515WifiBss, cacheFlags) == 0x31, "BSS cache flags offset");
+static_assert(offsetof(Opd2515WifiBss, ieLen) == 0x32, "BSS IE length offset");
+static_assert(offsetof(Opd2515WifiBss, failedFreqMhz) == 0x34, "BSS failed frequency offset");
+static_assert(offsetof(Opd2515WifiBss, failedGuardRemMs) == 0x36, "BSS hold-down offset");
+static_assert(offsetof(Opd2515WifiBss, lastSeenMs) == 0x38, "BSS timestamp offset");
+static_assert(offsetof(Opd2515WifiBss, ie) == 0x40, "BSS IE offset");
+#endif
 
 struct Opd2515WifiStatus {
     uint32_t state;
@@ -135,6 +149,8 @@ uint32_t opd2515_wifi_get_queued_join_gen(void);
 uint32_t opd2515_wifi_get_done_join_gen(void);
 void opd2515_wifi_req_disconnect(void);
 bool opd2515_wifi_teardown_pending(void);
+int opd2515_wifi_soc_sleep(int asleep);   // let the Wi-Fi processor power down (1), get it back (0)
+void opd2515_wifi_net_sleep(int sleeping);
 int  opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len);
 void opd2515_wifi_run_cmd(const char *subcmd);
 void opd2515_wifi_reset_state(void);

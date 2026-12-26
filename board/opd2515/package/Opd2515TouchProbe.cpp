@@ -90,7 +90,7 @@ void opd2515_touch_kick(void) {
 }
 void opd2515_touch_set_sleep(int sleep) {
     __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
-    opd_wake_kick(&gTouchWake);
+    if (opd_quiet(OPD_QUIET_TOUCH)) opd_wake_kick(&gTouchWake);
 }
 static void (*volatile gTouchHidSink)(void *) = nullptr;
 static void *volatile gTouchHidCtx = nullptr;
@@ -689,7 +689,8 @@ struct GoodixSession {
     uint8_t  claimed[kMaxTaxels] = {};
     bool     baseReady = false;
     uint32_t baseCount = 0;
-    uint16_t lastFrameSeq = 0xffffu;
+    uint32_t lastFrameTag = ~0u;
+    uint64_t frameAckAbs = 0;
     int32_t  smoothX[5] = {};
     int32_t  smoothY[5] = {};
     opd2515_touch::TouchOneEuroSlot oneEuro[5] = {};
@@ -812,6 +813,7 @@ static volatile uint32_t gSpiActiveKhz   = 4800u;
 static volatile uint32_t gSpiActiveDfs   = 0u;
 static volatile uint32_t gLastSpiUs      = 0u;
 static volatile uint32_t gHdrPollMisses  = 0u;
+static volatile uint32_t gFrameReacks    = 0u;    // frames that still stood 20 ms after they were acknowledged
 static volatile int32_t  gLastRawX       = -1;
 static volatile int32_t  gLastRawY       = -1;
 static volatile int32_t  gLastPxX        = -1;
@@ -1228,10 +1230,10 @@ static int opd2515TouchUsbconCmd(const char *line) {
         uint32_t mode = opd2515_touch_hid_get_mode();
         const char *mname = (mode == 4u) ? "trackpad" : (mode == 1u ? "touch" : (mode == 2u ? "mouse" : "both"));
         sm8845_usbcon_printf(
-            "\r\n[touch] perf: dt_p50=%u dt_p95=%u dt_p99=%u hz=%u.%u target_us=%u spi_khz=%u/%u(dfs=%u) spi_us=%u hdrPoll=%u hdrErr=(csum:%u len:%u) icRst=%u(wdt:%u) kbdWakeP50=%u kbdWakeP95=%u kbdWakeCnt=%u palm=%u(en=%u) spiErr=%u mode=%s\r\n",
+            "\r\n[touch] perf: dt_p50=%u dt_p95=%u dt_p99=%u hz=%u.%u target_us=%u spi_khz=%u/%u(dfs=%u) spi_us=%u hdrPoll=%u hdrErr=(csum:%u len:%u) reack=%u icRst=%u(wdt:%u) kbdWakeP50=%u kbdWakeP95=%u kbdWakeCnt=%u palm=%u(en=%u) spiErr=%u mode=%s\r\n",
             p50, p95, p99, hz10 / 10u, hz10 % 10u, gTargetPeriodUs,
             gSpiActiveKhz, gSpiTargetMaxHz / 1000u, gSpiActiveDfs, gLastSpiUs, gHdrPollMisses,
-            gHdrCsumErr, gHdrLenErr, gIcResetCnt, gIcWdtResetCnt,
+            gHdrCsumErr, gHdrLenErr, gFrameReacks, gIcResetCnt, gIcWdtResetCnt,
             kp50, kp95, kcnt, gPalmRejects, gPalmRejectEnable, gTouchSpiErr, mname);
         return 1;
     }
@@ -1755,16 +1757,18 @@ static bool touchIdleAllowed(GoodixSession &s) {
         __atomic_load_n(&gPenTrace, __ATOMIC_ACQUIRE) != 0u || __atomic_load_n(&gHeatmapReq, __ATOMIC_ACQUIRE) != 0u) {
         return false;
     }
-    if (!gTouchIrq.attached &&
-        !gTouchIrq.open(reinterpret_cast<volatile uint8_t *>(s.tlmmIrq.va), &gTouchWake, &opd2515_quiet_count[1])) {
-        return false;
-    }
-    return gTouchIrq.live();
+    return gTouchIrq.open(reinterpret_cast<volatile uint8_t *>(s.tlmmIrq.va), &gTouchWake, &opd2515_quiet_count[1]);
 }
 
 // After each frame. True: the controller scans slowly, and its next frame interrupts.
 __attribute__((noinline))
 static bool touchIdleStep(GoodixSession &s, bool used, uint8_t scanState) {
+    if (!gTouchIdle.chipIdle && !opd_quiet(OPD_QUIET_TOUCH)) {
+        // An asynchronous rate change may not have reached the controller.
+        if (scanState != kGoodixFrameScanIdle) gTouchActiveMs = 0u;
+        else if (gTouchActiveMs && opd_quiet_ms() - gTouchActiveMs >= 100u) touchChipActive(s);
+        return false;
+    }
     const uint64_t now = opd_quiet_ms();
     switch (opd_touch_step(&gTouchIdle, now, touchIdleAllowed(s) ? 1 : 0, used ? 1 : 0)) {
     case OPD_TOUCH_TO_IDLE:
@@ -1776,7 +1780,7 @@ static bool touchIdleStep(GoodixSession &s, bool used, uint8_t scanState) {
         break;
     default:
         // The command that ended the slow rate was not waited for: repeat it if the frames say so.
-        if (gTouchIdle.chipIdle == 0u && scanState == kGoodixFrameScanIdle && gTouchActiveMs != 0u && now - gTouchActiveMs >= 100u) {
+        if (opd_quiet(OPD_QUIET_TOUCH) && gTouchIdle.chipIdle == 0u && scanState == kGoodixFrameScanIdle && gTouchActiveMs != 0u && now - gTouchActiveMs >= 100u) {
             touchChipActive(s);
         }
         break;
@@ -2005,7 +2009,7 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
         s->baseReady = false;
         s->baseCount = 0u;
         s->downStreak = 0u;
-        s->lastFrameSeq = 0xffffu;
+        s->lastFrameTag = ~0u;
         s->hbpProto = opd2515_touch::kHbpProtoAuto;
         gHbpProtoVer = 0u;
         memset(s->baseFp, 0, sizeof(s->baseFp));
@@ -2289,13 +2293,18 @@ void touchBringupThread(void *, wait_result_t) {
     uint32_t prevCount = 0;
     uint32_t moveSeq = 0;
     bool desktopRecalDone = false;
-    bool asleep = false;
+    bool asleep = false, checkAck = false;
     uint32_t idleLooks = 0;
     for (;;) {
         const uint32_t seen = opd_wake_gen(&gTouchWake);
         opd2515_quiet_count[1].loops++;
+        if (!opd_quiet(OPD_QUIET_TOUCH)) {
+            gTouchIrq.close();
+            if (gTouchIdle.chipIdle) touchChipActive(*s);
+        }
         if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
             asleep = true;
+            checkAck = false;
             touchAsleep(*s, seen);
             continue;
         }
@@ -2303,6 +2312,9 @@ void touchBringupThread(void *, wait_result_t) {
             if (asleep || !touchIdleAllowed(*s)) {
                 gTouchIdle.usedMs = opd_quiet_ms();
                 touchChipActive(*s);
+            } else if (checkAck) {
+                // A missed ACK holds the line low: there will be no new falling edge.
+                // Keep the original 500 us peek loop until the old tag clears or needs a re-ACK.
             } else if (idleLooks > 0u) {
                 --idleLooks; // the edge came, the frame was not there yet
             } else {
@@ -2505,7 +2517,7 @@ void touchBringupThread(void *, wait_result_t) {
             IOSleep(4);
             continue;
         }
-        uint16_t peekSeq = le16(hdrPeek + 12);
+        uint32_t peekTag = opd2515_touch::legacyFrameTag(hdrPeek);
         uint16_t peekFlen = le16(hdrPeek + 6);
         bool isPenOrUplink = (hdrPeek[1] == 0x05u) || ((hdrPeek[9] & 0x10u) != 0u);
         if (gCsumStrict != 0u) {
@@ -2555,11 +2567,24 @@ void touchBringupThread(void *, wait_result_t) {
                 IOSleep(2);
                 continue;
             }
-            peekSeq = ph.seqTag;
+            peekTag = ph.frameTag;
             peekFlen = ph.frameLen;
             isPenOrUplink = (ph.frameType == 0x05u) || ph.hasUplink;
         }
-        if (hdrPeek[0] != 0x80u || peekSeq == s->lastFrameSeq) {
+        uint64_t ackNs = 0ULL;
+        const uint64_t peekAbs = mach_absolute_time();
+        if (peekAbs > s->frameAckAbs) absolutetime_to_nanoseconds(peekAbs - s->frameAckAbs, &ackNs);
+        const opd2515_touch::GoodixFrameAge age = opd2515_touch::judgeFrame(peekTag, s->lastFrameTag, ackNs / 1000000ULL);
+        checkAck = hdrPeek[0] == 0x80u && age != opd2515_touch::kFrameNew;
+        if (hdrPeek[0] == 0x80u && age == opd2515_touch::kFrameStuck) {
+            uint8_t again = 0;
+            goodixSpiWrite(*s, s->frameDataAddr, &again, 1);
+            s->frameAckAbs = mach_absolute_time();
+            const uint32_t n = gFrameReacks + 1u;
+            gFrameReacks = n;
+            if (n <= 5u || (n & 0xffu) == 0u) IOLog("OPD2515-TOUCH: frame %08x still stands, acknowledged again (#%u)\n", peekTag, n);
+        }
+        if (hdrPeek[0] != 0x80u || age != opd2515_touch::kFrameNew) {
             gHdrPollMisses = gHdrPollMisses + 1;
             uint64_t retryAbs = 0ULL;
             nanoseconds_to_absolutetime(500000ULL, &retryAbs); // 500 us fine poll
@@ -2610,7 +2635,7 @@ void touchBringupThread(void *, wait_result_t) {
             gLastSpiUs = static_cast<uint32_t>(spiNs / 1000ULL);
         }
         const uint8_t *fbuf = s->frameRx + prefix;
-        uint16_t seq = le16(fbuf + 12);
+        uint32_t tag = opd2515_touch::legacyFrameTag(fbuf);
         if (gCsumStrict != 0u) {
             const opd2515_touch::GoodixHbpHeader fh = opd2515_touch::parseGoodixHbpHeader(
                 fbuf, s->hbpProto, static_cast<uint16_t>(GoodixSession::kFrameMaxReadLen));
@@ -2636,12 +2661,12 @@ void touchBringupThread(void *, wait_result_t) {
                 }
                 continue;
             }
-            seq = fh.seqTag;
+            tag = fh.frameTag;
         }
-        if (fbuf[0] != 0x80u || seq == s->lastFrameSeq) {
+        if (fbuf[0] != 0x80u || tag == s->lastFrameTag) {
             continue;
         }
-        s->lastFrameSeq = seq;
+        s->lastFrameTag = tag;
         gHbpFrames = gHbpFrames + 1;
         if (gTouchIdle.chipIdle != 0u) s->lastFrameAbs = 0ULL; // not a frame interval of the full rate
         if (s->lastFrameAbs != 0ULL && captureAbs > s->lastFrameAbs) {
@@ -2657,6 +2682,7 @@ void touchBringupThread(void *, wait_result_t) {
         // Ack frame flag byte immediately so GT9966 starts capturing the next capacitive frame
         uint8_t zero = 0;
         goodixSpiWrite(*s, s->frameDataAddr, &zero, 1);
+        s->frameAckAbs = mach_absolute_time();
 
         if (fbuf[1] == 0x05u) {
             gPenFrameCnt = gPenFrameCnt + 1u;
@@ -2745,7 +2771,7 @@ void touchBringupThread(void *, wait_result_t) {
                 s->baseReady = true;
                 gPeakEverPos = 0; gPeakEverNeg = 0; gHbpAutoSign = 0;
                 IOLog("OPD2515-TOUCH: HBP 32x48 baseline ready (t0=%d t768=%d seq=%u)\n",
-                      s->baseFp[0] >> 4, s->baseFp[768] >> 4, seq);
+                      s->baseFp[0] >> 4, s->baseFp[768] >> 4, tag & 0xffffu);
             }
             IOSleep(8);
             continue;
@@ -2800,7 +2826,7 @@ void touchBringupThread(void *, wait_result_t) {
 
         if (__atomic_exchange_n(&gHeatmapReq, 0u, __ATOMIC_ACQ_REL) != 0) {
             sm8845_usbcon_printf("\r\n[touch] heatmap seq=%u layout=%ux%u effSign=%d maxPos=%d@(%u,%u) maxNeg=%d@(%u,%u)\r\n",
-                                 seq, rows, cols, effSign,
+                                 tag & 0xffffu, rows, cols, effSign,
                                  maxPos, posIdx / cols, posIdx % cols,
                                  maxNeg, negIdx / cols, negIdx % cols);
             // Print top 5 taxels by active signal (reuse heap s->claimed for zero stack usage)
@@ -2909,6 +2935,7 @@ void touchBringupThread(void *, wait_result_t) {
             }
         }
         if (touchIdleStep(*s, panelUsed, fbuf[3])) {
+            checkAck = true;
             idleLooks = 0u;
             continue;
         }
@@ -2951,7 +2978,7 @@ extern "C" uint32_t opd2515_touch_get_pen_uplink(uint8_t out[32], uint32_t *outL
 extern "C" int opd2515_touch_pen_set_enable(int on) {
     if (!gTouchReady || __atomic_load_n(&gActKind, __ATOMIC_ACQUIRE) != kActNone) return -1;
     __atomic_store_n(&gActKind, on ? kActPenOn : kActPenOff, __ATOMIC_RELEASE);
-    opd_wake_kick(&gTouchWake);
+    if (opd_quiet(OPD_QUIET_TOUCH)) opd_wake_kick(&gTouchWake);
     return 0;
 }
 
@@ -2963,7 +2990,7 @@ extern "C" int opd2515_touch_pen_send_cmd(const uint8_t *bytes, uint32_t len) {
     gPenCmdQ[tail & 7u].len = static_cast<uint8_t>(len);
     memcpy(gPenCmdQ[tail & 7u].data, bytes, len);
     __atomic_store_n(&gPenCmdTail, tail + 1u, __ATOMIC_RELEASE);
-    opd_wake_kick(&gTouchWake);
+    if (opd_quiet(OPD_QUIET_TOUCH)) opd_wake_kick(&gTouchWake);
     return 0;
 }
 
@@ -2998,7 +3025,7 @@ extern "C" void opd2515_touch_probe(void) {
     if (level >= 2) {
         sm8845_usbcon_register_cmd([](const char *line) {
             const int handled = opd2515TouchUsbconCmd(line);
-            if (handled) opd_wake_kick(&gTouchWake); // it may have left work for the touch thread
+            if (handled && opd_quiet(OPD_QUIET_TOUCH)) opd_wake_kick(&gTouchWake); // it may have left work for the touch thread
             return handled;
         });
         thread_t th = nullptr;

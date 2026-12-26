@@ -2,12 +2,14 @@
 """The ops below target only an OPD2515 RAM payload, not a dual-slot ESP."""
 from pathlib import Path
 import sys
+import tempfile
 import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from pack_bootimg import check_gpu_selectors
+from pack_bootimg import check_gpu_selectors, clone_or_copy
+from prepare_esp_upgrade import parse_xnu_args
 import turnipmetal as tm
 
 ENTRY = '[[entry]]\npath = "Payloads/kernel.macho"\n'
@@ -45,8 +47,23 @@ class TurnipMetalTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 tm.route(ENTRY + f'args = "{args}"')
 
+    def test_esp_upgrade_refuses_turnipmetal_ram_route(self):
+        with self.assertRaisesRegex(ValueError, "RAM"):
+            parse_xnu_args('[[entry]]\ntype = "xnu"\nargs = "agx-tm=1"')
+
+    def test_payload_copy_cannot_alias_input(self):
+        with tempfile.TemporaryDirectory() as td:
+            payload = Path(td) / "payload"
+            payload.write_bytes(b"original")
+            with self.assertRaisesRegex(ValueError, "payload"):
+                clone_or_copy(payload, payload)
+            self.assertEqual(payload.read_bytes(), b"original")
+
     def test_darwinboot_limit_in_bytes(self):
         room = 1019 - len(BASE + '  agx-tm=1')
+        check_gpu_selectors(ENTRY + 'args = "' + 'x' * 1019 + '"')
+        with self.assertRaisesRegex(ValueError, "1019"):
+            check_gpu_selectors(ENTRY + 'args = "' + 'x' * 1018 + 'é"')
         tm.route(ENTRY + f'args = "{BASE} ' + 'x' * room + '"')
         with self.assertRaises(ValueError):
             tm.route(ENTRY + f'args = "{BASE} ' + 'x' * (room - 1) + 'é"')

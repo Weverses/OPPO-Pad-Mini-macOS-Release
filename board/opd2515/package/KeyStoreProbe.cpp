@@ -19,15 +19,25 @@ extern "C" {
 // 0035-opd2515-builtin-boot-args.patch and kperf-static-if-builtin-args.patch).
 // Keeps the loader command line well under 1023 bytes while letting Apple ID, FairPlay/Anisette,
 // APNs, IDS/iMessage, Bluetooth, AirDrop, Continuity, and AirPlay daemons read kern.hv_vmm_present
-// as 0 (AMFI/WindowServer keep /defaults/vmm-present = 1). Explicit `vmm-hide=...` on the command
-// line overrides this list.
+// as 0 (AMFI/WindowServer keep /defaults/vmm-present = 1), and capping kern.osproductversion to
+// 27.2 on 26C5035r for OpenAI Skydive / Codex Computer Use so they use AXIsProcessTrusted() rather
+// than the 27.3 Beta 2+ HIServices symbols absent from 26C5035r. Explicit `vmm-hide=...` or
+// `osver-cap=...` on the command line overrides these defaults.
+// Four switches of the drivers are on here, too; =0 on the command line switches one off:
+//   platform-sleep   real sleep, every part goes off in order and comes back (Opd2515Sleep.cpp). It needs the sleep hooks in UniXNU/ArmCpu;
+//                    without them the tablet refuses to sleep, as before.
+//   opd-gpu-restart  a GPU that stands still for 6 s is restarted; only the program that caused it loses its work.
+//   opd-dispidle     a still picture: the panel at 60 Hz and ten transfers a second. A touch or movement brings the full rate back at once.
+//   opd-quiet        idle pollers share one 16 ms grid.
 char PE_builtin_boot_args[] =
     "vmm-hide=bluetoothd,BlueTool,sharingd,rapportd,wifip2pd,"
     "adid,fairplayd,fairplaydeviceidentityd,akd,apsd,identityservicesd,imagent,"
     "corebrightnessd,AirPlayXPCHelper,AirPlayUIAgent,ControlCenter,"
     "useractivityd,UniversalControl,AirPlay+Receiver,ContinuityCaptureAgent,"
     "SidecarRelay,SidecarDisplayAgent,avconferenced,callservicesd,chronod,"
-    "iPhone+Mirroring";
+    "iPhone+Mirroring "
+    "osver-cap=Skydive,SkydiveHelper,SkyComputerUseService,SkyComputerUseClient,CUALockScreenGuardian"
+    " platform-sleep=1 opd-gpu-restart=1 opd-dispidle=1 opd-quiet=1";
 
 volatile uint32_t native_keyevents_stage;
 volatile uint32_t native_keyevents_refused_opens;

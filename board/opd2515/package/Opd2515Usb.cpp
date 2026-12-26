@@ -498,6 +498,20 @@ void usbResetHook(void) {
 
 void leaveHostInternal(const char *reason);
 
+// Both host entry and platform sleep must drain device IRQs before S_HOST.
+int suspendConsole() {
+    int rc = opd2515_usb_line_close();
+    if (!rc) rc = sm8845_usbcon_suspend_for_host();
+    if (rc) opd2515_usb_line_device();
+    return rc;
+}
+
+int resumeConsole() {
+    const int rc = sm8845_usbcon_resume_from_host();
+    if (!rc) opd2515_usb_line_device();
+    return rc;
+}
+
 __attribute__((noinline))
 int enterHostInternal(uint32_t returnSec, bool enableSs, bool byOtg) {
     if (__atomic_exchange_n(&gUsb.hostBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return -16;
@@ -529,7 +543,7 @@ int enterHostInternal(uint32_t returnSec, bool enableSs, bool byOtg) {
                          returnSec, enableSs ? 1u : 0u, byOtg ? 1u : 0u);
     IOSleep(20);
 
-    const int src = sm8845_usbcon_suspend_for_host();
+    const int src = suspendConsole();
     if (src != 0) {
         sm8845_usbcon_printf("[usb] host: usbcon suspend failed rc=%d\r\n", src);
         __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
@@ -544,8 +558,7 @@ int enterHostInternal(uint32_t returnSec, bool enableSs, bool byOtg) {
     if (mrc != 0) {
         IOLockUnlock(gUsb.lock);
         (void)opd2515_psci_idle_set_mode(gUsb.savedIdleMode);
-        (void)sm8845_usbcon_resume_from_host();
-        opd2515_usb_line_device();
+        (void)resumeConsole();
         __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
         return mrc;
     }
@@ -640,8 +653,7 @@ void leaveHostInternal(const char *reason) {
     IOLockUnlock(gUsb.lock);
 
     (void)opd2515_psci_idle_set_mode(gUsb.savedIdleMode);
-    const int rrc = sm8845_usbcon_resume_from_host();
-    opd2515_usb_line_device();
+    const int rrc = resumeConsole();
     __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("[usb] host: left (%s) dur=%ums PORTSC=[0x%08x 0x%08x] CB%u_FSR=0x%x resume_rc=%d\r\n",
                          reason ? reason : "-", durMs, ps1, ps2, gUsb.smmuBank, fsr, rrc);
@@ -1569,7 +1581,6 @@ extern "C" void opd2515_usb_init(void) {
     }
     sm8845_usbcon_register_reset_hook(usbResetHook);
     sm8845_usbcon_register_cmd(cmdUsb);
-    opd2515_usb_line_init();
 }
 
 extern "C" int opd2515_usb_is_host_active(void) {
@@ -1766,4 +1777,21 @@ extern "C" __attribute__((noinline)) void opd2515_usb_format_status(char *buf, u
              tel.vbusMv, tel.ibusMa, vbusMa, idleS, idleRem,
              cid, partnerName(partner), dfp ? 1u : 0u, cableLive ? 1u : 0u, deny,
              dpO, dpP, dpH, state, version, cci, tx, txErr, errors);
+}
+
+extern "C" int opd2515_usb_console_sleep(int rest) {
+    static bool ours = false;   // called by the sleep code only, one call at a time
+    if (rest) {
+        if (ours) return 0;
+        if (__atomic_exchange_n(&gUsb.hostBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return -16;   // held until the wake: no host mode meanwhile
+        const int rc = __atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE) ? -16 : suspendConsole();
+        ours = rc == 0;
+        if (!ours) __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
+        return rc;
+    }
+    if (!ours) return 0;
+    const int rc = resumeConsole();
+    ours = false;
+    __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
+    return rc;
 }

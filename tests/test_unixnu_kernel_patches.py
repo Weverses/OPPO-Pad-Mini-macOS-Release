@@ -21,13 +21,16 @@ Validates:
 from __future__ import annotations
 
 import os
+import plistlib
 import re
+import struct
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 RELEASE_ROOT = Path(__file__).resolve().parents[1]
 BOARD_DIR = RELEASE_ROOT / "board" / "opd2515"
@@ -348,23 +351,204 @@ int main(void) {
 """
         self._run_kernel_c(shim + helper + scenario)
 
+    def test_quiet_timer_rearm(self) -> None:
+        timer = _patch_lines("0083", "osfmk/kern/mk_timer.c")
+        forget = timer[timer.index("static void\nopd_ws_forget"):timer.index("/* Timer interrupt:")]
+        end = timer.index("if (expire_time > now) {")
+        arm = timer[timer.rindex("now = mach_absolute_time();", 0, end):end].split("}", 1)[1]
+        shim = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+#define OPD_WS_TIMERS 2
+#define MK_TIMER_CONTINUOUS 1
+#define __probable(x) (x)
+typedef int spl_t;
+#define splsched() 0
+#define splx(s) ((void)(s))
+#define simple_lock(l, g) ((void)0)
+#define simple_unlock(l) ((void)0)
+#define os_atomic_andnot(p, v, order) (*(p) &= ~(v))
+static unsigned opd2515_ws_deferred, quiet;
+struct mk_timer { int id; };
+static struct { struct mk_timer *timer[2]; } opd_ws;
+static uint64_t opd_ws_defer(struct mk_timer *timer, uint64_t expire, uint64_t now) {
+    if (!quiet) return expire;
+    opd_ws.timer[1] = timer;
+    opd2515_ws_deferred |= 2;
+    return expire + 10;
+}
+"""
+        rearm = r"""
+static uint64_t rearm(struct mk_timer *timer, uint64_t expire_time, unsigned mk_timer_flags) {
+    uint64_t now = 100;
+"""
+        scenario = r"""
+    return expire_time;
+}
+int main(void) {
+    struct mk_timer a, b;
+    for (int i = 0; i < 4; ++i) {
+        opd_ws.timer[0] = &a;
+        opd_ws.timer[1] = &b;
+        opd2515_ws_deferred = 3;
+        quiet = i != 1;
+        uint64_t expire = i == 2 ? 99 : 200;
+        assert(rearm(&a, expire, i == 0 ? MK_TIMER_CONTINUOUS : 0) == expire + (i == 3 ? 10 : 0));
+        assert(!opd_ws.timer[0] && opd2515_ws_deferred == 2);
+        assert(opd_ws.timer[1] == (i == 3 ? &a : &b));
+        opd_ws_forget(opd_ws.timer[1]);
+        assert(!opd2515_ws_deferred);
+    }
+}
+"""
+        self._run_kernel_c(shim + forget + rearm + arm + scenario)
+
+    def test_quiet_usb_irq_handoff(self) -> None:
+        usb = _patch_lines("0083", "bsd/dev/sm8845_usbcon.c")
+        irq = usb[usb.index("#define USB_IRQ_CLOSED"):usb.index("void sm8845_usbcon_irq_ready(")]
+        worker = usb[usb.index("static void\nusb_mask_events"):usb.index("/* Sleep until an event")]
+        shim = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+#define os_atomic_load(p, order) __atomic_load_n(p, __ATOMIC_ACQUIRE)
+#define os_atomic_cmpxchg(p, e, v, order) __atomic_compare_exchange_n(p, &(e), v, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)
+#define os_atomic_or(p, v, order) __atomic_fetch_or(p, v, __ATOMIC_ACQ_REL)
+#define os_atomic_andnot(p, v, order) __atomic_fetch_and(p, ~(v), __ATOMIC_RELEASE)
+#define os_atomic_dec(p, order) __atomic_fetch_sub(p, 1, __ATOMIC_RELEASE)
+enum { S_RUN = 1, S_HOST, GEVNTSIZ, GEVNTCOUNT, EV_BYTES = 4096 };
+static struct { unsigned state, dwc; } u = {S_RUN, 1};
+static unsigned regs[5], writes, reads, kicks, waits, inject;
+static uint64_t usb_n_irq, usb_n_stray;
+#define DWC(reg) (reg)
+#define wr(reg, val) (writes++, regs[reg] = (val))
+#define dsb() ((void)0)
+#define usb_kick() (++kicks)
+#define delay_for_interval(t, unit) delay()
+static void delay(void);
+static unsigned rd(int reg);
+"""
+        scenario = r"""
+static void delay(void) {
+    ++waits;
+    assert(!usb_irq_enter());
+    if (inject == 2) usb_irq_leave(); // last admitted user finishes
+}
+static unsigned rd(int reg) {
+    ++reads;
+    if (inject == 1) {
+        inject = 0; // handoff after S_RUN check, before the IRQ's mask write
+        assert(sm8845_usbcon_irq_quiesce() == -16 && waits == 100);
+        assert(!usb_irq_enter());
+        sm8845_usbcon_irq_reopen();
+    }
+    return regs[reg];
+}
+int main(void) {
+    assert(!sm8845_usbcon_irq_quiesce() && !writes); // polling, never unmasked
+    sm8845_usbcon_irq_reopen();
+    usb_mask_events(false);
+    assert(!sm8845_usbcon_irq());
+    regs[GEVNTCOUNT] = 4;
+    inject = 1;
+    assert(sm8845_usbcon_irq() == 1 && usb_irq_gate == 0 && usb_n_irq == 1);
+    usb_mask_events(false);
+    inject = 2;
+    assert(usb_irq_enter());
+    assert(!sm8845_usbcon_irq_quiesce() && waits == 101);
+    assert(regs[GEVNTSIZ] == (USB_IRQ_CLOSED | EV_BYTES));
+    unsigned before = reads + writes;
+    usb_mask_events(false);
+    assert(sm8845_usbcon_irq() == -1 && reads + writes == before);
+    u.state = S_HOST;
+    assert(sm8845_usbcon_irq() == -1 && reads + writes == before);
+    u.state = S_RUN;
+    sm8845_usbcon_irq_reopen();
+    usb_mask_events(false);
+    assert(sm8845_usbcon_irq() == 1 && usb_irq_gate == 0);
+}
+"""
+        self._run_kernel_c(shim + irq + worker + scenario)
+
+    def test_quiet_usbnet_rx_kicks(self) -> None:
+        """Use the actual generation and wait protocol, injecting a kick while arming."""
+        usb = _patch_lines("0083", "bsd/dev/sm8845_usbcon.c")
+        def routine(name: str) -> str:
+            start = usb.index("void\n" + name + "(")
+            return usb[start:usb.index("\n}", start) + 2]
+
+        shim = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdatomic.h>
+#define OPD_QUIET_USB (1u << 4)
+static uint32_t opd2515_quiet_mask = OPD_QUIET_USB;
+static _Atomic uint32_t ecm_rx_wake, ecm_rx_head, ecm_rx_tail;
+static int active = 1, kicks, inject, blocks, cancels;
+#define os_atomic_inc(p, order) atomic_fetch_add_explicit(p, 1, memory_order_##order)
+#define os_atomic_load(p, order) atomic_load_explicit(p, memory_order_##order)
+#define os_atomic_xchg(p, v, order) __atomic_exchange_n(p, v, __ATOMIC_RELAXED)
+#define sm8845_usbnet_active() active
+#define thread_wakeup(event) (++kicks)
+#define assert_wait_timeout(event, mode, ms, unit) do { if (inject) sm8845_usbnet_rx_kick(); } while (0)
+#define clear_wait(thread, state) (++cancels)
+#define thread_block(next) (++blocks)
+"""
+        scenario = r"""
+int main(void) {
+    sm8845_usbnet_rx_kick();  // link changed after draining but before entering the wait
+    sm8845_usbnet_rx_wait(1000);
+    assert(kicks == 1 && !blocks);
+    inject = 1;
+    sm8845_usbnet_rx_wait(1000);
+    assert(kicks == 2 && cancels == 1 && !blocks);
+    inject = 0;
+    sm8845_usbnet_rx_wait(1000);  // consume that generation
+    sm8845_usbnet_rx_wait(1000);  // now idle
+    assert(blocks == 1);
+    active = 0;
+    sm8845_usbnet_rx_wait(1000);
+    active = 1;
+    opd2515_quiet_mask = 0;
+    sm8845_usbnet_rx_wait(1000);
+    opd2515_quiet_mask = OPD_QUIET_USB;
+    ecm_rx_head = 1;
+    sm8845_usbnet_rx_wait(1000);
+    assert(blocks == 1);
+}
+"""
+        self._run_kernel_c(shim + routine("sm8845_usbnet_rx_kick") + "\n" +
+                           routine("sm8845_usbnet_rx_wait") + scenario)
+
     def test_quiet_idle_window_edges(self) -> None:
         # Compile the actual added cpu.c block, with a nanosecond clock and no hardware.
         patch = (XNU_DIR / "0083-opd2515-quiet-idle.patch").read_text()
         cpu = patch.split("+++ b/osfmk/arm64/cpu.c\n", 1)[1].split("diff --git ", 1)[0]
         added = "\n".join(line[1:] for line in cpu.splitlines() if line.startswith("+"))
-        block = added[added.index("static const uint32_t opd_gap_cpus"):added.index("void opd2515_psci_idle_wfi(")]
+        block = added[added.index("static const uint32_t opd_gap_cpus"):]
         shim = """
 #include <stdint.h>
 #include <stdio.h>
 #define OPD_PSCI_CPUS 8
 static uint64_t now_ns;
-#define mach_absolute_time() now_ns
+static unsigned samples, entries;
+static void opd_psci_idle_enter(unsigned cpu, uint64_t pop) { ++entries; }
+#define mach_absolute_time() (++samples, now_ns)
 #define absolutetime_to_nanoseconds(t, p) (*(p) = (t))
 #define nanoseconds_to_absolutetime(t, p) (*(p) = (t))
 """
         scenario = """
 int main(void) {
+    opd2515_psci_idle_wfi(1, 0);
+    if (opd2515_idle_gaps_active() || samples || entries != 1 || opd_gap_exits[1]) return 2;
+    opd2515_idle_gaps(1, NULL, NULL, NULL, NULL, NULL, NULL);
+    opd2515_psci_idle_wfi(1, 0);
+    if (!opd2515_idle_gaps_active() || entries != 2 || opd_gap_exits[1] != 1) return 3;
+    opd2515_idle_gaps(-1, NULL, NULL, NULL, NULL, NULL, NULL);
+    samples = 0;
+    opd2515_psci_idle_wfi(1, 0);
+    if (opd2515_idle_gaps_active() || samples || entries != 3 || opd_gap_exits[1] != 1) return 4;
     // Prime cores idle at 1 and 2 ms. Reset at 20 ms while perf cores still run.
     opd_gap_entry[6] = 1000000;
     opd_gap_entry[7] = 2000000;
@@ -502,6 +686,47 @@ int main(void) {
                 "#if 0",
                 "ENOENT",
             ],
+            "0043-opd2515-osproductversion-cap-proc-filter.patch": [
+                "opd2515_osver_cap.h",
+                "opd2515_osver_cap_resolve",
+                "opd2515_osver_cap_hits",
+                "osver-cap",
+                "26C5035r",
+                "27.2",
+                "__builtin_arm_yield()",
+            ],
+            "0044-opd2515-cs-bitmap-skip-text-fixup-pages.patch": [
+                "cs_text_fixup_page_targeted",
+                "cs_timebase_page_has_fixup",
+                "fixup_skip_bitmap",
+                "CS_BITMAP_CHECK",
+                "CS_BITMAP_SET",
+            ],
+            "0049-opd2515-gear-picture-in-data.patch": [
+                "pexpert/pexpert/GearImage.h",
+                '__attribute__((section("__DATA,__data")))',
+            ],
+            "0060-opd2515-busy-threads-to-prime.patch": [
+                "unsigned int opd2515_amp_busy = 1;",
+                "thread->th_sched_bucket != TH_BUCKET_SHARE_DF || opd2515_amp_busy == 0",
+                "get_threadtask(thread) == kernel_task",
+            ],
+            "0050-opd2515-platform-sleep.patch": [
+                "arm64_platform_sleep_hook(TRUE);",
+                "arm_init_cpu(cpu_data_ptr, 0);",
+                "arm64_platform_sleep_hook(FALSE);",
+                "gSleepDisabledFlag && opd2515_sleep_ready == 0",
+            ],
+            "0051-opd2515-usbcon-frames-stopped.patch": [
+                "now - still_since >= 2000000ULL",
+                "now - last_reconn_us >= 10000000ULL",
+                'usbcon_soft_reconnect("frames stopped");',
+            ],
+            "0052-opd2515-sleep-late-clients.patch": [
+                "if (IS_ROOT_DOMAIN && fNotifyClientArray) {",
+                "fResponseArray->getObject(i) != kOSBooleanTrue && client != NULL",
+                "getPMRootDomain()->getNotificationClientName(client)",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")
@@ -545,6 +770,7 @@ int main(void) {
         if gitmodules.is_file():
             gm_text = gitmodules.read_text(encoding="utf-8")
             for sub, name in (
+                ("drivers/ArmCpu", "ArmCpu"),
                 ("drivers/DarwinBoot", "DarwinBoot"),
                 ("drivers/RamBlock", "RamBlock"),
                 ("kits/ArmSmmu4K", "ArmSmmu4K"),
@@ -578,6 +804,26 @@ int main(void) {
             self.assertIn(anchor, rb, f"NativeRamBlock.cpp missing build-opd2515-drivers.py anchor #{idx}")
             rb = rb.replace(anchor, "/*PATCHED*/", 1)
         self.assertNotIn("IOMallocZero(4096)", rb, "Unpatched IOMallocZero(4096) remains in NativeRamBlock.cpp")
+
+    def test_ramblock_disk_anchors_match(self) -> None:
+        rb_cpp = UNIXNU_DIR / "drivers" / "RamBlock" / "NativeRamBlock.cpp"
+        if not rb_cpp.is_file():
+            self.skipTest("work/UniXNU/drivers/RamBlock not checked out")
+        rb = rb_cpp.read_text(encoding="utf-8")
+        for anchor in (
+            "          stageFree = (1u << stageCount) - 1;",
+            "    uint64_t done = 0, waited = gated - entered;\n",
+            "    completion->action(completion->target, completion->parameter, result, done);\n",
+            "// A direct-mode request, without the gate (see stagePool for what it locks).",
+            "  uint8_t *buf = takeStage();\n",
+            "  StoreOps store; store.cached = writeBack;\n",
+            "  if (!write && bytes > (uint64_t) kStagePages * 4096) {",
+            "  giveStage(buf);\n  return *actual == bytes",
+            "    bool cached = false;\n    bool read(uint64_t b, uint32_t n, void *d) { ",
+            "    bool write(uint64_t b, uint32_t n, const void *s) { return cached",
+            "  static constexpr unsigned kReadExtra = 3;",
+        ):
+            self.assertEqual(rb.count(anchor), 1, f"build-opd2515-drivers.py needs exactly one: {anchor!r}")
 
     def test_xnuprelink_unit_tests_pass(self) -> None:
         xp_dir = UNIXNU_DIR / "kits" / "XnuPrelink"
@@ -625,6 +871,41 @@ int main(void) {
             self.assertNotIn(forbidden, procs, f"vmm-hide must never hide {forbidden!r}")
         for tok in procs:
             self.assertLessEqual(len(tok), 31, f"vmm-hide token exceeds 31-char proc_best_name limit: {tok!r}")
+
+        oc = re.search(r'(?:^|\s)osver-cap=(\S+)', builtin_val)
+        self.assertIsNotNone(oc, f"PE_builtin_boot_args missing osver-cap=...: {builtin_val!r}")
+        osver_cap = oc.group(1)
+        self.assertLessEqual(
+            len(osver_cap), 1023,
+            f"osver-cap value exceeds 0043 1023-byte truncation cap ({len(osver_cap)} bytes)",
+        )
+        cap_procs = set(osver_cap.split(","))
+        for req in ("Skydive", "SkydiveHelper", "SkyComputerUseService", "SkyComputerUseClient", "CUALockScreenGuardian"):
+            self.assertIn(req, cap_procs, f"osver-cap missing required process {req!r}")
+        words = builtin_val.split(" ")   # a missing blank between two of the strings would swallow a switch
+        for switch in ("platform-sleep=1", "opd-gpu-restart=1", "opd-dispidle=1", "opd-quiet=1"):
+            self.assertIn(switch, words, f"PE_builtin_boot_args missing {switch}")
+        self.assertNotIn("opd-dog", builtin_val, "patch 0048 reads opd-dog from the loader's line only: it belongs into board.toml")
+        for forbidden in ("launchd", "WindowServer", "amfid", "watchdogd", "ChatGPT"):
+            self.assertNotIn(forbidden, cap_procs, f"osver-cap must not cap {forbidden!r}")
+        for tok in cap_procs:
+            self.assertLessEqual(len(tok), 31, f"osver-cap token exceeds 31-char proc_best_name limit: {tok!r}")
+        self.assertNotIn("Skydive", procs, "vmm-hide must never hide Skydive (breaks ParavirtualizedVideoEncoder)")
+
+        # 1b. VideoToolbox LowLatencyRateControl three-gate contract:
+        #     Gate 1: VtHost advertises Apple AVE encoder IDs (VideoProcessing whitelist);
+        #     Gate 2: Opd2515VideoProbe publishes exact 14-char "arm-io,vmapple" (NOT "arm-io,vmapple1")
+        #             on IODeviceTree:/arm-io for VCPRealtimeEncoder passthrough.
+        vt_wire = (BOARD_DIR / "package" / "qcom_iris" / "kernel" / "VtWire.h").read_text(encoding="utf-8")
+        vt_host = (BOARD_DIR / "package" / "qcom_iris" / "kernel" / "VtHost.cpp").read_text(encoding="utf-8")
+        vid_probe = (BOARD_DIR / "package" / "Opd2515VideoProbe.cpp").read_text(encoding="utf-8")
+        self.assertIn("com.apple.videotoolbox.videoencoder.ave.avc", vt_wire)
+        self.assertIn("com.apple.videotoolbox.videoencoder.ave.hevc", vt_wire)
+        self.assertNotIn("com.unixnu.videoencoder.iris.avc", vt_host)
+        self.assertNotIn("com.unixnu.videoencoder.iris.hevc", vt_host)
+        self.assertIn('kArmIoVmappleCompat[15] = "arm-io,vmapple";', vt_wire)
+        self.assertNotIn('"arm-io,vmapple1"', vid_probe)
+        self.assertIn("kArmIoVmappleCompat", vid_probe)
 
         # 2. board.toml kernel_args stays well under DarwinBoot's 1023-byte CommandLine limit
         #    and carries the appstoreagent cross-container fixup.
@@ -712,6 +993,54 @@ int main(void) {
         self.assertFalse(bg_changed2)
         self.assertEqual(bg_patched2, bg_patched)
 
+    def test_esp_upgrade_rejects_data_reset_args(self) -> None:
+        with mock.patch.object(sys, "path", [str(RELEASE_ROOT / "scripts"), *sys.path]):
+            import prepare_esp_upgrade as peu
+
+        # RamBlock 9e5962d NativeRamBlock.cpp:269-272 discards the Data overlay for
+        # 1 and 2. XNU pexpert/gen/bootargs.c also accepts bare keys and other radices.
+        entry = '[[entry]]\ntype = "xnu"\nargs = "{}"\n'
+        for arg in (
+            "data-reset=1", "data-reset=2", "data-reset", "data-reset=01",
+            "data-reset=0x2", "data-reset=0b1", "data-reset=1 data-reset=0",
+            "data-reset=0 data-reset=2", r"data\u002dreset=1", r"-v\tdata-reset=2",
+        ):
+            with self.subTest(arg=arg), self.assertRaises(ValueError):
+                peu.parse_xnu_args(entry.format(f"-v\t{arg} debug=0"))
+
+        # Only the selected XNU args are staged. An install menu can have its
+        # own confirmation arguments, and unrelated keys/values must survive.
+        safe = "-v  data-reset=0 my-data-reset=1 data-reset-log=2 other=data-reset=1"
+        menu = entry.format(safe) + '[[entry]]\nid = "install"\nconfirm_args = ["data-reset=1"]\n'
+        self.assertEqual(peu.parse_xnu_args(menu), safe)
+
+    def test_esp_upgrade_refuses_reset_before_staging(self) -> None:
+        import io
+        import tempfile
+
+        with mock.patch.object(sys, "path", [str(RELEASE_ROOT / "scripts"), *sys.path]):
+            import prepare_esp_upgrade as peu
+
+        def extract(_image: Path, dest: Path) -> str:
+            for name in peu.PAYLOAD_FILES:
+                (dest / name).write_bytes(b"payload")
+            return '[[entry]]\ntype = "xnu"\nargs = "-v data-reset=1"\n'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            image, out = Path(tmp) / "once.img", Path(tmp) / "stage"
+            image.touch()
+            argv = ["prepare_esp_upgrade.py", str(image), "--out", str(out)]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+                mock.patch.object(sys, "stderr", io.StringIO()) as err,
+                mock.patch.object(peu, "extract_ramdisk_bytes", return_value=b""),
+                mock.patch.object(peu, "extract_from_fat32", extract),
+            ):
+                self.assertNotEqual(peu.main(), 0)
+            self.assertIn("data-reset", err.getvalue())
+            self.assertFalse(out.exists())
+
     def test_esp_ui_scale_with_inline_comment(self) -> None:
         sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
         import prepare_esp_upgrade as peu
@@ -758,6 +1087,21 @@ int main(void) {
                 })
                 self.assertEqual(after, before)
                 self.assertEqual(peu.ensure_boot_guard(updated), (updated, False))
+
+    def test_panel_mask_matches_coloros_codec(self) -> None:
+        import hashlib
+        import runpy
+        import struct
+
+        # Independent reference: ColorOS 17.0.2.300 RcMaskEncodeImage on the
+        # fitted 1680x2520 A8 mask, four 420 px slices. No vendor assets needed.
+        mask = runpy.run_path(str(BOARD_DIR / "package" / "panel_mask.py"))
+        offsets, words = mask["encode_panel"]()
+        self.assertEqual(offsets, [0, 242, 355, 468, 710, 954, 956, 958])
+        self.assertEqual(len(words), 1202)
+        data = struct.pack("<1202Q", *words)
+        self.assertEqual(hashlib.sha256(data).hexdigest(),
+                         "e34f2c58d3a3c94162a214066a7f99e85575a5ec3c7353dabcddb531495113e7")
 
     def test_display_rounded_corners_text_fixups_and_adt(self) -> None:
         board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")
@@ -810,6 +1154,18 @@ int main(void) {
         # 3. Required rounded-corner, orientation-aware Menu Bar height, ATLM cursor & DP mirroring fixups (26C5035r)
         # QuartzCore IOMFBDisplay::clone_update: allow MetalContext::copy_surface GPU fallback for Display Mirroring
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x5DFDE50), parsed)
+        # QuartzCore IOMFBDisplay::use_assembly_surface: force GPU assembly when render rect != output rect
+        # (enables 2.5x 1344x2016 / 2.625x 1280x1920 HiDPI without patching detachable_layer_impl)
+        self.assertIn("dyld_shared_cache_arm64e.03,5de5d24,09030037,18000014", entries)
+        self.assertIn(("dyld_shared_cache_arm64e.03", 0x5DE5D24), parsed)
+        self.assertNotIn(("dyld_shared_cache_arm64e.03", 0x5AFAC80), parsed)
+        self.assertEqual(0x5DE5D24 % 4, 0)
+        use_asm_orig, use_asm_repl = parsed[("dyld_shared_cache_arm64e.03", 0x5DE5D24)]
+        self.assertEqual((len(use_asm_orig), len(use_asm_repl)), (4, 4))
+        self.assertEqual(
+            (use_asm_orig, use_asm_repl),
+            (bytes.fromhex("09030037"), bytes.fromhex("18000014")),
+        )
         # CoreUI part=9 (Dynamic Island) suppression
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x6FCD28C), parsed)
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x6FCD7B4), parsed)
@@ -862,6 +1218,17 @@ int main(void) {
             parsed[("rapportd", 0xDB3BC)],
             (bytes.fromhex("c0110054"), bytes.fromhex("1f2003d5")),
         )
+        # rapportd AirDrop _appSvcPrePair._tcp bidirectional discovery fixups
+        self.assertIn(("rapportd", 0xF77CC), parsed)
+        self.assertEqual(
+            parsed[("rapportd", 0xF77CC)],
+            (bytes.fromhex("c1050054"), bytes.fromhex("61000054")),
+        )
+        self.assertIn(("rapportd", 0x1290B4), parsed)
+        self.assertEqual(
+            parsed[("rapportd", 0x1290B4)],
+            (bytes.fromhex("e0031aaa"), bytes.fromhex("e0031faa")),
+        )
         # UniXNU 26C5035r profile includes zero-conflict USB-C networking / iOS host kexts when checked out
         prof_toml = UNIXNU_DIR / "profiles" / "os" / "macos-27.3-26C5035r" / "profile.toml"
         if prof_toml.is_file():
@@ -873,6 +1240,107 @@ int main(void) {
                 "com.apple.macos.driver.AppleUSBEthernetHost",
             ):
                 self.assertIn(f'"{kext_id}"', prof_txt, f"profile.toml missing USB-C Continuity kext {kext_id}")
+
+    def test_display_override_plist_contents(self) -> None:
+        """Directly parse tools/tablet/DisplayVendorID-610/DisplayProductID-2515 via plistlib."""
+        override_plist = (
+            RELEASE_ROOT
+            / "tools"
+            / "tablet"
+            / "DisplayVendorID-610"
+            / "DisplayProductID-2515"
+        )
+        self.assertTrue(override_plist.is_file(), f"missing display override plist: {override_plist}")
+        data = plistlib.loads(override_plist.read_bytes())
+        self.assertIsInstance(data, dict)
+        self.assertEqual(data.get("DisplayVendorID"), 0x610)
+        self.assertEqual(data.get("DisplayProductID"), 0x2515)
+
+        product_name = data.get("DisplayProductName")
+        self.assertIsInstance(product_name, str)
+        self.assertTrue(product_name.strip(), "DisplayProductName must be non-empty")
+        self.assertEqual(data.get("IOGFlags"), 4)
+
+        # Default resolution: 840x1260 logical (native 2.0x HiDPI on 1680x2520 panel)
+        self.assertEqual(
+            data.get("default-resolution"),
+            struct.pack(">III", 840, 1260, 0),
+        )
+
+        # Scaled HiDPI backing resolutions: 1344x2016 (2.5x) and 1280x1920 (2.625x)
+        scale_res = data.get("scale-resolutions")
+        self.assertIsInstance(scale_res, list)
+        expected_entries = [
+            struct.pack(">II", 1344, 2016),  # 2.5x HiDPI backing (672x1008 @ 2x)
+            struct.pack(">II", 1280, 1920),  # 2.625x HiDPI backing (640x960 @ 2x)
+        ]
+        self.assertEqual(scale_res, expected_entries)
+        for entry in scale_res:
+            self.assertIsInstance(entry, bytes)
+            self.assertEqual(len(entry), 8)
+            w, h = struct.unpack(">II", entry)
+            self.assertGreater(w, 0)
+            self.assertGreater(h, 0)
+            self.assertLessEqual(w, 1680, f"backing width {w} exceeds native 1680 px")
+            self.assertLessEqual(h, 2520, f"backing height {h} exceeds native 2520 px")
+
+    def test_build_identity_without_release_tags(self) -> None:
+        import ast
+        import hashlib
+        import tempfile
+        from unittest import mock
+
+        # Importing the whole driver builder would start a macOS kernel build.
+        # Compile just the production identity function against real Git checkouts.
+        tree = ast.parse(BUILD_DRIVERS_PY.read_text(encoding="utf-8"))
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "_detect_opd_build_identity")
+        ns = dict(os=os, subprocess=subprocess, hashlib=hashlib, Path=Path)
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(BUILD_DRIVERS_PY), "exec"), ns)
+        detect = ns[fn.name]
+
+        def git(repo: Path, *args: str) -> str:
+            return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"HOME": tmp, "PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1"}, clear=True
+        ):
+            tagged, shallow = Path(tmp) / "source", Path(tmp) / "shallow"
+            package = Path("board/opd2515/package")
+            (tagged / package).mkdir(parents=True)
+            (tagged / package / "driver.cpp").write_text("original")
+            git(tagged, "init", "-q")
+            git(tagged, "add", "board")
+            git(tagged, "config", "user.name", "Test")
+            git(tagged, "config", "user.email", "test@example.invalid")
+            git(tagged, "commit", "-qm", "fixture")
+            git(tagged, "tag", "v0.5.2")
+            git(tagged, "clone", "-q", "--depth=1", "--no-tags", tagged.as_uri(), str(shallow))
+            sha = git(shallow, "rev-parse", "--short=8", "HEAD")
+            script = Path("board/opd2515/scripts") / BUILD_DRIVERS_PY.name
+            ns["__file__"] = str(shallow / script)
+            ns["KITS"] = tagged / package
+            self.assertEqual(detect(), (sha, "v0.5.2", f"{sha}-clean", False))
+
+            # A tagless personal build must not claim v0.5.0 (issue #139).
+            ns["KITS"] = shallow / package
+            with self.subTest(case="no tags"):
+                self.assertEqual(detect(), (sha, "unknown", f"{sha}-clean", False))
+
+            # A second checkout must not supply a tag or hide dirty board sources.
+            git(tagged, "commit", "--allow-empty", "-qm", "unrelated version")
+            git(tagged, "tag", "v0.6.0")
+            ns["__file__"] = str(tagged / script)
+            (shallow / package / "driver.cpp").write_text("edited")
+            with self.subTest(case="separate script checkout"):
+                actual_sha, release, build_id, dirty = detect()
+                self.assertEqual((actual_sha, release, dirty), (sha, "unknown", True))
+                self.assertRegex(build_id, rf"^{sha}-[0-9a-f]{{8}}$")
+
+            os.environ.update(OPD_BUILD_SHA="abcd1234", OPD_BUILD_RELEASE="v0.5.3")
+            self.assertEqual(detect()[:2], ("abcd1234", "v0.5.3"))
+            os.environ["OPD_BUILD_ID"] = "ota-test"
+            self.assertEqual(detect(), ("abcd1234", "v0.5.3", "ota-test", False))
 
     def test_build_identity_wiring_and_parser(self) -> None:
         # 1. Static invariants across build-opd2515-drivers.py, Opd2515HwMon.cpp, and build_and_audit.sh
@@ -978,6 +1446,239 @@ int main(void) {
             "+\t\t\t\t\tif (kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING) {\n+\t\t\t\t\t\tgoto done;\n+\t\t\t\t\t}",
             req_body,
         )
+
+    def test_osproductversion_cap_same_source_host_behavior(self) -> None:
+        """Compile and run the exact opd2515_osver_cap.h from patch 0043 under ASan+UBSan."""
+        import shutil
+        import tempfile
+
+        patch_path = XNU_DIR / "0043-opd2515-osproductversion-cap-proc-filter.patch"
+        patch_text = patch_path.read_text(encoding="utf-8")
+
+        # Extract bsd/kern/opd2515_osver_cap.h verbatim from the unified diff.
+        m = re.search(
+            r"^diff --git a/bsd/kern/opd2515_osver_cap\.h b/bsd/kern/opd2515_osver_cap\.h\n"
+            r"(?:[^\n]*\n)*?@@ [^\n]+ @@\n(.*?)(?=^diff --git |\Z)",
+            patch_text,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(m, "0043 patch missing bsd/kern/opd2515_osver_cap.h diff block")
+        assert m is not None
+        header_lines = [
+            line[1:] for line in m.group(1).splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        ]
+        header_src = "\n".join(header_lines) + "\n"
+        self.assertIn("opd2515_osver_cap_resolve", header_src)
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available for same-source opd2515_osver_cap.h test")
+
+        harness = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "opd2515_osver_cap.h"
+
+int main(void) {
+    const char *list = "Skydive,SkydiveHelper,SkyComputerUseService,CUALockScreenGuardian,Codex+Computer+Use";
+
+    /* Positive cases on macOS 27.3 Beta 1 (26C5035r) */
+    const char *r1 = opd2515_osver_cap_resolve(list, "Skydive", "26C5035r", "27.3");
+    assert(r1 != NULL && strcmp(r1, "27.2") == 0);
+    const char *r2 = opd2515_osver_cap_resolve(list, "SkydiveHelper", "26C5035r", "27.3.0");
+    assert(r2 != NULL && strcmp(r2, "27.2") == 0);
+    const char *r3 = opd2515_osver_cap_resolve(list, "SkyComputerUseService", "26C5035r", "27.3");
+    assert(r3 != NULL && strcmp(r3, "27.2") == 0);
+    const char *r4 = opd2515_osver_cap_resolve(list, "CUALockScreenGuardian", "26C5035r", "27.3");
+    assert(r4 != NULL && strcmp(r4, "27.2") == 0);
+
+    /* '+' space escape matches space in proc_best_name, not literal '+' or '_' */
+    const char *r5 = opd2515_osver_cap_resolve(list, "Codex Computer Use", "26C5035r", "27.3");
+    assert(r5 != NULL && strcmp(r5, "27.2") == 0);
+    assert(opd2515_osver_cap_resolve(list, "Codex_Computer_Use", "26C5035r", "27.3") == NULL);
+
+    /* Non-matching processes and prefix/suffix traps must stay uncapped */
+    assert(opd2515_osver_cap_resolve(list, "launchd", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "WindowServer", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "ChatGPT", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Sky", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive2", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, NULL, "26C5035r", "27.3") == NULL);
+
+    /* Self-disables automatically on any other OS build (e.g. 26C5056a Beta 3 / 26C62 final) */
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C62", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C5056a", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26A434", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", NULL, "27.3") == NULL);
+
+    /* Self-disables on any other product version (including "27.30" prefix trap) */
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C5035r", "27.2") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C5035r", "27.4") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C5035r", "27.30") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C5035r", "26.5") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C5035r", "") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C5035r", NULL) == NULL);
+
+    /* Hot-disable tokens and malformed comma lists */
+    assert(opd2515_osver_cap_resolve("0", "Skydive", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve("none", "Skydive", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve("", "Skydive", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(NULL, "Skydive", "26C5035r", "27.3") == NULL);
+    const char *r6 = opd2515_osver_cap_resolve(",,Skydive,,", "Skydive", "26C5035r", "27.3");
+    assert(r6 != NULL && strcmp(r6, "27.2") == 0);
+    assert(opd2515_osver_cap_resolve(",,,", "Skydive", "26C5035r", "27.3") == NULL);
+
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "opd2515_osver_cap.h").write_text(header_src, encoding="utf-8")
+            c_file = tmp_dir / "test_osver_cap.c"
+            bin_file = tmp_dir / "test_osver_cap"
+            c_file.write_text(harness, encoding="utf-8")
+            compile_cmd = [
+                cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes",
+                "-Wmissing-prototypes", "-Wcast-qual", "-fsanitize=address,undefined",
+                f"-I{tmp_dir}", str(c_file), "-o", str(bin_file),
+            ]
+            c_res = subprocess.run(compile_cmd, capture_output=True, text=True, timeout=30)
+            self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stdout}\n{c_res.stderr}")
+            r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
+
+    def test_usbcon_reconnect_backoff_same_source_host_behavior(self) -> None:
+        """Run the self-heal block of usbcon_thread() as the patch series leaves it, on a simulated clock.
+
+        Expected values: the first retries keep the 6 s and 8 s of patch 0016. A wall charger never sends a
+        SETUP packet (USB 2.0, 9.3: only a host does), so the retries have to become rare there, but must not end.
+        """
+        import shutil
+        import tempfile
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc or not shutil.which("git"):
+            self.skipTest("No C compiler or git available for the same-source usbcon test")
+
+        source_path = "bsd/dev/sm8845_usbcon.c"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env["GIT_CEILING_DIRECTORIES"] = str(tmp_dir.parent)
+            # The series creates this file, so it can be put together without the XNU sources.
+            for name in _parse_series(SERIES_FILE):
+                if f"+++ b/{source_path}" not in (XNU_DIR / name).read_text(encoding="utf-8"):
+                    continue
+                res = subprocess.run(
+                    ["git", "apply", f"--include={source_path}", str(XNU_DIR / name)],
+                    cwd=tmp_dir, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(res.returncode, 0, f"{name}: {res.stderr}")
+            source = (tmp_dir / source_path).read_text(encoding="utf-8")
+
+            thread = source[source.index("\nusbcon_thread(__unused void *arg"):]
+            locals_c = thread[thread.index("{") + 1:thread.index("\twhile (")]
+            start = thread.index("\t\t/* Auto soft-reconnect on sustained disconnect")
+            # Exclude the optional interrupt wait, not the stopped-frame recovery before it.
+            block = thread[start:thread.index("\t\tif ((opd2515_quiet_mask & OPD_QUIET_USB)", start)]
+            manual = thread[thread.index("sreq == 3u) {") + len("sreq == 3u) {"):]
+            manual = manual[:manual.index("\n\t\t}")]
+
+            harness = r'''
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define os_atomic_load(p, order) (*(p))
+#define PE_parse_boot_argn(name, value, size) ((void)(value), 0)
+#define DWC(reg) (reg)
+#define DSTS 0u
+#define S 1000000ull
+static struct { uint32_t configured, setups; } u;
+static uint64_t usbcon_quiet_until, clock_us, at[4096];
+static uint32_t dsts, count, failed;
+static uint64_t now_us(void) { return clock_us; }
+static uint32_t rd(uint32_t reg) { (void)reg; return dsts; }
+static void usbcon_soft_reconnect(const char *why) {
+    (void)why;
+    if (count < 4096u) at[count++] = clock_us;
+    clock_us += 60000u; /* the detach time of the real one */
+}
+static int manual;
+static void host_side(void);
+static void run(uint64_t end) {
+    memset(&u, 0, sizeof(u));
+    clock_us = S; dsts = 0; count = 0; manual = 0;
+    @LOCALS@
+    for (; clock_us < end; clock_us += 4000u) { /* the thread's idle step */
+        host_side();
+        if (manual) { /* sysctl kern.opd2515_usbcon_reconnect=1 */
+            manual = 0;
+            @MANUAL@
+        }
+        @BLOCK@
+    }
+}
+static int scene;
+static void host_side(void) {
+    if (scene == 1) { u.configured = 1; dsts = (uint32_t)((clock_us / 125u) & 0x3fffu) << 3; } /* frames go on */
+    if (scene == 2 && clock_us > 3600 * S) u.setups = 5; /* a host that gives up in the middle */
+    if (scene == 3) { u.configured = 1; dsts = 3u << 18; } /* U3, the frame number stands still */
+    if (scene == 4 && clock_us > 3600 * S && clock_us <= 3600 * S + 4000u) manual = 1;
+}
+#define CHECK(c) do { if (!(c)) { printf("FAIL scene %d: %s (count=%u)\n", scene, #c, count); failed = 1; } } while (0)
+int main(void) {
+    /* 0: one hour on a wall charger. */
+    scene = 0; run(3601 * S);
+    CHECK(count >= 4u && at[0] <= 8 * S);
+    for (uint32_t i = 1; i < count; i++) {
+        uint64_t gap = at[i] - at[i - 1];
+        if (i < 4u) CHECK(gap >= 8 * S && gap < 9 * S);
+        if (i > 1u) CHECK(gap + 100000u >= at[i - 1] - at[i - 2]);
+        if (gap > 65 * S) CHECK(!"no attempt for more than 65 s");
+    }
+    if (count) CHECK(3601 * S - at[count - 1] <= 65 * S);
+    CHECK(count <= 3600u / 60u + 12u);
+    printf("wall charger, 1 h: %u reconnects\n", count);
+
+    /* 1: a configured link in use is left alone. */
+    scene = 1; run(600 * S);
+    CHECK(count == 0u);
+
+    /* 2: after an hour on the charger a host talks once, but never configures: quick attempts again, then rare ones. */
+    scene = 2; run(7201 * S);
+    uint32_t i = 0;
+    while (i < count && at[i] <= 3600 * S) i++;
+    CHECK(i + 3u < count && at[i] <= 3665 * S);
+    if (i + 3u < count) CHECK(at[i + 3u] - at[i] < 27 * S);
+    CHECK(count - i <= 3600u / 60u + 12u);
+
+    /* 3: the suspended link keeps its own 8 s and 10 s. */
+    scene = 3; run(100 * S);
+    CHECK(count >= 8u && count <= 10u);
+
+    /* 4: the sysctl after an hour on the charger: at once, and quick attempts after it. */
+    scene = 4; run(3800 * S);
+    for (i = 0; i < count && at[i] <= 3600 * S; i++) { }
+    CHECK(i + 3u < count && at[i] <= 3601 * S);
+    if (i + 3u < count) CHECK(at[i + 3u] - at[i] < 27 * S);
+    return failed;
+}
+'''.replace("@LOCALS@", locals_c).replace("@MANUAL@", manual).replace("@BLOCK@", block)
+            c_file = tmp_dir / "usbcon_backoff.c"
+            bin_file = tmp_dir / "usbcon_backoff"
+            c_file.write_text(harness, encoding="utf-8")
+            c_res = subprocess.run(
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(c_file), "-o", str(bin_file)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stderr}")
+            r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
 
 
 if __name__ == "__main__":

@@ -45,6 +45,10 @@ void opd2515_battery_dump(void);
 void opd2515_battery_scan(void);
 void opd2515_stage6_init(void);
 void opd2515_stage6_autostart_mic(void);
+int  opd2515_mic_state(void);   // 0 off, 1 starting or stopping, 2 records
+void opd2515_mic_want(int on);
+void opd2515_mic_clocks_off(void);
+int  opd2515_audio_sleep(int sleeping);   // 1: stops the microphone and the playback graphs, 0 = the DSP may rest; 0: starts what ran before
 void opd2515_wifi_autostart(void);
 void opd2515_bt_init(void);
 void opd2515_video_init(void);
@@ -92,10 +96,14 @@ void opd2515_adsp_get_health(uint8_t *out_glink_up, uint8_t *out_glink_broken,
                              uint8_t *out_aud_running, uint32_t *out_aud_inflight,
                              uint64_t *out_aud_done, uint64_t *out_aud_last_done_ms,
                              uint64_t *out_aud_overruns, uint32_t *out_glink_dropped);
+int  opd2515_rproc_assign_adsp_heap(uint64_t phys, uint64_t size);
 
 // A6.2 DisplayPort Audio (DISPLAY_PORT-RX-0) bridge on ADSP AudioReach
 void opd2515_rproc_dp_audio_allow(int allow);
 void opd2515_rproc_dp_audio_get_stats(uint32_t *out_state, uint64_t *out_sent, uint64_t *out_done, uint64_t *out_errs);
+
+// Smart PA live orientation hook (called by Opd2515Sensors publishOrient with macOS 0..3 orient)
+void opd2515_rproc_notify_orientation(int32_t orient);
 
 #ifdef __cplusplus
 }

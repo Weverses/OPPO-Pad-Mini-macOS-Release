@@ -1,42 +1,70 @@
-# OPD2515 performance controls and measured results
+# OPD2515 性能实测与开关
 
-The best recorded **NativeMetal** configuration averaged **3,345.59** in three Safari MotionMark 1.3.1 runs targeting 60 fps on one RAM boot. This is a historical result, not a score for the current source tree. The default graphics backend is still metal2vulkan + Turnip. See [NativeMetal build and trust requirements](BUILD_FROM_SOURCE.md#nativemetal-供应链与更新规则) or the [separate TurnipMetal results](TURNIPMETAL_A829.md).
+**2026 年 12 月 26 日，NativeMetal 在同一次内存启动中跑了三次 Safari MotionMark 1.3.1，目标 60 fps，平均 3,345.59 分。** 最高 3,472.16 分。这些成绩都在合并上游 v0.5.3（`55fb074`）之前测得。合并后的内核还没有同条件的实测成绩。
 
-## What changes at runtime
+默认驱动仍是 metal2vulkan + Turnip。另见 [NativeMetal 的构建来源与校验](BUILD_FROM_SOURCE.md#nativemetal-供应链与更新规则)和 [TurnipMetal 的桌面实测](TURNIPMETAL_A829.md)。它们是两套不同的驱动。
 
-All five policies start **off**. With the thermal governor running, use the console command `pm opd2pro status` to read the state. For example, `pm opd2pro gpu on` enables frame budgeting alone; replace `on` with `off` to undo it. Without a policy name, `pm opd2pro on` or `pm opd2pro off` changes the group. Disable the group before stopping thermal control or manually setting a CPU clock.
+## 同一套设置，换一次开机能差多少
 
-| Policy | What it requests |
-|---|---|
-| `thermal` | Select Board (profile 4): step down at board temperature trips, retaining shell, battery and emergency protection. Turning it off restores the prior profile. |
-| `gpu` | Use WindowServer submission and retirement times to budget GPU work against the frame deadline. |
-| `ddr` | Request the high memory bandwidth vote after a cluster sustains its top step. The storage interlock takes priority. |
-| `wake` | Ask the existing GPU worker to restore a parked bus before submission. The submit path still checks the vote. |
-| `top` | Allow the periodic CPU governor to use boost levels on demand instead of waiting for more than 82% busy time. |
+OPD2515，macOS 27.3（26C5035r），内存启动，Safari 视口 1070 × 646 CSS 像素。表中均为完整测试。[九次原始分数、区间和八个分项](a829-motionmark-60-20261226.json)里的驱动标识是插件的 CDHash，不是 Git 提交号。后来发布的 `d5107da` 修正了新分配的描述符内存块的持有方式。这张表不能当作从该提交重新编译后的成绩。
 
-The context-switch CPU governor is excluded: fixed scenes took about 2% longer with it. The periodic governor remains the only automatic CPU clock writer. Animation detection is separate: `pm ui_swap_ms` reports the interval (default 18 ms); the trials used `pm ui_swap_ms 26`. The [idle experiment](IDLE_WAKEUPS.md) uses `opd-quiet-mask` (default 0) or `pm quiet`, independent of the upstream `opd-quiet` timer grid.
-
-**Temperature limit:** The board profile does not raise the hardware wall. On kernels with upstream wall control, the default is 95 °C. Reaching the thermal envelope of these older runs would require raising that limit explicitly through upstream's `s6 wall` / `cpu.wall` control. The trials reached about 106 °C on die. They do not establish sustained safety, battery life or a reason to raise the daily limit.
-
-## What was measured on 26 December 2026
-
-[All nine full runs and subtests](a829-motionmark-60-20261226.json) used OPD2515, macOS 27.3 (26C5035r), RAM boot and a 1070 × 646 CSS viewport. The recorded driver identifier is a plugin CDHash, not a source revision. The published d5107da source subsequently fixed descriptor ownership. Do not attribute the scores to a fresh build of that pin.
-
-| Boot and appearance | Settings | Scores | Mean |
+| 开机与外观 | 设置 | 各次得分 | 平均 |
 |---|---|---|---:|
-| Afternoon, light | Board + 26 ms | 2,698.88 | 2,698.88 |
-| Afternoon, light | Also GPU, DDR and wake | 3,064.08 / 3,012.08 / 3,050.14 | 3,042.10 |
-| Evening, light | Same four policies + 26 ms | 3,309.97 | 3,309.97 |
-| Evening, light | All five + 26 ms + 16 KiB zero-fill | 3,331.39 / 3,233.22 / 3,472.16 | 3,345.59 |
-| Evening, dark | Four policies + 26 ms, no top or batching | 3,215.41 | 3,215.41 |
+| 下午，浅色 | 主板温控，动画判定 26 ms | 2,698.88 | 2,698.88 |
+| 下午，浅色 | 再开按帧调 GPU、内存带宽、提前唤醒 | 3,064.08 / 3,012.08 / 3,050.14 | 3,042.10 |
+| 晚上，浅色 | 同上，四项全开，26 ms | 3,309.97 | 3,309.97 |
+| 晚上，浅色 | 五项全开，26 ms，新内存按 16 KiB 成批清零 | 3,331.39 / 3,233.22 / 3,472.16 | 3,345.59 |
+| 晚上，深色 | 四项全开，26 ms，不开按需最高档和成批清零 | 3,215.41 | 3,215.41 |
 
-The difference between boots with the same settings is larger than the evening difference from adding top clocks and zero-fill. Compare runs within a boot and appearance. In a separate fixed-complexity comparison, frame time changed by −1.5% with the kernel alone (within noise) and −16.1% with Board, frame demand, memory policy and a 26 ms interval. These comparisons do not isolate each switch. The evening image passed 43 graphics checks and the surface-lock test; all 49 temperature sensors reported.
+同样四项设置，下午和晚上的差距，比晚上再开最高档和成批清零的差距还大。比较开关要在同一次启动里固定外观。深色外观还会改变 WebKit 处理文字颜色的开销。
 
-## Kernel changes and limits
+另一次对照固定了场景里的图形数量，每组两次，同为深色。与第六轮相比，只换内核时每帧少用 1.5%，在波动范围内。再加主板温控、GPU 和内存策略、26 ms 动画判定后少用 16.1%。再开按需最高档和 **64 KiB** 成批清零后少用 17.6%。这是组合效果，不能拆成各项独立收益。完整跑分用的是 **16 KiB**。
 
-The [patch series](../board/opd2515/patches/xnu/series) and AGX handle index are part of the build. The index falls back to a table walk; its host lookup speedup was not measured separately on the tablet.
+晚上的镜像通过了 43 项图形检查和画布锁测试，49 个温度传感器都有读数。完整跑分时片内最高温度读数的均值为 88–92 °C，峰值约 106 °C。短测不能证明长期运行安全或续航改善。
 
-- **0083** supplies quiet-idle support, disabled by default. **0084–0086** permit speculative store bypass in user and kernel contexts, use inner-shareable normal mappings and table walks, and skip reusable-memory advice **below** 16 KiB. SSBS changes the speculation mitigation; exactly 16 KiB still takes the normal advice path.
-- **0087–0088** reduce development diagnostics and adjust desktop resource limits. **0089–0092** cover compositor work intervals, group lifetime, audio auto-join and instance calls. Privilege denials are counted by default; zero observed denials does not validate strict mode (`wi_priv_strict=1`). Use `wi_auto_join=0` to suppress new audio joins.
-- **0093–0097** cover workloop ownership probes, VM information, authenticated shared-cache mappings, debug sysctls and failed contiguous allocations. `vm_shared_auth=0` disables the sharing change.
-- **0098** batches anonymous zero-fill faults. `vm.zero_fill_around` starts at 0; supported batch sizes are 16,384, 32,768 and 65,536 bytes. The [tablet checker](../tools/tablet/opd-zero-fill-check.c) passed three times each at 0, 16 and 64 KiB, including edges, copy on write, shared/file mappings and eight-thread contention. Recorded first writes cost 997, 578 and 667 ns per 4 KiB page respectively. No equivalent stress result was recorded for 32 KiB.
+## 合并后，哪些条件变了
+
+- **硬件温度墙默认 95 °C。** 选择主板温控不会抬高这道上限。要接近旧测试的温度范围，需由使用者通过上游的 `s6 wall` 或 `s6 tune cpu.wall` 明确调高。日用没有必要照搬旧测试温度。上游的传感器失效保护、关机阈值、充电和外壳温度限制仍然有效。默认温度预测采用上游的 48 ms 平均值。
+- **内屏支持 HiDPI 缩放。** 1344 × 2016、1280 × 1920 等模式多一道 GPU 缩放，1:1 不增加这一步。静止 250 ms 后，默认按每秒约 10 次传输；无输入、无动画 1.5 秒后，面板可降到 60 Hz。系统选择的刷新率和面板当时的刷新率可能不同。完全停刷仍须另开。比较时要固定显示模式。
+- **平台睡眠默认请求深度 3。** 只关屏不等于进入深睡。关屏后自动请求睡眠还要安装 `opd-sleepd`，默认只在电池供电时等待 10 秒，并尊重应用的防睡眠请求。内核卡死看门狗默认 30 秒，和 GPU 的 6 秒恢复机制不同。
+
+## 从一加 Pad 2 Pro 移植了什么
+
+下表中的“一加实测”来自 [opd2pro 的 03aee499](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/03aee4990260644e69be3176de9745f4fc33c84d)，不是 Pad Mini 的收益。补丁编号对应[当前清单](../board/opd2515/patches/xnu/series)。没有运行时开关的项，要撤掉相应补丁并按依赖关系重新编译。
+
+| 改动 | 位置 | 一加实测或依据 | 如何停用 |
+|---|---|---|---|
+| 减少开发版断言、自检和调度诊断 | 0087 | fork 3.19 → 2.61 ms，exec 5.94 → 5.00 ms | 重新编译 |
+| 提高文件节点、IPC 和并行 I/O 的资源上限 | 0088 | 未单测 | 重新编译 |
+| 合成器工作间隔、线程组释放、音频自动加入、实例接口 | 0089–0092 | 未单测耗时 | 0091 用 `sysctl kern.wi_auto_join=0` 或启动参数 `wi_auto_join=0` 禁止新加入；其余重新编译 |
+| 工作循环所有者探测、VM 统计、调试开关、连续分配失败记账 | 0093、0094、0096、0097 | 修正行为，未单测提速 | 重新编译 |
+| 让进程共用共享缓存中已认证的页面 | 0095 | 一次开机少拆分 12,223 次映射 | 启动参数 `vm_shared_auth=0` |
+| 按主板触发点逐档降频，保留硬件上限 | Board 温控方案，编号 4 | 未单测；本机软件触发点为 105 / 112 / 114 °C | `pm opd2pro thermal off` |
+| 按工作量和帧期限请求 GPU 频率 | `Opd2515FrameGovernor.h`、`Opd2515FrameWatch.h` | 模型中相同帧率下频率更低，不是真机功耗 | `pm opd2pro gpu off` |
+| CPU 簇在最高持续档停留至少 8 ms 后请求高内存带宽，存储保护优先 | `Opd2515BoardPower.h` | 8 线程带宽 34.7 → 43.2 GB/s | `pm opd2pro ddr off` |
+| 大核 3.53–3.80 GHz 按需使用，不再要求忙度超过 82% | `boostBusyPm` | 一加没有这个门槛 | `pm opd2pro top off` |
+| 提交前通知 GPU 工作线程提前恢复总线，提交时仍核对请求 | `opd2515_gpu_prepare_submit` | 主要影响空闲后的第一帧，未单测跑分收益 | `pm opd2pro wake off` |
+
+**五个开关默认全关。** 温控线程启动后，串口用 `pm opd2pro status` 查看。只试一项用 `pm opd2pro gpu on`，将 `gpu` 换为表中的其他名称即可。`pm opd2pro on` 和 `pm opd2pro off` 一起切换五项。启用主板温控或整组开关前，电源模式必须是 `none`（`power_mode=3`）。关闭主板温控时，若仍由手动方案控制，就恢复原方案。要停用温控或手动指定 CPU 频率，先关掉整组。注意区分两个编号：温控方案 3 是上游的 Free，4 才是 Board。
+
+一加从显示端记录 GPU 耗时。这里的 WindowServer 可能等 GPU 完成后才交帧，因此从提交到完成计时，扣掉排在前面的工作。传感器曾经给过读数，后来缺失时，不允许靠旧样本升频。工作间隔权限被拒绝时默认只计数。旧测试记录了零次拒绝，不能据此认定严格模式 `wi_priv_strict=1` 已验证。
+
+动画判定另算。`pm ui_swap_ms` 查询间隔，默认 18 ms，实测用了 `pm ui_swap_ms 26`。[静置唤醒实验](IDLE_WAKEUPS.md)用启动参数 `opd-quiet-mask`（默认 0）或串口 `pm quiet`。它与上游 `opd-quiet` 的 16 ms 轮询节拍互不替代。
+
+## 本机另外做了什么
+
+- **0083–0086**：0083 提供默认关闭的静置唤醒控制。0084 允许用户态和内核态推测性绕过较早的存储操作，改变了 SSBS 的防护设置。0085 把普通内存和页表遍历都设为内部共享。0086 忽略小于 16 KiB 的 `MADV_FREE_REUSABLE`。后三项随内核生效。
+- **AGX 句柄索引**默认启用。找不到索引项时仍能遍历原表。旧版 Mac 主机测试中，一次查找从 452 ns 降到 17 ns。没有单独测它在平板上的贡献。
+- **0098**：一次缺页可成批清零新匿名页。`vm.zero_fill_around` 默认 0，可选 16,384、32,768 或 65,536 字节。[实机检查程序](../tools/tablet/opd-zero-fill-check.c)在关闭、16 KiB、64 KiB 下各通过三次，覆盖内容、边界、写时复制、共享、文件映射和八线程争用。每个 4 KiB 页首次写入分别用 997、578、667 ns。32 KiB 没有同等压力测试结果。
+
+## 没有移植的部分
+
+- 线程切换时调 CPU 频率：固定场景每帧反而慢约 2%，而且会多出一个写时钟的地方。自动调频仍由原有周期线程负责。
+- UBWC 压缩画面直接送显示：两块平板的压缩版本不同，布局不对会花屏。两条硬件提交队列也未采用，显示和画布同步仍依赖一条全局完成顺序。
+- 跨进程共享事件：需要同时改驱动和内核接口，还没有确认 MotionMark 是否用到。
+- 虚拟内存、压缩器和交换区配置与本机的内存压力策略冲突。16 位地址空间编号涉及地址转换寄存器，尚未在本机验证。频率表、电压和内存档位只用本机的。
+
+## 下一版值得单独测的两处
+
+1. **恰好 16 KiB 的释放。** Canvas Lines 里，GPU 进程每秒调用 59,356 次 `madvise`，每次约 3.8 µs，合计约占一个核心的 22.6%。大小正好是 16 KiB，0086 的“小于”没有覆盖它。改变边界后还要测内存压力。
+2. **逐页等待清零完成。** 0098 把每个 4 KiB 页的时间从约 1.0 µs 降到约 0.6 µs。剩余时间约一半花在逐页等清零写入完成。整批只等一次是否更快、能否保持可见性，还没有验证。

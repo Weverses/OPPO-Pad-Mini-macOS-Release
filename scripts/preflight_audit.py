@@ -58,31 +58,60 @@ UNLOCK_HOST_TEST_CPP = ROOT / "tests/unlock_host_test.cpp"
 ORIENT_HOST_TEST_CPP = ROOT / "tests/orient_host_test.cpp"
 AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
 UFS_QUEUE_HOST_TEST_CPP = ROOT / "tests/ufs_queue_host_test.cpp"
+DISK_RING_HOST_TEST_CPP = ROOT / "tests/disk_ring_host_test.cpp"
 KEYSTORE_STATE_HOST_TEST_CPP = ROOT / "tests/keystore_state_host_test.cpp"
 KEYSTORE_CONFIG_HOST_TEST_CPP = ROOT / "tests/keystore_config_host_test.cpp"
 AUX_HOST_TEST_CPP = ROOT / "tests/aux_host_test.cpp"
 DISPLAY_HOST_TEST_CPP = ROOT / "tests/display_host_test.cpp"
 FASTCHG_HOST_TEST_CPP = ROOT / "tests/fastchg_host_test.cpp"
+TUNE_SETTINGS_HOST_TEST_CPP = ROOT / "tests/tune_settings_host_test.cpp"
+SMC_HOST_TEST_CPP = ROOT / "tests/smc_host_test.cpp"
+FASTCHG_WORKER_HOST_TEST_CPP = ROOT / "tests/fastchg_worker_host_test.cpp"
+UFCS_HOST_TEST_CPP = ROOT / "tests/ufcs_host_test.cpp"
+BATTERY_WATCH_HOST_TEST_CPP = ROOT / "tests/battery_watch_host_test.cpp"
+CHARGE_GUARD_HOST_TEST_CPP = ROOT / "tests/charge_guard_host_test.cpp"
+PLUG_TEMP_HOST_TEST_CPP = ROOT / "tests/plug_temp_host_test.cpp"
 PENCHG_HOST_TEST_CPP = ROOT / "tests/penchg_host_test.cpp"
+DISP_IDLE_HOST_TEST_CPP = ROOT / "tests/disp_idle_host_test.cpp"
 STYLUS_HOST_TEST_CPP = ROOT / "tests/stylus_host_test.cpp"
 TELEMETRY_HOST_TEST_CPP = ROOT / "tests/telemetry_host_test.cpp"
+COLOUR_HOST_TEST_CPP = ROOT / "tests/colour_host_test.cpp"
 USB_HOST_TEST_CPP = ROOT / "tests/usb_host_test.cpp"
 DP_HOST_TEST_CPP = ROOT / "tests/dp_host_test.cpp"
 LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
+DOG_HOST_TEST_CPP = ROOT / "tests/dog_host_test.cpp"
 BOOT_GUARD_HOST_TEST_CPP = ROOT / "tests/boot_guard_host_test.cpp"
 ROOT_POLICIES_HOST_TEST_CPP = ROOT / "tests/root_policies_host_test.cpp"
 FLASH_HOST_TEST_CPP = ROOT / "tests/flash_host_test.cpp"
 CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
 CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
+CAMERA_USE_HOST_TEST_CPP = ROOT / "tests/camera_use_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 AGX_SURFACE_SYNC_HOST_TEST_CPP = ROOT / "tests/agx_surface_sync_host_test.cpp"
 AGX_HANDLE_INDEX_HOST_TEST_CPP = ROOT / "tests/agx_handle_index_host_test.cpp"
 TURNIPMETAL_ABI_HOST_TEST_CPP = ROOT / "tests/turnipmetal_abi_host_test.cpp"
+GPU_JOBS_HOST_TEST_CPP = ROOT / "tests/gpu_jobs_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
+AGX_NM_FALLBACK_HOST_TEST_CPP = ROOT / "tests/agx_nm_fallback_host_test.cpp"
+AGX_SURFACE_HOST_TEST_CPP = ROOT / "tests/agx_surface_host_test.cpp"
 TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
+TFA9866_CNT_HOST_TEST_CPP = ROOT / "tests/tfa9866_cnt_host_test.cpp"
+AUDIOX_HOST_TEST_C = ROOT / "tests/audiox_host_test.c"
+AUDIOX_DIR = ROOT / "tools/tablet/OPDAudioX"
+AUDIO_HOST_TEST_CPP = ROOT / "tests/audio_host_test.cpp"
 FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
+IRIS_MEDIA_HOST_TEST_CPP = ROOT / "tests/iris_media_host_test.cpp"
+BUTTONS_HOST_TEST_CPP = ROOT / "tests/buttons_host_test.cpp"
+BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
+SLEEP_PLAN_HOST_TEST_CPP = ROOT / "tests/sleep_plan_host_test.cpp"
+SLEEP_GUARD_HOST_TEST_CPP = ROOT / "tests/sleep_guard_host_test.cpp"
+DISP_GATE_HOST_TEST_CPP = ROOT / "tests/disp_gate_host_test.cpp"
+SOUND_REST_HOST_TEST_CPP = ROOT / "tests/sound_rest_host_test.cpp"
+UFS_PARK_HOST_TEST_CPP = ROOT / "tests/ufs_park_host_test.cpp"
+SLEEP_VOTES_HOST_TEST_CPP = ROOT / "tests/sleep_votes_host_test.cpp"
+PMIC_IRQ_HOST_TEST_CPP = ROOT / "tests/pmic_irq_host_test.cpp"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
 KERNEL_MACHO = BUILD_DIR.parents[1] / "kernel/kernel.macho"
@@ -369,7 +398,7 @@ def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
     tp_p = PKG_DIR / "Opd2515ThermalPower.cpp"
     if tp_p.is_file():
         tp_src = tp_p.read_text()
-        gt_idx = tp_src.find("static void govTickOnce()")
+        gt_idx = tp_src.find("static void govTickOnce(")
         gt_end = tp_src.find("static void govThreadMain(", gt_idx if gt_idx >= 0 else 0)
         gt_body = tp_src[gt_idx:gt_end] if (gt_idx >= 0 and gt_end > gt_idx) else ""
         fg_idx = gt_body.find("gGov.freqGovOn")
@@ -687,6 +716,63 @@ def _find_rime_prefix() -> Path | None:
     return None
 
 
+
+def _run_python_unittest(label: str, test_file: Path, watched_files: list[Path], *,
+                         use_cache: bool, workspace_root: Path):
+    if not test_file.is_file():
+        return label, "FAIL", f"Gate C ({label}): missing Python test {test_file}", False
+    # unittest's CLI rewrites file paths to dotted module names relative
+    # to cwd, so a checkout name containing dots breaks imports. Discovery
+    # from the test directory also shadows same-named production modules
+    # (e.g. tests/test_xnu_hvf.py and scripts/test_xnu_hvf.py).
+    # Load exactly one file under a private module name, keeping the original
+    # workspace cwd and unittest discovery semantics within that module.
+    runner = """
+import importlib.util
+import sys
+import unittest
+
+spec = importlib.util.spec_from_file_location("_opd_gate_c_test_module", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+result = unittest.TextTestRunner().run(suite)
+sys.exit(0 if result.testsRun and result.wasSuccessful() else 1)
+"""
+    command = [sys.executable, "-c", runner, str(test_file.resolve())]
+    key = _compute_cache_key(label, [test_file, *watched_files], command)
+    if use_cache:
+        cached = _read_gate_c_cache(label, key)
+        if cached is not None:
+            return label, "PASS", cached, True
+    # Redirect to files instead of PIPE so detached grandchildren (e.g. SIGKILL
+    # crash-reclamation test's `sleep(60)`) cannot block EOF after unittest exits.
+    with tempfile.TemporaryDirectory() as td:
+        out_p = Path(td) / "stdout.txt"
+        err_p = Path(td) / "stderr.txt"
+        with out_p.open("wb") as out_f, err_p.open("wb") as err_f:
+            rc = subprocess.call(
+                command,
+                cwd=str(workspace_root),
+                stdout=out_f,
+                stderr=err_f,
+                start_new_session=True,
+            )
+        stdout_txt = out_p.read_text(encoding="utf-8", errors="replace")
+        stderr_txt = err_p.read_text(encoding="utf-8", errors="replace")
+    if rc != 0:
+        return label, "FAIL", f"Gate C ({label}): unittest failed (rc={rc}):\n{stdout_txt}\n{stderr_txt}", False
+    summary = next((ln.strip() for ln in reversed(stderr_txt.splitlines()) if ln.strip().startswith("Ran ")), "")
+    count = re.match(r"Ran (\d+) tests?\b", summary)
+    if count is None or int(count.group(1)) == 0:
+        return label, "FAIL", f"Gate C ({label}): unittest ran no confirmed tests:\n{stdout_txt}\n{stderr_txt}", False
+    out = f"PASS: {label} ({summary})"
+    if use_cache:
+        _write_gate_c_cache(label, key, out)
+    return label, "PASS", out, False
+
+
 def gate_c_host_unit_test(
     use_cache: bool = True,
     include_workspace_tests: bool = True,
@@ -708,31 +794,56 @@ def gate_c_host_unit_test(
         ("touch_eval_bench", TOUCH_EVAL_BENCH_CPP),
         ("kbd_host_test", KBD_HOST_TEST_CPP),
         ("unlock_host_test", UNLOCK_HOST_TEST_CPP),
+        ("buttons_host_test", BUTTONS_HOST_TEST_CPP),
+        ("battery_host_test", BATTERY_HOST_TEST_CPP),
+        ("sleep_plan_host_test", SLEEP_PLAN_HOST_TEST_CPP),
+        ("sleep_guard_host_test", SLEEP_GUARD_HOST_TEST_CPP),
+        ("disp_gate_host_test", DISP_GATE_HOST_TEST_CPP),
+        ("sound_rest_host_test", SOUND_REST_HOST_TEST_CPP),
+        ("ufs_park_host_test", UFS_PARK_HOST_TEST_CPP),
+        ("sleep_votes_host_test", SLEEP_VOTES_HOST_TEST_CPP),
+        ("pmic_irq_host_test", PMIC_IRQ_HOST_TEST_CPP),
         ("orient_host_test", ORIENT_HOST_TEST_CPP),
         ("awdl_host_test", AWDL_HOST_TEST_CPP),
         ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),
+        ("disk_ring_host_test", DISK_RING_HOST_TEST_CPP),
         ("keystore_state_host_test", KEYSTORE_STATE_HOST_TEST_CPP),
         ("keystore_config_host_test", KEYSTORE_CONFIG_HOST_TEST_CPP),
         ("aux_host_test", AUX_HOST_TEST_CPP),
         ("display_host_test", DISPLAY_HOST_TEST_CPP),
         ("fastchg_host_test", FASTCHG_HOST_TEST_CPP),
+        ("tune_settings_host_test", TUNE_SETTINGS_HOST_TEST_CPP),
+        ("smc_host_test", SMC_HOST_TEST_CPP),
+        ("fastchg_worker_host_test", FASTCHG_WORKER_HOST_TEST_CPP),
+        ("ufcs_host_test", UFCS_HOST_TEST_CPP),
+        ("battery_watch_host_test", BATTERY_WATCH_HOST_TEST_CPP),
+        ("charge_guard_host_test", CHARGE_GUARD_HOST_TEST_CPP),
+        ("plug_temp_host_test", PLUG_TEMP_HOST_TEST_CPP),
         ("penchg_host_test", PENCHG_HOST_TEST_CPP),
+        ("disp_idle_host_test", DISP_IDLE_HOST_TEST_CPP),
         ("stylus_host_test", STYLUS_HOST_TEST_CPP),
         ("telemetry_host_test", TELEMETRY_HOST_TEST_CPP),
+        ("colour_host_test", COLOUR_HOST_TEST_CPP),
         ("usb_host_test", USB_HOST_TEST_CPP),
         ("dp_host_test", DP_HOST_TEST_CPP),
         ("lpm_host_test", LPM_HOST_TEST_CPP),
+        ("dog_host_test", DOG_HOST_TEST_CPP),
         ("boot_guard_host_test", BOOT_GUARD_HOST_TEST_CPP),
         ("root_policies_host_test", ROOT_POLICIES_HOST_TEST_CPP),
         ("flash_host_test", FLASH_HOST_TEST_CPP),
         ("camera_host_test", CAMERA_HOST_TEST_CPP),
         ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
+        ("camera_use_host_test", CAMERA_USE_HOST_TEST_CPP),
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
         ("agx_surface_sync_host_test", AGX_SURFACE_SYNC_HOST_TEST_CPP),
         ("agx_handle_index_host_test", AGX_HANDLE_INDEX_HOST_TEST_CPP),
         ("turnipmetal_abi_host_test", TURNIPMETAL_ABI_HOST_TEST_CPP),
+        ("gpu_jobs_host_test", GPU_JOBS_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
+        ("agx_nm_fallback_host_test", AGX_NM_FALLBACK_HOST_TEST_CPP),
+        ("agx_surface_host_test", AGX_SURFACE_HOST_TEST_CPP),
         ("tfa9866_host_test", TFA9866_HOST_TEST_CPP),
+        ("audio_host_test", AUDIO_HOST_TEST_CPP),
         ("power_thermal_sim_host_test", POWER_THERMAL_SIM_HOST_TEST_CPP),
     ]
 
@@ -742,6 +853,8 @@ def gate_c_host_unit_test(
         if not src_path.is_file():
             return label, "FAIL", f"Gate C: missing real-source host test {src_path}", False
         deps = _collect_local_includes([src_path], [PKG_DIR, UNLOCK_DIR, ROOT / "tools/tablet/OPDCamera"])
+        if src_path == CAMERA_USE_HOST_TEST_CPP:
+            deps.append(ROOT / "tools/tablet/OPDCamera/build_and_install.sh")  # it reads the rights in there
         cxx = _host_cc(cxx=True)
         flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined", *extra_flags]
         key = _compute_cache_key(label, deps, [cxx, *flags])
@@ -802,6 +915,44 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
+    def _run_iris_media():
+        label = "iris_media_host_test"
+        iris_dir = PKG_DIR / "qcom_iris"
+        iris_linux = iris_dir / "deps/linux/drivers/media/platform/qcom/iris"
+        c_srcs = [
+            iris_dir / "src/IrisBuffers.c",
+            iris_dir / "src/IrisHfi.c",
+            iris_dir / "src/IrisSession.c",
+            iris_linux / "iris_vpu_buffer.c",
+        ]
+        cxx_srcs = [IRIS_MEDIA_HOST_TEST_CPP, iris_dir / "kernel/IrisMedia.cpp"]
+        inc_dirs = [ROOT / "tests/host_shims", iris_dir / "include", iris_dir / "src", iris_dir / "shim", iris_dir / "kernel", iris_linux]
+        flags = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-O1", "-fsanitize=address,undefined"]
+        cc, cxx = _host_cc(cxx=False), _host_cc(cxx=True)
+        deps = _collect_local_includes([*c_srcs, *cxx_srcs], inc_dirs)
+        key = _compute_cache_key(label, deps, [cc, cxx, *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            incs = [arg for d in inc_dirs for arg in ("-I", str(d))]
+            objs = [str(Path(td) / f"{s.stem}.o") for s in c_srcs]
+            cmds = [[cc, "-std=c11", *flags, *incs, "-c", str(s), "-o", o] for s, o in zip(c_srcs, objs)]
+            cmds.append([cxx, "-std=c++17", *flags, *incs, *(str(s) for s in cxx_srcs), *objs, "-lpthread", "-o", str(exe)])
+            for cmd in cmds:
+                c = subprocess.run(cmd, capture_output=True, text=True)
+                if c.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
     def _run_fw_replay():
         label = "fw_loader_replay_host_test"
         srcs = [
@@ -829,6 +980,74 @@ def gate_c_host_unit_test(
             c = subprocess.run(cmd, capture_output=True, text=True)
             if c.returncode != 0:
                 return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
+    def _run_tfa_cnt():
+        label = "tfa9866_cnt_host_test"
+        c_srcs = [PKG_DIR / "qcom/ShengGpr.c", PKG_DIR / "qcom/ShengAudioReach.c"]
+        srcs = [TFA9866_CNT_HOST_TEST_CPP, *c_srcs]
+        cc = _host_cc(cxx=False)
+        cxx = _host_cc(cxx=True)
+        cflags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
+        cxxflags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
+        deps = _collect_local_includes(srcs, [PKG_DIR, PKG_DIR / "qcom"])
+        key = _compute_cache_key(label, deps, [cc, *cflags, cxx, *cxxflags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            objs = []
+            for s in c_srcs:
+                obj = Path(td) / (s.stem + ".o")
+                c = subprocess.run([cc, *cflags, "-I", str(PKG_DIR / "qcom"), "-c", str(s), "-o", str(obj)],
+                                   capture_output=True, text=True)
+                if c.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): C compile failed:\n{c.stderr}", False
+                objs.append(str(obj))
+            exe = Path(td) / label
+            c = subprocess.run([cxx, *cxxflags, "-I", str(PKG_DIR), str(TFA9866_CNT_HOST_TEST_CPP), *objs, "-o", str(exe)],
+                               capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): C++ compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
+    def _run_audiox():
+        label = "audiox_host_test"
+        if sys.platform != "darwin":
+            return label, "SKIP", "SKIP: audiox_host_test (macOS Darwin host only)", False
+        srcs = [
+            AUDIOX_HOST_TEST_C,
+            AUDIOX_DIR / "audiox_elf_loader.c",
+            AUDIOX_DIR / "audiox_bionic_shim.c",
+            AUDIOX_DIR / "audiox_engine.c",
+        ]
+        cc = _host_cc(cxx=False)
+        cflags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
+        deps = _collect_local_includes(srcs, [AUDIOX_DIR])
+        key = _compute_cache_key(label, deps, [cc, *cflags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            c = subprocess.run([cc, *cflags, "-I", str(AUDIOX_DIR), *(str(s) for s in srcs), "-lm", "-lpthread", "-o", str(exe)],
+                               capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
             r = subprocess.run([str(exe)], capture_output=True, text=True)
             if r.returncode != 0:
                 return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
@@ -950,33 +1169,8 @@ def gate_c_host_unit_test(
         return label, "PASS", out, False
 
     def _run_workspace_unittest(label: str, test_file: Path, watched_files: list[Path]):
-        key = _compute_cache_key(label, [test_file, *watched_files], ["python3", "unittest"])
-        if use_cache:
-            cached = _read_gate_c_cache(label, key)
-            if cached is not None:
-                return label, "PASS", cached, True
-        # Redirect to files instead of PIPE so detached grandchildren (e.g. SIGKILL
-        # crash-reclamation test's `sleep(60)`) cannot block EOF after unittest exits.
-        with tempfile.TemporaryDirectory() as td:
-            out_p = Path(td) / "stdout.txt"
-            err_p = Path(td) / "stderr.txt"
-            with out_p.open("wb") as out_f, err_p.open("wb") as err_f:
-                rc = subprocess.call(
-                    [sys.executable, "-m", "unittest", str(test_file)],
-                    cwd=str(WORKSPACE_ROOT),
-                    stdout=out_f,
-                    stderr=err_f,
-                    start_new_session=True,
-                )
-            stdout_txt = out_p.read_text(encoding="utf-8", errors="replace")
-            stderr_txt = err_p.read_text(encoding="utf-8", errors="replace")
-        if rc != 0:
-            return label, "FAIL", f"Gate C ({label}): unittest failed (rc={rc}):\n{stdout_txt}\n{stderr_txt}", False
-        summary = next((ln.strip() for ln in reversed(stderr_txt.splitlines()) if ln.strip().startswith("Ran ")), "OK")
-        out = f"PASS: {label} ({summary})"
-        if use_cache:
-            _write_gate_c_cache(label, key, out)
-        return label, "PASS", out, False
+        return _run_python_unittest(label, test_file, watched_files,
+                                    use_cache=use_cache, workspace_root=WORKSPACE_ROOT)
 
     jobs = []
     if run_portable:
@@ -986,14 +1180,31 @@ def gate_c_host_unit_test(
                 jobs.append(lambda l=label, p=src_path: _run_cpp(l + "_non_macos", p, ("-DXNU_TARGET_OS_OSX=0",)))
         if IRIS_SESSION_HOST_TEST_C.is_file():
             jobs.append(_run_iris)
+        if IRIS_MEDIA_HOST_TEST_CPP.is_file():
+            jobs.append(_run_iris_media)
         if FW_LOADER_REPLAY_HOST_TEST_C.is_file():
             jobs.append(_run_fw_replay)
+        if TFA9866_CNT_HOST_TEST_CPP.is_file():
+            jobs.append(_run_tfa_cnt)
+
+    if run_macos and AUDIOX_HOST_TEST_C.is_file():
+        jobs.append(_run_audiox)
 
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
+    swift_l10n = ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift"
+    swift_l10n_test = ROOT / "tests/l10n_swift_test.swift"
+    if run_macos and swift_l10n.is_file() and swift_l10n_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "l10n_swift_test",
+                [swift_l10n, swift_l10n_test],
+                frameworks=["Foundation"],
+            )
+        )
     swift_engine = kbd_dir / "OPDKeyboardEngine.swift"
     swift_test = ROOT / "tests/kbd_engine_swift_test.swift"
-    if run_macos and swift_engine.is_file() and swift_test.is_file():
-        jobs.append(lambda: _run_swift("kbd_engine_swift_test", [swift_engine, swift_test]))
+    if run_macos and swift_l10n.is_file() and swift_engine.is_file() and swift_test.is_file():
+        jobs.append(lambda: _run_swift("kbd_engine_swift_test", [swift_l10n, swift_engine, swift_test]))
 
     swift_interact = ROOT / "tools/tablet/OPDTouchControl/OPDInteractionCore.swift"
     swift_interact_test = ROOT / "tests/interaction_core_swift_test.swift"
@@ -1004,6 +1215,16 @@ def gate_c_host_unit_test(
     swift_onboard_test = ROOT / "tests/onboarding_core_swift_test.swift"
     if run_macos and swift_onboard.is_file() and swift_onboard_test.is_file():
         jobs.append(lambda: _run_swift("onboarding_core_swift_test", [swift_onboard, swift_onboard_test]))
+
+    swift_lock_policy = ROOT / "tools/tablet/OPDTouchControl/OPDLockScreenPolicyCore.swift"
+    swift_lock_policy_test = ROOT / "tests/lock_screen_policy_swift_test.swift"
+    if run_macos and swift_lock_policy.is_file() and swift_lock_policy_test.is_file():
+        jobs.append(lambda: _run_swift("lock_screen_policy_swift_test", [swift_lock_policy, swift_lock_policy_test]))
+
+    swift_display_scale = ROOT / "tools/tablet/OPDTouchControl/OPDDisplayScaleCore.swift"
+    swift_display_scale_test = ROOT / "tests/display_scale_swift_test.swift"
+    if run_macos and swift_display_scale.is_file() and swift_display_scale_test.is_file():
+        jobs.append(lambda: _run_swift("display_scale_swift_test", [swift_display_scale, swift_display_scale_test]))
 
     swift_sanitizer = ROOT / "tools/tablet/OPDTouchControl/OPDLogSanitizer.swift"
     swift_sanitizer_test = ROOT / "tests/log_sanitizer_swift_test.swift"
@@ -1022,7 +1243,7 @@ def gate_c_host_unit_test(
         jobs.append(
             lambda: _run_swift(
                 "diag_core_swift_test",
-                [swift_sanitizer, swift_diag, swift_diag_test],
+                [swift_l10n, swift_sanitizer, swift_diag, swift_diag_test],
                 frameworks=["Foundation"],
             )
         )
@@ -1033,7 +1254,7 @@ def gate_c_host_unit_test(
         jobs.append(
             lambda: _run_swift(
                 "ota_updater_swift_test",
-                [swift_ota, swift_ota_test],
+                [swift_l10n, swift_ota, swift_ota_test],
                 frameworks=["Foundation", "CryptoKit"],
             )
         )
@@ -1044,8 +1265,19 @@ def gate_c_host_unit_test(
         jobs.append(
             lambda: _run_swift(
                 "update_ui_state_swift_test",
-                [swift_ota, swift_update_ui, swift_update_ui_test],
+                [swift_l10n, swift_ota, swift_update_ui, swift_update_ui_test],
                 frameworks=["Foundation", "CryptoKit"],
+            )
+        )
+
+    swift_audio_core = ROOT / "tools/tablet/OPDTouchControl/OPDAudioSettingsCore.swift"
+    swift_audio_test = ROOT / "tests/audio_settings_core_swift_test.swift"
+    if run_macos and swift_audio_core.is_file() and swift_audio_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "audio_settings_core_swift_test",
+                [swift_audio_core, swift_audio_test],
+                frameworks=["Foundation"],
             )
         )
 
@@ -1080,6 +1312,7 @@ def gate_c_host_unit_test(
             ROOT / "scripts/prepare_runtime_inputs.py",
             ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift",
             ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
+            ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift",
             ROOT / "tools/tablet/OPDUpdater/main.swift",
             ROOT / "board/opd2515/configs/unixnu.toml.template",
         ]
@@ -1092,6 +1325,7 @@ def gate_c_host_unit_test(
         )
 
     swift_ui_srcs = [
+        swift_l10n,
         kbd_dir / "OPDKeyboardEngine.swift",
         kbd_dir / "OPDKeyboardIPC.swift",
         kbd_dir / "OPDKeyboardLayout.swift",
@@ -1171,6 +1405,28 @@ def gate_c_host_unit_test(
             )
         )
 
+    ufs_sim_test = ROOT / "tests/test_ufs_driver_sim.py"
+    if run_portable and ufs_sim_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_ufs_driver_sim",
+                ufs_sim_test,
+                [ROOT / "tests/ufs_driver_sim.c", PKG_DIR / "Opd2515UfsQueue.h", PKG_DIR / "Opd2515RootWindows.cpp",
+                 ROOT / "board/opd2515/patches/xnu/series", *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch"))],
+            )
+        )
+
+    ramblock_test = ROOT / "tests/test_ramblock_direct.py"      # skips itself without work/UniXNU
+    if run_portable and ramblock_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_ramblock_direct",
+                ramblock_test,
+                [ROOT / "tests/ramblock_direct_host_test.cpp", PKG_DIR / "Opd2515DiskWorkers.h", ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+                 *sorted(p for p in (ROOT / "work/UniXNU/drivers/RamBlock").glob("*") if p.is_file())],
+            )
+        )
+
     kpatch_test = ROOT / "tests/test_unixnu_kernel_patches.py"
     if run_portable and kpatch_test.is_file():
         kpatch_watched = [
@@ -1178,8 +1434,10 @@ def gate_c_host_unit_test(
             ROOT / "scripts/setup_build.sh",
             ROOT / "scripts/prepare_esp_upgrade.py",
             ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+            ROOT / "board/opd2515/package/panel_mask.py",
             ROOT / "board/opd2515/configs/unixnu.toml.template",
             ROOT / "releases/efi/unixnu.toml.template",
+            ROOT / "tools/tablet/DisplayVendorID-610/DisplayProductID-2515",
             *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch")),
         ]
         for sub in ("xnuprelink", "ramblock", "armsmmu4k"):
@@ -1191,6 +1449,35 @@ def gate_c_host_unit_test(
                 "test_unixnu_kernel_patches",
                 kpatch_test,
                 kpatch_watched,
+            )
+        )
+
+    cs_bitmap_test = ROOT / "tests/test_cs_bitmap_text_fixup.py"
+    if run_portable and cs_bitmap_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_cs_bitmap_text_fixup",
+                cs_bitmap_test,
+                [
+                    ROOT / "board/opd2515/patches/xnu/0023-opd2515-upl-abort-needed-and-decmpfs-4k-verify.patch",
+                    ROOT / "board/opd2515/patches/xnu/0044-opd2515-cs-bitmap-skip-text-fixup-pages.patch",
+                    ROOT / "board/opd2515/patches/xnu/series",
+                ],
+            )
+        )
+
+    dog_patch_test = ROOT / "tests/test_early_watchdog_patch.py"
+    if run_portable and dog_patch_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_early_watchdog_patch",
+                dog_patch_test,
+                [
+                    ROOT / "board/opd2515/patches/xnu/0048-opd2515-early-watchdog.patch",
+                    ROOT / "board/opd2515/package/Opd2515DogProto.h",
+                    ROOT / "board/opd2515/package/Opd2515Dog.cpp",
+                    ROOT / "board/opd2515/package/LegacyDisplayProbe.cpp",
+                ],
             )
         )
 
@@ -1223,7 +1510,8 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_runtime_inputs_helper",
                 rt_test,
-                [ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py"],
+                [ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py",
+                 ROOT / "scripts/grow_data_seed.py"],
             )
         )
 
@@ -1254,13 +1542,15 @@ def gate_c_host_unit_test(
 
     for py_label, test_rel, watched_rels in (
         ("test_turnipmetal", "tests/test_turnipmetal.py", [
-            "scripts/turnipmetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
+            "scripts/turnipmetal.py", "scripts/nativemetal.py", "scripts/pack_bootimg.py",
+            "scripts/patch_bootimg_args.py", "scripts/prepare_esp_upgrade.py",
             "scripts/prepare_runtime_inputs.py", "scripts/build_and_audit.sh",
             "board/opd2515/board.toml", "board/opd2515/configs/unixnu.toml.template",
         ]),
         ("test_nativemetal", "tests/test_nativemetal.py", [
-            "scripts/nativemetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
-            "scripts/prepare_runtime_inputs.py", "scripts/build_and_audit.sh",
+            "scripts/nativemetal.py", "scripts/turnipmetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
+            "scripts/prepare_runtime_inputs.py", "scripts/prepare_esp_upgrade.py", "scripts/build_and_audit.sh",
+            "docs/BUILD_FROM_SOURCE.md", "NOTICE", "THIRD_PARTY_NOTICES.md",
             "board/opd2515/board.toml", "board/opd2515/configs/unixnu.toml.template",
         ]),
         ("test_companion_freshness", "tests/test_companion_freshness.py", [
@@ -1269,7 +1559,11 @@ def gate_c_host_unit_test(
             "scripts/build_and_audit.sh",
             "scripts/build_ota_manifest.py",
         ]),
+        ("test_preflight_unittest", "tests/test_preflight_unittest.py", ["scripts/preflight_audit.py"]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
+        ("test_check_prereqs", "tests/test_check_prereqs.py", [
+            "scripts/check_prereqs.sh", "scripts/boot_macos.sh", "scripts/patch_bootimg_args.py",
+        ]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py", "scripts/usb_console.py"]),
         ("test_hil_queue", "tests/test_hil_queue.py", ["scripts/hil_queue.py"]),
@@ -1289,6 +1583,11 @@ def gate_c_host_unit_test(
         ),
         ("test_verify_scenario", "tests/test_verify_scenario.py", ["scripts/verify_scenario.py", "scripts/probe_suite.py"]),
         (
+            "test_verify_macos_apis",
+            "tests/test_verify_macos_apis.py",
+            ["scripts/verify_macos_apis.py", "tools/tablet/verify_macos_apis.mm"],
+        ),
+        (
             "test_audit_oppo_dts_specs",
             "tests/test_audit_oppo_dts_specs.py",
             [
@@ -1297,6 +1596,7 @@ def gate_c_host_unit_test(
                 "tests/power_thermal_sim_host_test.cpp",
             ],
         ),
+        ("test_display_icc_extractor", "tests/test_display_icc_extractor.py", ["scripts/extract_display_icc.py"]),
     ):
         tpath = ROOT / test_rel
         if run_portable and tpath.is_file():

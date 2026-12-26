@@ -398,6 +398,7 @@ void updateStatusStrLocked() {
 __attribute__((noinline))
 bool powerCycleAndIdentifyLocked() {
     // Stock init sequence (skipping MTP flash)
+    gPenIrq.close();
     gCtx.pInt.configInputPullUpFallingLatch();
     gCtx.pOff.configOutput(1u);   // TX OFF during init
     gCtx.pScan.configOutput(1u);  // fast scan
@@ -614,6 +615,7 @@ void penChgWorker(void *, wait_result_t) {
 
     while (!gCtx.wantStop && gCtx.st.enabled) {
         const uint32_t seen = opd_wake_gen(&gPenWake);
+        if (!opd_quiet(OPD_QUIET_PEN)) gPenIrq.close();
         opd2515_quiet_count[8].loops++;
         const bool latched = gCtx.pInt.consumeFallingLatch();
         const uint32_t lvl = gCtx.pInt.readIn();
@@ -638,7 +640,7 @@ void penChgWorker(void *, wait_result_t) {
         uint32_t quietMs = OPD_SLEEP_MAX_MS;
         if (gCtx.st.attached && (gCtx.st.macTimerActive || gCtx.st.pingTimerActive)) quietMs = 250u;
         const bool quiet = opd_quiet(OPD_QUIET_PEN) &&
-                           (gPenIrq.attached || gPenIrq.open(gCtx.pInt.w.va, &gPenWake, &opd2515_quiet_count[8]));
+                           gPenIrq.open(gCtx.pInt.w.va, &gPenWake, &opd2515_quiet_count[8], /*keepLatch=*/true);
 
         IOLockUnlock(gCtx.lock);
         if (quiet) {
@@ -655,6 +657,7 @@ void penChgWorker(void *, wait_result_t) {
     }
 
     // Clean power down
+    gPenIrq.close();
     gCtx.st.enabled = false;
     gCtx.st.initialized = false;
     (void)smOnRemove(gCtx.st);
@@ -702,7 +705,7 @@ void stopPenChg() {
     gCtx.wantStop = true;
     gCtx.st.enabled = false;
     IOLockUnlock(gCtx.lock);
-    opd_wake_kick(&gPenWake);
+    if (opd_quiet(OPD_QUIET_PEN)) opd_wake_kick(&gPenWake);
 }
 
 __attribute__((noinline))

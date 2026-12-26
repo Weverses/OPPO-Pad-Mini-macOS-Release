@@ -60,8 +60,8 @@ def measure(pad: PadUI, meta: dict, scene: str, mask: int, root: Path) -> None:
             raise RuntimeError(f"Unstable system: {s}")
         return s
 
-    def quiet() -> dict:
-        return parse_quiet(query("pm quiet", r"wstick .*retries="))
+    def quiet(*, allow_inactive: bool = False) -> dict:
+        return parse_quiet(query("pm quiet", r"wstick .*retries=\d+"), allow_inactive=allow_inactive)
 
     def check_usb() -> None:
         r = query("rproc bat", r"\[bat\] power:.*usb=")
@@ -75,7 +75,7 @@ def measure(pad: PadUI, meta: dict, scene: str, mask: int, root: Path) -> None:
     mode = idle()["mode"]
     epoch = panel_epoch()
     first = snap()
-    if first["chg_susp"] or quiet()["mask"]:
+    if first["chg_susp"] or quiet(allow_inactive=True)["mask"]:
         raise RuntimeError("Start with charging allowed and pm quiet off")
 
     def window(tag: str, bits: int) -> None:
@@ -144,7 +144,7 @@ def measure(pad: PadUI, meta: dict, scene: str, mask: int, root: Path) -> None:
                 query("batt resume", r"INPUT_SUSPEND OFF.*send_rc=0")
     finally:
         query("pm quiet off", r"quiet mask=0x0, counters reset")
-        if parse_sys_snap(query("sys snap", r"smmu_err="))["chg_susp"] or quiet()["mask"]:
+        if parse_sys_snap(query("sys snap", r"smmu_err="))["chg_susp"] or quiet(allow_inactive=True)["mask"]:
             raise RuntimeError("Check batt resume and pm quiet off")
 
 

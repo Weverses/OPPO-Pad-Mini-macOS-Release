@@ -60,6 +60,8 @@ constexpr uint16_t kHtcMsgReady           = 0x0001u;
 constexpr uint16_t kHtcMsgConnectSvc      = 0x0002u;
 constexpr uint16_t kHtcMsgConnectSvcResp  = 0x0003u;
 constexpr uint16_t kHtcMsgSetupCompleteEx = 0x0005u;
+constexpr uint16_t kHtcMsgSuspendDone     = 0x0006u; // HTC_MSG_SEND_SUSPEND_COMPLETE
+constexpr uint16_t kHtcMsgSuspendRefused  = 0x0007u; // HTC_MSG_NACK_SUSPEND
 constexpr uint16_t kHtcSvcWmiControl      = 0x0100u;
 constexpr uint16_t kHtcSvcHttData         = 0x0300u;
 
@@ -103,6 +105,9 @@ constexpr uint32_t kWmiCmdPdevSetBaseMacaddr  = 0x0000400du; // send_set_base_ma
 constexpr uint32_t kWmiCmdPdevGetTemp         = 0x00004010u; // send_get_temperature_cmd_tlv @ 0x0edc5c
 constexpr uint32_t kWmiCmdPdevSetHwMode       = 0x0000401eu; // send_pdev_set_hw_mode_cmd_tlv @ 0xea6f4
 constexpr uint32_t kWmiCmdPdevSetAntennaMode  = 0x00004020u; // wma_send_pdev_set_antenna_mode @ 0x388600
+constexpr uint32_t kWmiCmdPdevSuspend         = 0x00011001u; // WMI_GRP_SUSPEND
+constexpr uint32_t kWmiCmdPdevResume          = 0x00011002u;
+constexpr uint32_t kWmiEvtPdevResume          = 0x00011001u;
 constexpr uint32_t kWmiCmdWowHostWakeup       = 0x00013005u; // send_host_wakeup_ind_to_fw_cmd_tlv @ 0x48ba74
 constexpr uint32_t kWmiCmdRequestStats        = 0x00016001u; // send_stats_request_cmd_tlv @ 0x438c54
 constexpr uint32_t kWmiCmdCoexConfig          = 0x00029003u; // send_coex_config_cmd_tlv @ 0x0f542c
@@ -190,6 +195,8 @@ constexpr uint16_t kTlvPeerAssocFixed         = 0x0065u;
 constexpr uint16_t kTlvVhtRateSet             = 0x0066u;
 constexpr uint16_t kTlvStaPsModeFixed         = 0x006cu;
 constexpr uint16_t kTlvStaPsParamFixed        = 0x006du;
+constexpr uint16_t kTlvPdevSuspendFixed       = 0x0073u;
+constexpr uint16_t kTlvPdevResumeFixed        = 0x0074u;
 constexpr uint16_t kTlvWowHostWakeupFixed     = 0x0078u;
 constexpr uint16_t kTlvStaKeepaliveFixed      = 0x007fu;
 constexpr uint16_t kTlvStaKeepaliveArpResp    = 0x0080u;
@@ -224,7 +231,24 @@ constexpr uint32_t kVdevParamDropUnencry      = 0x2fu;
 constexpr uint32_t kVdevParamNss              = 0x22u;
 constexpr uint32_t kVdevParamTxEncapType      = 0x30u; // 2 = ETHERNET
 constexpr uint32_t kVdevParamRxDecapType      = 0x5bu; // 2 = ETHERNET
+constexpr uint32_t kVdevParamDisableCabq      = 0x86u; // WMI_VDEV_PARAM_DISABLE_CABQ (1 = disable AP CABQ buffering on beaconless vdev 1)
 constexpr uint32_t kVdevParamRsnCap           = 0xa0u; // WMI_VDEV_PARAM_RSN_CAP (cm_csr_connect_done_ind @ 0x34cdb4, trace seq 910)
+
+struct VdevParamPair {
+    uint32_t paramId;
+    uint32_t value;
+};
+
+// Mandatory init parameters for beaconless AWDL vdev 1 (WMI_VDEV_TYPE_AP):
+//   - TX/RX RAW 802.11 + allow cleartext frames
+//   - DISABLE_CABQ=1 (E3-verified on WCN7750 .310: prevents AP_PS pausing tid 17 broadcast/mgmt queue)
+//   - Strictly omits unsupported .310 FW no-op 0x60 (STA_KICKOUT) and unverified 0x31.
+constexpr VdevParamPair kAwdlVdevInitParams[] = {
+    { kVdevParamTxEncapType, 0u },
+    { kVdevParamRxDecapType, 0u },
+    { kVdevParamDropUnencry, 0u },
+    { kVdevParamDisableCabq, 1u },
+};
 constexpr uint32_t kWmiPdevParamPmfQos        = 0x22u; // WMI_PDEV_PARAM_PMF_QOS (wma_send_peer_assoc_req @ 0x370174, trace seq 862)
 // QCA WCN7750 WMI authentication enum, verified against a public
 // qca_cld3_wcn7750.ko cm_crypto_authmode_to_wmi_authmode disassembly and the
@@ -1057,6 +1081,17 @@ inline uint32_t buildWmiPdevSetAntennaModeCmd(uint8_t out[0x0c], uint32_t pdevId
 }
 
 // ---- 20. WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID (0x13005, send_host_wakeup_ind_to_fw_cmd_tlv @ 0x48ba74, 8 B) ----
+inline uint32_t buildWmiPdevSuspendCmd(uint8_t out[0x0c], uint32_t pdevId) {   // wmi_pdev_suspend_cmd_fixed_param
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvPdevSuspendFixed, 0x08u));
+    wrLe32(out + 0x04u, pdevId);
+    wrLe32(out + 0x08u, 0u);   // WMI_PDEV_SUSPEND
+    return 0x0cu;
+}
+inline uint32_t buildWmiPdevResumeCmd(uint8_t out[0x08], uint32_t pdevId) {     // wmi_pdev_resume_cmd_fixed_param
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvPdevResumeFixed, 0x04u));
+    wrLe32(out + 0x04u, pdevId);
+    return 0x08u;
+}
 inline uint32_t buildWmiWowHostWakeupCmd(uint8_t out[0x08], bool enableStats = false) {
     wrLe32(out + 0x00u, makeTlvHdr(kTlvWowHostWakeupFixed, 0x04u)); // 0x00780004
     wrLe32(out + 0x04u, enableStats ? 1u : 0u);
@@ -1320,13 +1355,50 @@ inline WmiOffchanDataTxComp parseWmiOffchanDataTxComp(const uint8_t *tlvs, uint3
 }
 
 // AWDL data TX path selector:
-//   txMode == 0 (auto): use WMI_OFFCHAN_DATA_TX (0x7009) on cross-channel MCC, TCL Bank 1 RAW on same-channel.
+//   txMode == 0 (auto): route unicast frames with an active HW AST peer onto TCL Bank 1 RAW
+//                       (on both same-channel and cross-channel MCC when the peer is dense >= 4/16),
+//                       while routing multicast/broadcast (no AST peer on vdev 1 TCL Bank 1 RAW),
+//                       unicast before HW peer creation, and cross-channel MCC sparse peers
+//                       (Finding 4B: 1..3/16 slots on curChan, AW-aligned 0x7009 wake without
+//                       ADDBA_REQ storm / AP_PS pause / premature handshake r2) onto
+//                       WMI_OFFCHAN_DATA_TX (0x7009). Same-channel (.310 baseline) stays on TCL.
 //   txMode == 1: force WMI_OFFCHAN_DATA_TX (0x7009).
 //   txMode == 2: force TCL Bank 1 RAW.
-inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan) {
+inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan, bool isMulticast = false,
+                                    bool hasHwPeer = true, bool peerSparse = false) {
     if (txMode == 1u) return true;
     if (txMode == 2u) return false;
-    return crossChan;
+    return isMulticast || !hasHwPeer || (crossChan && peerSparse);
+}
+
+// AWDL vdev 1 auto-recover policy:
+//   - Enforces a 5000 ms cooldown (and suppresses boot-up noise when lastRecoverMs == 0 && nowMs < 5000).
+//   - Keeps the original .310 threshold of 6 consecutive mgmt TX errors when idle OR when TCL data plane
+//     is also consecutively failing without recent unicast RX (tclConsecErr >= 8 && !hasRecentPeerRx).
+//   - Raises the threshold to 24 during active healthy AirDrop data transfer (dataActive &&
+//     (tclConsecErr < 8 || hasRecentPeerRx)) so transient broadcast MIF contention or a single offline
+//     sparse peer does not delete active HW peers & bounce vdev 1 mid-stream.
+inline bool awdlShouldAutoRecover(uint32_t mgmtConsecErr, uint64_t nowMs, uint64_t lastRecoverMs,
+                                  bool dataActive, uint32_t tclConsecErr, bool hasRecentPeerRx = false) {
+    if (nowMs < lastRecoverMs || (nowMs - lastRecoverMs) < 5000u) return false;
+    const uint32_t thresh = (dataActive && (tclConsecErr < 8u || hasRecentPeerRx)) ? 24u : 6u;
+    return mgmtConsecErr >= thresh;
+}
+
+// AWDL MIF transmit cadence policy (Finding 4C):
+//   - Preserves .310 same-channel cadence (slot >= 80ms, imm >= 120ms, fallback >= 220ms).
+//   - During idle cross-channel MCC, unlocks rate-limited immediate MIF replies (250ms when en0 idle,
+//     500ms when en0 active) and AW-aligned master-slot MIFs (450ms / 750ms) so peers probing on ch149
+//     receive our MIF while still awake in their 16 TU AW without starving en0 throughput.
+inline bool awdlShouldSendMif(bool crossChan, bool awdlDataActive, bool en0DataActive,
+                              bool enteredMasterSlot, bool needImmediateMif, uint64_t elapsedMs) {
+    const bool throttleIdleMcc = crossChan && !awdlDataActive;
+    const uint32_t minImmMifMs   = !crossChan ? 120u : (throttleIdleMcc ? (en0DataActive ? 500u : 250u) : 250u);
+    const uint32_t minSlotMifMs  = !crossChan ? 80u  : (throttleIdleMcc ? (en0DataActive ? 750u : 450u) : 250u);
+    const uint32_t mifIntervalMs = throttleIdleMcc ? (en0DataActive ? 1000u : 500u) : (crossChan ? 300u : 220u);
+    if (needImmediateMif && elapsedMs >= minImmMifMs) return true;
+    if (enteredMasterSlot && elapsedMs >= minSlotMifMs) return true;
+    return elapsedMs >= mifIntervalMs;
 }
 
 } // namespace opd2515_wmi

@@ -11,6 +11,10 @@ inline bool freshSample(uint64_t stamp, uint64_t now, uint64_t lifetime) {
     return stamp && now - stamp <= lifetime;
 }
 
+inline bool sensorReading(int32_t deciC) {
+    return deciC > kTsensInvalidDeciC && deciC != 0 && deciC != -1;
+}
+
 // seen[c] has a bit for every sensor that has given a reading since boot. One
 // that never has says nothing about the zone and today's maximum leaves it out
 // as well; one that has stops every rise when it goes silent. Of each controller
@@ -20,7 +24,7 @@ inline bool zoneComplete(const int32_t grid[][kTsensMaxSensors], unsigned first,
     for (unsigned c = first; c <= last; ++c) {
         unsigned silent = 0;
         for (unsigned i = 0; i < kTsensCtrls[c].numSensors; ++i) {
-            if (grid[c][i] > kTsensInvalidDeciC) continue;
+            if (sensorReading(grid[c][i])) continue;
             if (!seen || (seen[c] >> i & 1u)) return false;
             ++silent;
         }
@@ -28,6 +32,30 @@ inline bool zoneComplete(const int32_t grid[][kTsensMaxSensors], unsigned first,
     }
     return true;
 }
+
+// Every TSENS reader holds the same lock while recording a sample. Only the
+// governor can approve it, after the (potentially slow) case sensor reads.
+// Use a serial, not milliseconds: two reads can finish during the same tick.
+struct BoostSamples {
+    uint64_t serial, approvedMs;
+    bool perf, prime, gpu;
+
+    void revoke() { __atomic_store_n(&approvedMs, 0ull, __ATOMIC_RELEASE); }
+    void record(bool perfOk, bool primeOk, bool gpuOk) {
+        ++serial;
+        perf = perfOk;
+        prime = primeOk;
+        gpu = gpuOk;
+        if (!perf || !prime || !gpu) revoke();
+    }
+    void approve(uint64_t sample, uint64_t ms) {
+        if (sample == serial && perf && prime && gpu)
+            __atomic_store_n(&approvedMs, ms, __ATOMIC_RELEASE);
+    }
+    bool ready(uint64_t now) const {
+        return freshSample(__atomic_load_n(&approvedMs, __ATOMIC_ACQUIRE), now, 48);
+    }
+};
 
 // Cooling state is the number of levels below the highest sustained clock.
 // Act on crossing, then only on a trend at the passive poll. A drop below
@@ -38,14 +66,33 @@ struct BoardCooling {
     uint64_t lastMs;
     bool passive, heavy, floor;
 
+    void forgetTrend() { previous = kTsensInvalidDeciC; }
+
+    // The first trip is step-wise. The independent hard ceiling can only
+    // reopen on a base tick, one level a second, including after blindness.
+    void stepCpu(ThermalDomainCap &cap, int32_t temp, bool complete, bool blind, bool base, uint64_t ms, bool asleep = false) {
+        if (blind || temp >= kThermalFloorTripDeciC) {
+            cap.capIdx = 0;
+        } else if (temp >= kThermalHeavyTripDeciC) {
+            const uint32_t heavyLimit = cap.topSustainedIdx > 14u ? cap.topSustainedIdx - 14u : 0u;
+            if (cap.capIdx > heavyLimit) cap.capIdx = heavyLimit;
+        } else if (!asleep && base && complete && sensorReading(temp) && temp < thermalPolicyParams(kThermalProfileBoard).dieCoolDeciC &&
+                   cap.capIdx < cap.topSustainedIdx && ms >= cap.lastCapRiseMs + 1000u) {
+            ++cap.capIdx;
+            cap.lastCapRiseMs = ms;
+        }
+        if (!blind && !asleep) cap.pceilIdx = step(temp, complete, ms, cap.topSustainedIdx);
+    }
+
     uint32_t step(int32_t temp, bool complete, uint64_t ms, uint32_t top, bool gpu = false) {
-        const int32_t floorTrip = gpu ? 1150 : kThermalFloorTripDeciC;
+        const int32_t floorTrip = gpu ? kGpuFloorTripDeciC : kThermalFloorTripDeciC;
+        if (previous == kTsensInvalidDeciC && sensorReading(temp)) previous = temp;
         const bool hit = temp >= kThermalAlertDeciC;
         const bool crossed = hit && !passive;
         if (temp >= floorTrip) floor = true;
         if (!gpu && temp >= kThermalHeavyTripDeciC) heavy = true;
         if (hit) passive = true;
-        if (complete && temp > kTsensInvalidDeciC) {
+        if (complete && sensorReading(temp)) {
             if (temp < floorTrip - 50) floor = false;
             if (temp < kThermalHeavyTripDeciC - 50) heavy = false;
             if (temp < kThermalAlertDeciC - 50) passive = false;
@@ -57,9 +104,9 @@ struct BoardCooling {
             const bool rising = crossed || temp >= previous + 5;
             const bool falling = temp <= previous - 5;
             if (passive && rising && state < top) ++state;
-            else if (complete && temp > kTsensInvalidDeciC && state > minimum &&
+            else if (complete && sensorReading(temp) && state > minimum &&
                      (!passive || (!hit && falling))) --state;
-            if (temp > kTsensInvalidDeciC && (rising || falling)) previous = temp;
+            if (sensorReading(temp) && (rising || falling)) previous = temp;
             lastMs = ms;
         }
         if (state < minimum) state = minimum;
@@ -99,6 +146,7 @@ inline uint32_t wakeLevel(uint32_t saved, uint32_t current, uint32_t limit, bool
 
 extern "C" uint32_t opd2515_power_experiments(void);
 extern "C" bool opd2515_power_gpu_ready(void);
+extern "C" bool opd2515_power_options_active(void);
 extern "C" void opd2515_gpu_prepare_submit(void);
 extern "C" void opd2515_gpu_frame_submitted(uint32_t fence);
 extern "C" void opd2515_gpu_experiment_status(void);

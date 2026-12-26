@@ -21,9 +21,9 @@
 |---|---|
 | `board/sm8845/` | SM8845P 公共 DTSI、内核配置片段与 SoC 级 XNU 补丁 |
 | `board/opd2515/` | OPD2515 `board.toml`、DTS、驱动源码（`package/`）、`unixnu.lock`、固件 `.pins` 与 XNU 补丁（`patches/xnu/`） |
-| `tools/tablet/` | 随行应用与工具源码：`OPDTouchControl`、`OPDUpdater`、`OPDCamera`、`OPDUnlock`、`OPDPenBridge`、`OPDInputMethod`、`opd-hw-check.c`、`opd-colorspace` |
+| `tools/tablet/` | 随行应用与工具源码：`OPDTouchControl`、`OPDUpdater`、`OPDCamera`、`OPDUnlock`、`OPDPenBridge`、`OPDInputMethod`、`opd-hw-check.c`、`opd-colorspace`、`opd-tuned` |
 | `tests/` | 宿主机同源 C/C++/Swift/Python 单元测试（Gate C，直接 `#include` 生产源码并以 ASan/UBSan 编译） |
-| `scripts/setup_build.sh` | 一键拉取 OPD2515 `UniXNU` Fork（`opd2515` 分支，锁 `ec9c337`）并初始化子模块 |
+| `scripts/setup_build.sh` | 一键拉取 OPD2515 `UniXNU` Fork（`opd2515` 分支，锁 `29bda12`）并初始化子模块 |
 | `scripts/extract_vendor_fw.sh` | 100% 只读从本机原厂 Android 提取运行期与构建期专有固件并对照 `.pins` 校验 |
 | `scripts/prepare_runtime_inputs.py` | 一键准备并校验 `runtime/` 3 个负载文件（支持存量用户 3 秒导入，也支持新用户从零生成） |
 | `scripts/build_and_audit.sh` | Fast-Fail Gate C + 增量编译内核与 payload + 打包 `out/opd2515-stage6b.img` + 四重门禁审计 |
@@ -62,16 +62,10 @@ cd OPPO-Pad-Mini-macOS-Release
 bash scripts/setup_build.sh
 ```
 
-> **存量老仓库用户注意**：因合规整改曾清理 Git 历史中的旧二进制提交，若你之前已经 `git clone` 过本仓库，请先执行一次同步对齐，再执行 `setup_build.sh`：
-> ```bash
-> git fetch origin && git reset --hard origin/main
-> bash scripts/setup_build.sh
-> git -C work/UniXNU fetch origin && git -C work/UniXNU checkout ec9c337
-> git -C work/UniXNU submodule sync --recursive && git -C work/UniXNU submodule update --init --recursive
-> ```
+> **已有工作区**：先保存本地修改，再核对 `work/UniXNU` 的提交。现有目录不一定会由脚本自动切换。这里需要 `29bda12` 及其锁定的 ArmCpu `b71de8c`，旧版可能编译通过却没有平台睡眠回调。
 
 `setup_build.sh` 会自动：
-1. 克隆 `https://github.com/GuangYiDing/UniXNU.git`（`opd2515` 分支）到 `work/UniXNU` 并锁定 `ec9c337`（含 `AppleUSBAudio` USB-C 数字音频预链接、DP 双屏与 FDT-less Boot Guard）；
+1. 克隆 `https://github.com/GuangYiDing/UniXNU.git`（`opd2515` 分支）到 `work/UniXNU` 并锁定 `29bda12`（含 `AppleUSBAudio` USB-C 数字音频预链接、DP 双屏与 FDT-less Boot Guard）；
 2. 同步并初始化全部子模块（`DarwinBoot`、`RamBlock`、`ArmSmmu4K`、`XnuPrelink`、`AdrenoMetal` 5 个子模块直接指向 `GuangYiDing/*` 的 `opd2515` 分支，无需手工打补丁）；
 3. 自动检测 Homebrew `llvm` 路径并生成 `work/UniXNU/unixnu.local.toml`，同时暂存 `NativeAdrenoMetal.primelist`。
 
@@ -177,40 +171,61 @@ bash scripts/boot_macos.sh
 # 存量升级用户请按 docs/UPGRADE_GUIDE.md 完成双槽无损升级（严禁 --init-data）！
 ```
 
-### 在已安装的平板上试用 NativeMetal（可选，仅 RAM boot）
+### v0.5.3 的默认设置与可选图形驱动
 
-[OPD2515 performance controls and results](A829_MOTIONMARK.md) · [TurnipMetal RAM builds and limits](TURNIPMETAL_A829.md)
+本分支合并了上游 v0.5.3（`55fb074`）。第一次请重编内核，单独打包不会更新内核接口。默认仍用 AdrenoMetal（metal2vulkan + Turnip）。[NativeMetal 性能记录](A829_MOTIONMARK.md)和 [TurnipMetal 桌面实测](TURNIPMETAL_A829.md)都来自合并前的镜像。
 
-先按上面的步骤准备普通镜像，确认它能正常启动。默认后端仍是 metal2vulkan + Turnip。试用时保留这套运行时输入，在 Mac 上另打一个镜像：
+- 硬件温度墙默认 95 °C。要复现旧测试的温度范围，需通过上游的 `s6 wall` 或 `s6 tune cpu.wall` 显式调高。主板温控方案不会替你改这道上限。
+- 内屏支持 HiDPI 缩放。静止 250 ms 后默认降至每秒约 10 次传输；无输入、无动画 1.5 秒后面板可降到 60 Hz。启用硬件 VBlank 时面板保持所选刷新率。完全停刷默认关闭，用 `dpu idle_refresh on` 单独试验，`dpu idle_refresh off` 恢复。
+- 默认启用平台睡眠，尝试深度 3。关屏后自动请求深睡还需安装 `opd-sleepd`。内核卡死看门狗默认 30 秒。
 
-**执行前请确认信任来源**：此选项会以当前 Mac 用户权限运行 [Weverses 维护的 A829 实验分支构建脚本](https://github.com/Weverses/NativeMetal-A829/blob/d5107da6d98868925295a30f7659a622cb646d9b/tools/build-bundle-a829)。临时目录不是沙箱。请先阅读下方的[供应链与更新规则](#nativemetal-供应链与更新规则)；不接受这些依赖时，继续使用默认的 Turnip 镜像。
+**1. 先选用途。** 普通镜像应能正常启动。下列两个试验后端都只改本次打包的 RAM 副本，不改共享运行时输入。不要用试验镜像首次初始化或升级 ESP。脚本会运行外部代码，先看[构建来源与更新规则](#nativemetal-供应链与更新规则)。
+
+| 要做什么 | 从仓库根目录执行 |
+|---|---|
+| 打包普通镜像 | `bash scripts/build_and_audit.sh` |
+| 单独试 NativeMetal | `bash scripts/build_and_audit.sh --gpu-backend nativemetal` |
+| 单独试 TurnipMetal | 先按[说明](TURNIPMETAL_A829.md)编译插件，再执行 `bash scripts/build_and_audit.sh --gpu-backend turnipmetal` |
+
+已有同版内核和 payload 时可加 `--pack-and-audit-only`。两种可选后端都必须执行打包，不能搭配 `--build-only` 或 `--audit-only`。未指定输出路径时文件名分别追加 `-nativemetal` 或 `-turnipmetal`。按实际文件名启动。内存启动也可能在 Data 卷留下插件。TurnipMetal 的 `agx-tm=1` 与 NativeMetal 的 `agx-nmv2` 不能混用。
+
+**2. 让后续普通镜像同时包含 NativeMetal（可选）。** 这一步才会改共享输入。它保留默认驱动和 primelist，添加或替换一个 NativeMetal 包和对应的信任模块。只加入文件，不会切换默认驱动。
 
 ```bash
-# 额外依赖：Xcode + macOS 27 SDK、Python 3.11+（mako、pyyaml、packaging）、
-# meson、ninja、flex、bison 3、llvm-objcopy 和 mtools
-rustup toolchain install 1.98.0 -c rust-src
-bash scripts/build_and_audit.sh --pack-and-audit-only --gpu-backend nativemetal
+python3 scripts/nativemetal.py build    # 只编译并缓存，可省略
+python3 scripts/nativemetal.py add      # 需要时先编译
+python3 scripts/nativemetal.py status
+bash scripts/build_and_audit.sh
 ```
 
-打包时从 [NativeMetal-A829 的固定提交](https://github.com/Weverses/NativeMetal-A829/tree/d5107da6d98868925295a30f7659a622cb646d9b) 拉取源码，在临时目录运行 `tools/build-bundle-a829`。每次都会重新编译，需要联网。脚本校验签名，在 payload 副本中加入 `GPUBundles/NMAdrenoMetal.bundle`、对应的 CDHash 和全进程路由 `agx-nmone=0 agx-nmv2=/`，再回读核对。也可去掉 `--pack-and-audit-only`，同时重编内核。
+从零生成运行时输入时，也可用 `python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust --with-nativemetal`。单独试用的 RAM 路线与这里共用同一构建和校验逻辑。打包 TurnipMetal 时，即使共享输入里已加入 NativeMetal，也只从私有副本中去掉它和专属信任模块。
 
-普通 checkout 默认输出 `out/opd2515-stage6b-nativemetal.img`；独立 worktree 的文件名同样追加 `-nativemetal`。确认审计通过、进入 **GBL Fastboot** 且 `fastboot getvar product` 为 `canoe` 后，按实际输出路径启动：
+**3. 选择与撤回。** NativeMetal RAM 镜像给所有进程设置 `agx-nmone=0 agx-nmv2=/`。打包器先回读核对插件与信任文件，最后写入启动参数。用 `ioreg -rc IOAccelerator -l | grep MetalPluginName` 确认显示 `NMAdrenoMetal`。重启并选择原有启动项应恢复 `NativeAdrenoMetal`。需要按程序选择时，可改用 `agx-nmv2=程序名,程序名`。
 
-```bash
-bash scripts/boot_macos.sh --image out/opd2515-stage6b-nativemetal.img
-```
+- 对包含两套驱动的普通双槽镜像，在 ESP 配置的副本上运行 `python3 scripts/nativemetal.py select <unixnu.toml> on` 预览，确认后加 `--apply`。默认只改 `macos-next`，保留 `unixnu.toml.before-nm`，拒绝改 `macos-stable`。用 `off --apply` 撤回。此功能不适用于 TurnipMetal。
+- 用 `python3 scripts/nativemetal.py remove` 从运行时输入移除 NativeMetal 和专属信任模块。已经打包的镜像不随之改变。
+- 要试方法 22，先执行 `gpu surfsync on`，再启动应用；`gpu surfsync status` 显示统计。关闭后也要重开应用，旧连接不会重新协商。它默认关闭，与上游的 `gpu cpulock` 元数据入口共用画布记录。
+- 非触控时的 GPU 目标利用率由 `gpu-idle-util=50..90` 设置，默认 85。`ui-swap-boost=1` 允许连续换帧触发提频，默认关闭。`pm ui_swap_ms` 查询动画判定间隔，默认 18 ms。温度预测使用上游的平均值算法。
 
-在平板终端运行 `ioreg -rc IOAccelerator -l | grep MetalPluginName`，应看到 `NMAdrenoMetal`。试用后重启并选择原有启动项，确认恢复为 `NativeAdrenoMetal`。插件可能留在平板的 `/Library/GPUBundles`，普通镜像不选择它。请勿用试验镜像做首次初始化、导入常规运行时或升级 ESP。
+**4. 自动回退**
 
-**验证画布同步**：首次使用本分支时请重编内核，单独重新打包不会给旧内核增加同步接口。在串口执行 `gpu surfsync on` 后再启动应用，用 `gpu surfsync` 查看绑定数和超时计数。使用 `gpu surfsync off` 后也要重新启动应用；已建立的连接保留原来的协商结果。默认关闭。静止停刷是独立选项，用 `dpu idle_refresh on` 和 `dpu idle_refresh off` 切换。
+| 情况 | 结果 |
+|---|---|
+| WindowServer 用 NativeMetal 启动后，还没显示画面就退出，连续两次（插件无法加载、签名不受信任、着色器编译失败等） | 内核在本次启动中改回默认驱动，下一个 WindowServer 使用 AdrenoMetal。不需要重启 |
+| 内核崩溃，或 WindowServer 在 120 秒内没有稳定运行 | Boot Guard 重启；`macos-next` 连续失败两次后，改为启动 `macos-stable` |
+| WindowServer 一直在运行，但亮屏累计 60 秒没有显示任何画面 | 内核结束这个 WindowServer，本次启动改回默认驱动 |
+| WindowServer 显示过画面以后才退出 | 不计入，仍用 NativeMetal |
+| 只有某个普通程序崩溃或显示错误 | 不会自动处理，改用上面按程序名打开的方式 |
 
-**调频对照**：`gpu-idle-util=50..90` 设置非触控时的 GPU 目标利用率（默认 85），`ui-swap-boost=1` 允许连续换帧触发提频（默认关闭）。串口 `pm ui_swap_ms` 可查询动画判定间隔，默认 18 ms。`thermal ahead linear` 可切回线性温度预测，`thermal ahead 50 120 24` 恢复有界预测。两种模式沿用相同的硬件保护阈值。
+每次启动都会重新尝试 NativeMetal，回退不会写入磁盘。第一种和第三种（内核内的回退）有主机单测（`tests/agx_nm_fallback_host_test.cpp`），也在真机上用两个故意弄坏的驱动包各触发过一次（一个启动就崩，一个卡住不出画面，用的是贡献者自己分支的内核），都自动换回了默认驱动。`agx-nmfb=0` 关闭内核回退。
 
-**已知限制**：默认 2x/4x MSAA 按单采样处理，GPU 卡死可能需要手动重启。此选项不改变调频策略；睡眠唤醒、外接屏和长期运行仍待验证。
+**已知限制**：自动回退只针对 NativeMetal。A829 上的 2×/4× MSAA 默认按单采样处理。合并后的持续运行、睡眠唤醒和外接屏仍需验证。
 
 #### NativeMetal 供应链与更新规则
 
-[打包器](../scripts/nativemetal.py) 只在显式选择 `nativemetal` 时下载和执行 NativeMetal 的外部构建脚本。A829 由 Weverses 个人维护，不是 Pad Mini 项目或 UniXNU 的官方发行版。普通 Turnip 打包和 Gate C 的路由单测不运行该构建脚本。审查时请同时检查以下输入：
+[打包工具](../scripts/nativemetal.py)只在显式选择 NativeMetal 构建、添加或打包时才需要外部源码。默认构建和 Gate C 不运行外部构建脚本。首次构建需联网；[A829 构建入口](https://github.com/Weverses/NativeMetal-A829/blob/d5107da6d98868925295a30f7659a622cb646d9b/tools/build-bundle-a829)由 Weverses 维护，不是 UniXNU 官方发行版。脚本以当前用户权限运行，临时目录不是沙箱。建议在没有发布凭据的环境中审阅并构建。
+
+需要完整 Xcode 和 macOS 27 SDK、Python 3.11 以上（Mako、PyYAML、packaging）、Meson、Ninja、Flex、Bison 3、llvm-objcopy 和 mtools。用 `rustup toolchain install 1.98.0 -c rust-src` 准备 Rust。工具在 `work/nativemetal/` 按提交缓存构建结果。每次使用都核对 `build.txt` 的完整源码提交和 CDHash，并执行 `codesign --verify --strict`。本地 ad hoc 签名只验证完整性，不认证发布者。`--checkout DIR` 供开发者使用本地提交，不能把它的结果当成固定提交的实测。
 
 | 输入 | 固定方式与执行范围 |
 |---|---|
@@ -219,9 +234,9 @@ bash scripts/boot_macos.sh --image out/opd2515-stage6b-nativemetal.img
 | [UniXNU 的 rust-pac-rewrite.py](https://github.com/UniXNU/UniXNU/blob/c7c6964d4ec5d4a2d7d9291b32cfa7e3ace31e3e/scripts/rust-pac-rewrite.py) | 从固定提交下载，执行前比对 SHA-256 `a138b706f0738124472322643ec55738d980bbeef5a65f2f73465e9ea21ec48a`，用于处理链接产物。 |
 | 主机工具链 | Cargo 使用 Rust 1.98.0、`--locked` 和 `-Z build-std`。标准库构建可能联网获取依赖。Xcode、SDK、Python 包、`LLVM_OBJCOPY` 等由构建者提供，未由本仓完整锁定。 |
 
-固定提交用于复核源码，不能证明代码安全或保证跨主机逐字节复现。插件采用本地 ad hoc 签名；`codesign --verify --strict` 校验完整性，不认证发布者。镜像把该插件的 CDHash 加入信任缓存，并让所有进程使用它。建议在不含密钥和发布凭据的隔离环境中构建；不要让未审核的外部脚本接触有特权的 CI。
+**更换来源或更新提交**：列出新旧提交，审阅源码、下载地址、脚本、补丁和锁文件。同步更新 `REVISION`、本节、NOTICE、两份第三方声明及发行清单。重跑 Gate C，用同一份输入检查默认镜像和试验镜像的签名、信任模块、启动参数与回退。注明真机实际验证的版本。校验失败就停止，不能退回浮动分支。
 
-**更新或更换来源**：通过 PR 明确列出旧、新提交，审阅完整差异，尤其是下载地址、构建脚本、补丁和锁文件。同步更新本节、两份第三方声明及发行清单对应行。重跑 Gate C，用同一 payload 分别打包两种后端，核对插件签名、信任缓存增量和启动参数，并注明实际真机验证的版本。下载或校验失败时停止试验构建，不改用浮动版本。需要回退时使用已验证的 Turnip 镜像。
+RAM 镜像和启动路由的做法来自 Weverses 的 [PR #137](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/137)。
 
 ---
 
@@ -247,6 +262,10 @@ bash tools/tablet/OPDInputMethod/build_and_install.sh
 
 # 6. opd-hw-check（CLI 硬件体检工具）
 clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
+
+# 7. opd-tuned（可选：把系统设置里的能源模式交给驱动，并保存控制中心里的性能设置；不安装时驱动保持默认行为）
+clang -arch arm64e -O2 -Wall tools/tablet/opd-tuned/opd-tuned.c -framework CoreFoundation -framework IOKit -o out/opd-tuned
+# 在平板上：sudo sh tools/tablet/opd-tuned/install.sh install out/opd-tuned    （撤销：install.sh remove）
 ```
 
 > 签名提示：各 `build_and_install.sh` 会自动查找本机 `Developer ID Application` 或 `Apple Development` 证书，未找到时自动回退为 ad-hoc 签名（也可显式设置 `OPD_CODESIGN_ID="-"`）。
@@ -257,7 +276,7 @@ clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
 
 ### 5.1 平板本机初始化免电脑源码构建工作区（只需执行一次）
 
-已经运行 macOS 27.3 并安装了新版 `OPDTouchControl.app`（内置 `opd-updater v2.0`）的用户，可在平板终端中运行一次初始化：
+安装新版 `OPDTouchControl.app` 和配套更新服务后，首次初始化请按[升级指南第 3.1 节](UPGRADE_GUIDE.md)指定 `--runtime-dir` 或 `--esp-dir`。仅当工作区已有第 4 步的三个运行时文件时，才可只提供固件目录。示例路径按实际账户调整。
 
 ```bash
 # 在平板 macOS 终端中执行（需先安装 Xcode Command Line Tools + Homebrew llvm/lld/dtc）
@@ -265,13 +284,42 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
 ```
 
 初始化会自动：
-1. 在 `/var/db/opd-ota-builder/` 克隆 `GuangYiDing/UniXNU`（`opd2515` 分支）；
+1. 在默认工作区 `/Library/Application Support/OPDUpdater/builder/` 克隆 `GuangYiDing/UniXNU`（`opd2515` 分支）；
 2. 通过 HTTP Range 从 Apple 官方 CDN 拉取并校验 `26C5035r` 的 `k114cap` Erase 身份所指定的 KernelCache（当前为 `kernelcache.release.mac17j`，默认 SHA-256 锁定 `d1003b51…`；参见 [#78](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/78)）；
-3. 核验你本机提取并存放在 `--fw-dir` 中的 5 个构建期固件（`.pins` 校验）。
+3. 导入或复用 5 个构建期固件。未指定 `--repo-dir` 时，初始化仅检查固件文件是否存在，不能据此认定已通过 `.pins` 校验。
 
 之后每次项目发布新版源码，只需打开平板上的 **「OPPO Pad 控制中心 → 系统更新」** 点击一键更新，平板会自动下载几 MB 的已验签纯开源源码包，用 8 核 Oryon 在本机增量编译 + 纯 Python `XnuPrelink` 并经 `BootGuard` 自动写入 `p17` `macos-next` 槽位试飞！
 
 ### 5.2 维护者签发合规 GitHub Release OTA 清单
+
+#### 从 v0.5.2 分两步升级
+
+v0.5.2 自带的更新器 2.0.1 只支持单个应用的安装布局。维护者先构建并签名包含新版守护进程的控制中心，发布一个独立的 `oss_only` 过渡版本。清单仅包含控制中心，最低更新器版本设为 2.0.1。
+
+```bash
+python3 scripts/build_ota_manifest.py --mode oss-only --release <bridge-tag> \
+  --min-updater-version 2.0.1 \
+  --companion releases/companion/OPDTouchControl.app.tar.zst \
+  --key /path/to/ota-release.ed25519.key --out out/ota-bridge
+```
+
+用户在系统更新中安装过渡版本，重新打开控制中心。若提示后台服务版本过低，先更新服务，用 `opd-updater status --json` 确认 `updaterVersion` 至少为 2.1.0。跳过过渡版本的用户可从该版本的 Release 下载官方签名的控制中心，按升级指南安装并更新后台服务。
+
+随后用更高的版本号发布 `source_build` 清单。完整源码升级和多文件套件要求 2.1.0，避免旧客户端遗漏 GPU 或只替换部分文件。
+
+#### 构建账户与依赖
+
+后台服务以 root 运行，默认读取 `/var/root/.cargo` 和 `/var/root/.rustup`。仅在个人账户安装 Rust 时，需为构建账户安装同样的工具链，或显式配置受信任的 `CARGO_HOME`、`RUSTUP_HOME` 和 `PATH`。可用以下命令检查默认构建环境。
+
+```bash
+sudo -H /opt/homebrew/opt/rustup/bin/rustup toolchain install 1.98.0 --profile minimal --component rust-src
+sudo -H xcrun --sdk macosx --show-sdk-version
+sudo -H xcrun --find xcodebuild
+```
+
+需要完整 Xcode 27 和 macOS 27 SDK。缺少依赖时，按报错补齐后重试，或先在构建工作区准备匹配版本的图形插件。
+
+#### 发布模式
 
 - **纯开源 EFI + 随行套件模式（`oss_only`）**：
   ```bash
@@ -283,7 +331,7 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
     --companion releases/companion/OPDUnlock-kit.tar.zst \
     --companion releases/companion/OPDPenBridge-kit.tar.zst \
     --companion releases/companion/opd-hw-check.tar.zst \
-    --sign-key /path/to/ota-release.ed25519.key \
+    --key /path/to/ota-release.ed25519.key \
     --out out/ota-oss
   ```
 - **零电脑平板本机源码编译双槽模式（`source_build`）**：
@@ -291,10 +339,13 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
   python3 scripts/build_ota_manifest.py --mode source-build --release <tag> \
     --unixnu-efi releases/efi/UniXNU.efi \
     --darwinboot-efi releases/efi/DarwinBoot.efi \
-    --companion releases/companion/OPDTouchControl.app.tar.zst \
-    --sign-key /path/to/ota-release.ed25519.key \
+    --key /path/to/ota-release.ed25519.key \
     --out out/ota-src
   ```
+  发布前先运行 `bash scripts/package_companions.sh` 并提交更新后的套件。默认检查所有引用套件的新鲜度，指定 `--auto-repack-companions` 时使用本次检查和重打包后的本地文件。源码模式默认从同一提交读取控制中心、手写笔、相机、解锁和硬件检查工具。将输出目录中的五份版本化 `.tar.gz` 与源码包、清单和签名一起上传。可选套件只更新已安装的项目。
+
+  每次源码 OTA 都按 UniXNU 的 AdrenoMetal 子模块版本检查本机 GPU 插件。版本变化时优先复用匹配的本地构建产物，否则从源码重编。请在构建用户的环境中准备 Python 3.11+、文首列出的 GPU 工具链和 Rust 依赖，首次构建需要联网。构建失败时会在写入 ESP 前停止。更新器在本次构建目录生成配对的 GPU 附加包和信任缓存，保留本机自动登录等数据。仅更新随行套件时不会编译 GPU。
+
   `build_ota_manifest.py` 会机械扫描源码归档，拒绝任何闭源二进制或私有固件进入发布包。源码包、UniXNU pin 与合规声明均取自同一次 Git HEAD 的提交快照；发布前请先提交需要进入源码包的更改。
 
 ---

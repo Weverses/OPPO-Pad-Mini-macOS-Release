@@ -178,6 +178,47 @@ static void testTrackpadTapClickDoubleTapDragAndTwoFingerRClick() {
     assert(o.emitTrackpad && o.buttons == 0x02u && g.stats.rclicks == 1);
     o = processGestureTick(g, 2104);
     assert(o.emitTrackpad && o.buttons == 0x00u);
+
+    // A cancelled second finger must not turn the remaining finger into a new tap.
+    processGestureFrame(g, kModeTrackpad, 2, xs2, ys2, ids2, 3000);
+    o = processGestureFrame(g, kModeTrackpad, 1, xs2, ys2, ids2, 3016, 1u << 1);
+    assert(!o.emitTrackpad && o.keyAction == kGestKeyNone);
+    processGestureFrame(g, kModeTrackpad, 1, xs2, ys2, ids2, 3032);
+    o = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 3048);
+    assert(!o.emitTrackpad && !gestureNeedsTick(g));
+
+    // A fresh tap that follows must still click on lift, not start a double-tap drag.
+    o = processGestureFrame(g, kModeTrackpad, 1, xs2, ys2, ids2, 3100);
+    assert(!o.emitTrackpad);
+    o = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 3132);
+    assert(o.emitTrackpad && o.buttons == 0x01u);
+    processGestureTick(g, 3156);
+
+    // Cancellation must send a release even when Drag Lock normally defers it.
+    g.cfg.enableDragLock = true;
+    o = processGestureFrame(g, kModeTrackpad, 1, xs2, ys2, ids2, 3200);
+    assert(o.emitTrackpad && o.buttons == 0x01u);
+    xs2[0] += 60;
+    processGestureFrame(g, kModeTrackpad, 1, xs2, ys2, ids2, 3216);
+    o = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 3232, 1u);
+    assert(o.emitTrackpad && o.buttons == 0u && !gestureNeedsTick(g));
+    assert(!processGestureTick(g, 3700).emitTrackpad);
+
+    // The keyboard splitter retains the original HID IDs. A keyboard-only cancel
+    // on slot 0 must not eat a simultaneous, valid trackpad tap on slot 3.
+    int32_t otherId = 3;
+    processGestureFrame(g, kModeTrackpad, 1, &x, &y, &otherId, 4000);
+    o = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 4032, 1u);
+    assert(o.emitTrackpad && o.buttons == 0x01u);
+    processGestureTick(g, 4056);
+
+    // Cancelling both fingers is neither a right click nor the first tap of a zoom.
+    processGestureFrame(g, kModeTrackpad, 2, xs2, ys2, ids2, 4500);
+    o = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 4532, 3u);
+    assert(!o.emitTrackpad && o.keyAction == kGestKeyNone);
+    processGestureFrame(g, kModeTrackpad, 2, xs2, ys2, ids2, 4600);
+    o = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 4632);
+    assert(o.emitTrackpad && o.buttons == 0x02u && o.keyAction == kGestKeyNone);
 }
 
 static void testTrackpadTwoFingerInertiaScrollVAndH() {
@@ -276,6 +317,24 @@ static void testThreeFingerSwipesAndDoubleTapHotSwitch() {
     processGestureFrame(g, kModeTouch, 4, xs4, ys4, ids4, 6200);
     o = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 6260);
     assert(o.keyAction == kGestKeyToggleMode && g.stats.modeToggles == 1);
+
+    // A cancelled second tap must neither toggle nor re-expose the three claimed
+    // fingers to native touch while they are still down.
+    processGestureFrame(g, kModeTouch, 4, xs4, ys4, ids4, 7000);
+    processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 7040);
+    processGestureFrame(g, kModeTouch, 4, xs4, ys4, ids4, 7100);
+    o = processGestureFrame(g, kModeTouch, 3, xs4, ys4, ids4, 7120, 1u << 3);
+    assert(o.suppressDirectTouch && !o.cancelDirectTouch && o.keyAction == kGestKeyNone);
+    o = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 7140);
+    assert(o.keyAction == kGestKeyNone);
+    processGestureFrame(g, kModeTouch, 4, xs4, ys4, ids4, 7200);
+    o = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 7240);
+    assert(o.keyAction == kGestKeyNone);
+
+    // Ordinary direct touches, on the other hand, must remain visible.
+    processGestureFrame(g, kModeTouch, 2, xs4, ys4, ids4, 7300);
+    o = processGestureFrame(g, kModeTouch, 1, xs4, ys4, ids4, 7320, 1u << 1);
+    assert(!o.suppressDirectTouch && !o.cancelDirectTouch && !o.edgeDropMask);
 }
 
 static void testEdgePalmRejectionAndBottomDockSwipe() {
@@ -489,12 +548,61 @@ static void testItems1To4ThreeFingerDragLookupPinchDragLock() {
     assert(fired == kGestKeyMissionControl && g.stats.fourSwipes == 1);
     processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 500);
 
+    // A fourth contact during an established drag must release the button once,
+    // without turning the remaining fingers into another shortcut or mode tap.
+    g.cfg.fourFingerSingleTapToggle = true;
+    processGestureFrame(g, kModeTrackpad, 3, xs4, ys4, ids4, 520);
+    for (int i = 0; i < 3; ++i) xs4[i] += 75;
+    GestureOutput drag = processGestureFrame(g, kModeTrackpad, 3, xs4, ys4, ids4, 536);
+    assert(drag.emitTrackpad && drag.buttons == 1u);
+    GestureOutput fourth = processGestureFrame(g, kModeTrackpad, 4, xs4, ys4, ids4, 552);
+    assert(fourth.emitTrackpad && fourth.buttons == 0u && fourth.keyAction == kGestKeyNone);
+    for (int n = 3; n >= 0; --n) {
+        GestureOutput up = processGestureFrame(g, kModeTrackpad, n, xs4, ys4, ids4, 560 + (3 - n) * 8);
+        assert(!up.emitTrackpad && up.keyAction == kGestKeyNone);
+    }
+    assert(!gestureNeedsTick(g));
+
+    // A short drag is inside the lookup tap tolerance, but already used the button.
+    processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, 600);
+    for (int i = 0; i < 3; ++i) xs3[i] += 25;
+    drag = processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, 616);
+    assert(drag.emitTrackpad && drag.buttons == 1u);
+    lift = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 632);
+    assert(lift.emitTrackpad && lift.buttons == 0u && lift.keyAction == kGestKeyNone);
+
     // 2. Item 2: Three-finger brief tap -> Look Up (Ctrl+Cmd+D)
     g.cfg.enableThreeFingerDrag = false;
     xs3[0] = 500; xs3[1] = 620; xs3[2] = 740; ys3[0] = ys3[1] = ys3[2] = 1200;
     processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, 700);
     GestureOutput lu = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 780);
     assert(lu.keyAction == kGestKeyLookup && g.stats.lookups == 1);
+
+    // Replacing a contact is neither a drag nor a three-finger tap.
+    g.cfg.enableThreeFingerDrag = true;
+    processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, 800);
+    processGestureFrame(g, kModeTrackpad, 2, xs3, ys3, ids3, 808);
+    xs3[2] += 540;
+    drag = processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, 824);
+    assert(!drag.emitTrackpad && drag.keyAction == kGestKeyNone);
+    lift = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 840);
+    assert(!lift.emitTrackpad && lift.keyAction == kGestKeyNone);
+
+    // A rejected bezel grip should neither interrupt the drag nor keep it held.
+    xs4[3] = 4;
+    processGestureFrame(g, kModeTrackpad, 4, xs4, ys4, ids4, 860);
+    for (int i = 0; i < 3; ++i) xs4[i] += 25;
+    drag = processGestureFrame(g, kModeTrackpad, 4, xs4, ys4, ids4, 876);
+    assert(drag.emitTrackpad && drag.buttons == 1u);
+    lift = processGestureFrame(g, kModeTrackpad, 1, xs4 + 3, ys4 + 3, ids4 + 3, 892);
+    assert(lift.emitTrackpad && lift.buttons == 0u && lift.keyAction == kGestKeyNone);
+    lift = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 908);
+    assert(!lift.emitTrackpad && lift.keyAction == kGestKeyNone);
+    processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, 920);
+    lu = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 960);
+    assert(lu.keyAction == kGestKeyLookup && !lu.emitTrackpad);
+    g.cfg.fourFingerSingleTapToggle = false;
+    g.cfg.enableThreeFingerDrag = false;
 
     // 3. Item 3: Two-finger pinch spread -> Zoom In, pinch contract -> Zoom Out (zero accidental scroll!)
     int32_t ids2[2] = {0, 1}, xs2[2] = {740, 940}, ys2[2] = {1200, 1200};
@@ -609,6 +717,28 @@ static void testItems5To11AndV2ControlPacket() {
     assert(p5 == kGestKeyLaunchpad && g.stats.fivePinches == 2);
     processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 1820);
 
+    // A distant fifth finger changes the centroid without swiping. A staggered
+    // five-finger tap still toggles the keyboard, even if that finger lifts first.
+    int32_t tapX[5] = {500, 680, 860, 1040, 1560}, tapY[5] = {800, 800, 800, 800, 800};
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t mode = i == 0 ? kModeTouch : kModeTrackpad;
+        const uint32_t t = 1840u + i * 72u;
+        processGestureFrame(g, mode, 4, tapX, tapY, ids5, t);
+        o = processGestureFrame(g, mode, 5, tapX, tapY, ids5, t + 16);
+        assert(o.keyAction == kGestKeyNone);
+        o = processGestureFrame(g, mode, 4, tapX, tapY, ids5, t + 32);
+        assert(o.keyAction == kGestKeyNone);
+        o = processGestureFrame(g, mode, 0, nullptr, nullptr, nullptr, t + 48);
+        assert(o.keyAction == kGestKeyToggleKeyboard);
+
+        // The same 5 -> 4 transition is not a tap when HBP revokes the fifth slot.
+        processGestureFrame(g, mode, 5, tapX, tapY, ids5, t + 52);
+        o = processGestureFrame(g, mode, 4, tapX, tapY, ids5, t + 60, 1u << 4);
+        assert(o.keyAction == kGestKeyNone);
+        o = processGestureFrame(g, mode, 0, nullptr, nullptr, nullptr, t + 68);
+        assert(o.keyAction == kGestKeyNone);
+    }
+
     // Item 10: Two-finger double-tap -> Smart Zoom
     xs2[0] = 740; xs2[1] = 880; ys2[0] = ys2[1] = 1200;
     processGestureFrame(g, kModeTrackpad, 2, xs2, ys2, ids2, 2000);
@@ -623,6 +753,18 @@ static void testItems5To11AndV2ControlPacket() {
     processGestureFrame(g, kModeTouch, 4, xs4, ys4, ids4, 2500);
     o = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 2560);
     assert(o.keyAction == kGestKeyToggleMode && g.stats.modeToggles == 1);
+
+    // Replacing a fourth finger breaks the tap. Waiting too long for a five-
+    // finger tap must not fall back to the longer four-finger mode toggle.
+    processGestureFrame(g, kModeTouch, 4, tapX, tapY, ids5, 2600);
+    o = processGestureFrame(g, kModeTouch, 4, tapX + 1, tapY + 1, ids5 + 1, 2616);
+    assert(o.keyAction == kGestKeyNone && o.suppressDirectTouch);
+    o = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 2632);
+    assert(o.keyAction == kGestKeyNone);
+    processGestureFrame(g, kModeTouch, 4, tapX, tapY, ids5, 2700);
+    processGestureFrame(g, kModeTouch, 5, tapX, tapY, ids5, 2800);
+    o = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 3040);
+    assert(o.keyAction == kGestKeyNone);
 
     // Verify v2 TouchControlPacket encodes & decodes ALL 11 new config fields accurately!
     GestureConfig c = defaultGestureConfig();
@@ -851,6 +993,15 @@ static void testDirectTouchIPadOSSystemAndEditGesturesFourWay() {
         GestureOutput dock = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 190u);
         assert(dock.keyAction == kGestKeyDockToggle);
 
+        // Same swipe, but HBP revokes the contact instead of reporting a normal lift.
+        logicalToPhysPx(maxX / 2, maxY - 12, rot, px, py);
+        processGestureFrame(g, kModeTouch, 1, &px, &py, id1, 200u);
+        logicalToPhysPx(maxX / 2, maxY - 150, rot, px, py);
+        pull = processGestureFrame(g, kModeTouch, 1, &px, &py, id1, 224u);
+        assert(pull.cancelDirectTouch);
+        dock = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 240u, 1u);
+        assert(dock.keyAction == kGestKeyNone && !dock.cancelDirectTouch);
+
         // 2. Bottom Home Bar tall swipe up -> Mission Control
         logicalToPhysPx(maxX / 2, maxY - 12, rot, px, py);
         processGestureFrame(g, kModeTouch, 1, &px, &py, id1, 300u);
@@ -907,6 +1058,33 @@ static void testDirectTouchIPadOSSystemAndEditGesturesFourWay() {
         GestureOutput copy = processGestureFrame(g, kModeTouch, 3, pxs, pys, id3, 1580u);
         assert(copy.keyAction == kGestKeyCopy && copy.suppressDirectTouch);
         processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 1610u);
+
+        // Replacing the third finger changes the spread without any pinch. Cover
+        // both a reused ID after a two-finger frame and an immediate different ID.
+        for (int replacement = 2; replacement <= 3; ++replacement) {
+            const uint32_t t = 1620u + (replacement - 2) * 88u;
+            id3[2] = 2;
+            for (int i = 0; i < 3; ++i) logicalToPhysPx(500 + i * 180, 800, rot, pxs[i], pys[i]);
+            processGestureFrame(g, kModeTouch, 3, pxs, pys, id3, t);
+            if (replacement == 2) processGestureFrame(g, kModeTouch, 2, pxs, pys, id3, t + 8);
+            id3[2] = replacement;
+            logicalToPhysPx(1220, 800, rot, pxs[2], pys[2]);
+            GestureOutput swap = processGestureFrame(g, kModeTouch, 3, pxs, pys, id3, t + 24);
+            assert(swap.keyAction == kGestKeyNone && !swap.cancelDirectTouch && !swap.suppressDirectTouch);
+
+            // A real spread still produces one Paste even if the report reorders slots.
+            int32_t reversed[3] = {replacement, 1, 0};
+            logicalToPhysPx(1380, 800, rot, pxs[0], pys[0]);
+            logicalToPhysPx(340, 800, rot, pxs[2], pys[2]);
+            GestureOutput paste = processGestureFrame(g, kModeTouch, 3, pxs, pys, reversed, t + 40);
+            assert(paste.keyAction == kGestKeyPaste && paste.cancelDirectTouch && paste.suppressDirectTouch);
+            logicalToPhysPx(340, 800, rot, pxs[0], pys[0]);
+            processGestureFrame(g, kModeTouch, 2, pxs, pys, id3, t + 48);
+            logicalToPhysPx(860, 800, rot, pxs[2], pys[2]);
+            swap = processGestureFrame(g, kModeTouch, 3, pxs, pys, id3, t + 56);
+            assert(swap.keyAction == kGestKeyNone && swap.suppressDirectTouch && !swap.cancelDirectTouch);
+            processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, t + 72);
+        }
 
         // 9. Normal center 1-finger tap passes straight through unsuppressed!
         logicalToPhysPx(maxX / 2, maxY / 2, rot, px, py);
@@ -1190,6 +1368,20 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
         assert(h.hasUplink && !h.hasReset);
         assert(h.seqTag == rdLe16(leg + 12u));
 
+        // Two frames in a row whose bytes have the same sum: a pen frame, one number later and one byte shorter. The second one was taken for
+        // the first, never acknowledged, and the controller waited.
+        uint8_t one[16] = {}, two[16] = {};
+        one[0] = 0x80u; one[1] = 0x05u; one[2] = 0x78u; one[4] = 0x2au; one[6] = 0x50u; one[7] = 0x03u;
+        memcpy(two, one, sizeof(two));
+        two[4] = 0x2bu; two[6] = 0x4fu;
+        fillGoodixChecksum16Le(one, 14u);
+        fillGoodixChecksum16Le(two, 14u);
+        const GoodixHbpHeader h1 = parseGoodixHbpHeader(one, proto, 4096u), h2 = parseGoodixHbpHeader(two, proto, 4096u);
+        assert(h1.status == kHbpHdrOk && h2.status == kHbpHdrOk && h1.seqTag == h2.seqTag);
+        assert(h1.frameTag != h2.frameTag && judgeFrame(h2.frameTag, h1.frameTag, 0u) == kFrameNew);
+        // The same frame again: just acknowledged, or the acknowledgement was lost.
+        assert(judgeFrame(h1.frameTag, h1.frameTag, 19u) == kFrameSeen && judgeFrame(h1.frameTag, h1.frameTag, 20u) == kFrameStuck);
+
         // Corrupt checksum rejected cleanly
         leg[4] ^= 0x04u;
         h = parseGoodixHbpHeader(leg, proto, 4096u);
@@ -1364,6 +1556,138 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
     }
 }
 
+static void testKernelGestureActionSeqNoStaleReplay() {
+    // 20a. Fresh boot (no Opd2515GestureActionSeq in IORegistry yet -> seeded with 0):
+    //      IMU rotation before any action sees seq=0 (ignored); first real Power-key
+    //      lock (seq=1) fires immediately; subsequent IMU rotations at seq=1 do not replay.
+    {
+        KernelGestureActionSeqTracker tr = {};
+        seedKernelGestureActionSeq(tr, 0u);
+        assert(!consumeKernelGestureActionSeq(tr, 0u));
+        assert(consumeKernelGestureActionSeq(tr, 1u));
+        assert(!consumeKernelGestureActionSeq(tr, 1u));
+        assert(consumeKernelGestureActionSeq(tr, 2u));
+        assert(!consumeKernelGestureActionSeq(tr, 2u));
+    }
+
+    // 20b. Relaunch / hot-deploy after an earlier boot lock left
+    //      Opd2515GestureAction=kGestKeyLockScreen (17), Opd2515GestureActionSeq=1:
+    //      first IMU rotation fires kIOMessageServicePropertyChange with seq=1 and MUST NOT
+    //      replay the stale lock screen; a subsequent genuine Power-key press (seq=2) fires.
+    {
+        KernelGestureActionSeqTracker tr = {};
+        seedKernelGestureActionSeq(tr, 1u);
+        assert(!consumeKernelGestureActionSeq(tr, 1u));
+        assert(!consumeKernelGestureActionSeq(tr, 1u));
+        assert(consumeKernelGestureActionSeq(tr, 2u));
+        assert(!consumeKernelGestureActionSeq(tr, 2u));
+    }
+
+    // 20c. Defensive unseeded fallback: if somehow polled before attach-time seeding,
+    //      first observation records baseline without replaying stale seq=1.
+    {
+        KernelGestureActionSeqTracker tr = {};
+        assert(!consumeKernelGestureActionSeq(tr, 1u));
+        assert(tr.seeded && tr.lastSeq == 1u);
+        assert(!consumeKernelGestureActionSeq(tr, 1u));
+        assert(consumeKernelGestureActionSeq(tr, 2u));
+    }
+
+    // 20d. Wraparound safety: UINT32_MAX -> 1 dispatches, seq=0 never dispatches.
+    {
+        KernelGestureActionSeqTracker tr = {};
+        seedKernelGestureActionSeq(tr, 0xffffffffu);
+        assert(!consumeKernelGestureActionSeq(tr, 0xffffffffu));
+        assert(!consumeKernelGestureActionSeq(tr, 0u));
+        assert(consumeKernelGestureActionSeq(tr, 1u));
+        assert(!consumeKernelGestureActionSeq(tr, 1u));
+    }
+}
+
+// Suite 21: Virtual Trackpad tap-to-click / tap-to-drag policy (Issue #169)
+// Stock macOS writes Clicking=0, Dragging=0 into com.apple.AppleMultitouchTrackpad (Force Touch
+// MacBook defaults). On OPD2515's capacitive touchscreen (no physical click switch), syncing
+// Clicking=0 soft-locks all left-clicking in Virtual Trackpad mode.
+static void testVirtualTrackpadTapPolicyPreventsMacosClickingLockout() {
+    // 21a. Stock macOS defaults (Clicking=0, Dragging=0) with no app override ->
+    //      both tap-to-click and double-tap-drag stay enabled, and wire round-trip +
+    //      gesture state machine still emit left click and tap-drag!
+    {
+        VirtualTrackpadTapPolicyInput in = {};
+        in.macosClicking = false;
+        in.macosDragging = false;
+        in.hasAppTapDragPref = false;
+        in.appTapDragPref = false;
+        VirtualTrackpadTapPolicyOutput out = resolveVirtualTrackpadTapPolicy(in);
+        assert(out.enableTapToClick == true);
+        assert(out.enableTapDrag == true);
+
+        GestureConfig cfg = defaultGestureConfig();
+        cfg.enableTapToClick = out.enableTapToClick;
+        cfg.enableTapDrag = out.enableTapDrag;
+        uint8_t pkt[kTouchCtrlReportLen] = {};
+        encodeTouchControlReport(kModeTrackpad, 1u, cfg, kCtrlApplyMode | kCtrlApplyConfig, pkt);
+        TouchControlDecoded dec = {};
+        assert(decodeTouchControlReport(pkt, defaultGestureConfig(), dec));
+        assert(dec.cfg.enableTapToClick == true);
+        assert(dec.cfg.enableTapDrag == true);
+
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        g.cfg = dec.cfg;
+        int32_t x = 700, y = 1100, id = 0;
+        processGestureFrame(g, kModeTrackpad, 1, &x, &y, &id, 1000);
+        GestureOutput tap = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 1050);
+        assert(tap.emitTrackpad && tap.buttons == 0x01u && g.stats.taps == 1u);
+        GestureOutput rel = processGestureTick(g, 1080);
+        assert(rel.emitTrackpad && rel.buttons == 0x00u);
+
+        // Second tap down within dblTapGapMs engages tap-and-drag
+        GestureOutput drag = processGestureFrame(g, kModeTrackpad, 1, &x, &y, &id, 1140);
+        assert(drag.emitTrackpad && drag.buttons == 0x01u && g.stats.drags == 1u);
+        processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 1200);
+    }
+
+    // 21b. User explicitly disables double-tap-drag in OPDTouchControl while macOS Clicking=0 ->
+    //      left-click STILL works, tap-drag stays off.
+    {
+        VirtualTrackpadTapPolicyInput in = {};
+        in.macosClicking = false;
+        in.macosDragging = false;
+        in.hasAppTapDragPref = true;
+        in.appTapDragPref = false;
+        VirtualTrackpadTapPolicyOutput out = resolveVirtualTrackpadTapPolicy(in);
+        assert(out.enableTapToClick == true);
+        assert(out.enableTapDrag == false);
+    }
+
+    // 21c. User explicitly enables double-tap-drag in OPDTouchControl while macOS Clicking=0, Dragging=0 ->
+    //      both stay enabled.
+    {
+        VirtualTrackpadTapPolicyInput in = {};
+        in.macosClicking = false;
+        in.macosDragging = false;
+        in.hasAppTapDragPref = true;
+        in.appTapDragPref = true;
+        VirtualTrackpadTapPolicyOutput out = resolveVirtualTrackpadTapPolicy(in);
+        assert(out.enableTapToClick == true);
+        assert(out.enableTapDrag == true);
+    }
+
+    // 21d. macOS Clicking=1, Dragging=1, but user explicitly disabled app tap-drag ->
+    //      app override for tap-drag is respected, tap-to-click stays enabled.
+    {
+        VirtualTrackpadTapPolicyInput in = {};
+        in.macosClicking = true;
+        in.macosDragging = true;
+        in.hasAppTapDragPref = true;
+        in.appTapDragPref = false;
+        VirtualTrackpadTapPolicyOutput out = resolveVirtualTrackpadTapPolicy(in);
+        assert(out.enableTapToClick == true);
+        assert(out.enableTapDrag == false);
+    }
+}
+
 int main() {
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();
@@ -1384,6 +1708,8 @@ int main() {
     testTrackpadPostUnlockHoverStabilizerAndThreeFingerDragJitter();
     testFourWayTouchAndTrackpadGestureTrajectories();
     testGoodixHbpHeaderResetAndSpiPlan();
-    printf("PASS: touch_host_test (19/19 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan 100%% GREEN)\n");
+    testKernelGestureActionSeqNoStaleReplay();
+    testVirtualTrackpadTapPolicyPreventsMacosClickingLockout();
+    printf("PASS: touch_host_test (21/21 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy 100%% GREEN)\n");
     return 0;
 }

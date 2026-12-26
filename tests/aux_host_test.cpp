@@ -37,6 +37,30 @@ void testRtcLogic() {
     assert(cell2 == cell + 60u);
 }
 
+void testRtcBuildDateFloor() {
+    // Expected values: UTC midnight of the civil date (calendar.timegm) minus 86400.
+    assert(rtcParseCompileDateFloor("Dec 25 2026") == 1798070400ULL);
+    assert(rtcParseCompileDateFloor("Jan  1 2026") == 1767139200ULL);
+    assert(rtcParseCompileDateFloor("Feb 29 2028") == 1835308800ULL);
+    assert(rtcParseCompileDateFloor("Mar  1 2028") == 1835395200ULL);
+    // SOURCE_DATE_EPOCH=0, lower bound, localized, day-first, empty and null input.
+    static const char *const kBadDates[] = {
+        "Jan  1 1970", "Jan  1 2024", "2026年12月25日", "25 Dec 2026", ""
+    };
+    for (const char *bad : kBadDates) {
+        assert(rtcParseCompileDateFloor(bad) == kRtcMinValidUnix);
+    }
+    assert(rtcParseCompileDateFloor(nullptr) == kRtcMinValidUnix);
+
+    const uint64_t floorSec = 1798070400ULL;
+    uint64_t wall = 0u;
+    assert(rtcResolveWallSeconds(false, 50000u, 1798150000u, floorSec, wall) == kRtcWallFloorReadFail && wall == floorSec);
+    assert(rtcResolveWallSeconds(true, 50000u, 0u, floorSec, wall) == kRtcWallFloorBadCell && wall == floorSec);
+    assert(rtcResolveWallSeconds(true, 50000u, 0x12345678u, floorSec, wall) == kRtcWallFloorBadCell && wall == floorSec);
+    assert(rtcResolveWallSeconds(true, 50000u, 1767225600u, floorSec, wall) == kRtcWallFloorStale && wall == floorSec);
+    assert(rtcResolveWallSeconds(true, 50000u, 1798150000u, floorSec, wall) == kRtcWallHardware && wall == 1798200000ULL);
+}
+
 void testChargeLimit() {
     ChargeLimitState st = {};
     chargeLimitInit(st, true, 80u);
@@ -53,6 +77,14 @@ void testChargeLimit() {
     assert(chargeLimitEval(st, true, true, 76u, false) == kChgActionNone);
     // Drop to 75 -> resume
     assert(chargeLimitEval(st, true, true, 75u, false) == kChgActionResume);
+    {   // the owner's own distance below the limit
+        ChargeLimitState own = {};
+        chargeLimitInit(own, true, 80u);
+        own.gapPct = 20u;
+        assert(chargeLimitEval(own, true, true, 80u, false) == kChgActionPause);
+        assert(chargeLimitEval(own, true, true, 61u, false) == kChgActionNone);
+        assert(chargeLimitEval(own, true, true, 60u, false) == kChgActionResume);
+    }
     assert(!st.paused);
     // Pause again at 82, then unplug -> auto-resume
     assert(chargeLimitEval(st, true, true, 82u, false) == kChgActionPause);
@@ -63,6 +95,19 @@ void testChargeLimit() {
     st.enabled = false;
     assert(chargeLimitEval(st, true, true, 85u, false) == kChgActionResume);
     assert(st.pauseCount == 3u && st.resumeCount == 3u);
+
+    // "Run from the charger": paused at any charge from 25 % on, charged below 20 %, never without the charger
+    chargeLimitInit(st, false, 80u);
+    st.bypass = true;
+    assert(chargeLimitEval(st, true, true, 24u, false) == kChgActionNone);
+    assert(chargeLimitEval(st, true, true, 40u, false) == kChgActionPause);
+    assert(chargeLimitEval(st, true, true, 22u, false) == kChgActionNone && st.paused);
+    assert(chargeLimitEval(st, true, true, 19u, false) == kChgActionResume);
+    assert(chargeLimitEval(st, true, true, 60u, false) == kChgActionPause);
+    assert(chargeLimitEval(st, true, false, 60u, false) == kChgActionResume);
+    assert(chargeLimitEval(st, true, true, 60u, false) == kChgActionPause);
+    st.bypass = false;
+    assert(chargeLimitEval(st, true, true, 60u, false) == kChgActionResume);
 }
 
 void testAutoBrightness() {
@@ -126,9 +171,10 @@ void testHallCover() {
 
 int main() {
     testRtcLogic();
+    testRtcBuildDateFloor();
     testChargeLimit();
     testAutoBrightness();
     testHallCover();
-    std::printf("PASS: aux_host_test (4/4 suites: A7 RTC cell guard, A3.3 80%% charge limit, A2.3 auto-brightness, A2.4 hall cover + ASan/UBSan)\n");
+    std::printf("PASS: aux_host_test (5/5 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, A2.3 auto-brightness, A2.4 hall cover + ASan/UBSan)\n");
     return 0;
 }

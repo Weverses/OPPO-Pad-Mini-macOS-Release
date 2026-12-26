@@ -20,6 +20,7 @@
 #include <vector>
 #include "Opd2515TouchGesture.h"
 #include "Opd2515KbdProto.h"
+#include "Opd2515OrientProto.h"
 #include "OPDUnlockCore.h"
 #include "OPDIdleDisplayStatus.h"
 #include <notify.h>
@@ -66,28 +67,47 @@ static CGError callSLSSetDisplayRotation(CGDirectDisplayID d, uint32_t deg) {
     return fn(d, deg);
 }
 
-static double currentEffectiveScale(CGDirectDisplayID d) {
+static void snapshotDisplayScaleAndHz(CGDirectDisplayID d, double *outEff, double *outHz) {
+    if (outEff) *outEff = 0.0;
+    if (outHz) *outHz = 0.0;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
-    if (!cur) return 0.0;
+    if (!cur) return;
     size_t w = CGDisplayModeGetWidth(cur), h = CGDisplayModeGetHeight(cur);
+    double hz = CGDisplayModeGetRefreshRate(cur);
     CGDisplayModeRelease(cur);
     size_t shortSide = w < h ? w : h;
-    return shortSide ? (1680.0 / (double)shortSide) : 0.0;
+    if (outEff) *outEff = shortSide ? (1680.0 / (double)shortSide) : 0.0;
+    if (outHz) *outHz = (hz > 0.0 && isfinite(hz)) ? hz : 0.0;
 }
 
-static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff) {
+static double currentEffectiveScale(CGDirectDisplayID d) {
+    double eff = 0.0;
+    snapshotDisplayScaleAndHz(d, &eff, NULL);
+    return eff;
+}
+
+static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff, double targetHz) {
     if (targetEff <= 0.5) return;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
     if (!cur) return;
     size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
+    double curHz = CGDisplayModeGetRefreshRate(cur);
     BOOL landscape = (cw > ch);
     CGDisplayModeRelease(cur);
+
+    double desiredHz = (targetHz > 0.0 && isfinite(targetHz))
+        ? targetHz
+        : ((curHz > 0.0 && isfinite(curHz)) ? curHz : 0.0);
 
     size_t shortTarget = (size_t)llround(1680.0 / targetEff);
     size_t longTarget  = (size_t)llround(2520.0 / targetEff);
     size_t tw = landscape ? longTarget : shortTarget;
     size_t th = landscape ? shortTarget : longTarget;
-    if (cw == tw && ch == th) return;
+    if (cw == tw && ch == th &&
+        (targetHz <= 0.0 || !isfinite(targetHz) ||
+         (curHz > 0.0 && isfinite(curHz) && fabs(curHz - targetHz) <= 0.5))) {
+        return;
+    }
 
     NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
     CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts);
@@ -95,6 +115,8 @@ static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff) {
 
     CGDisplayModeRef best = NULL;
     double bestDiff = 1e9;
+    double bestHzDiff = 1e9;
+    double bestHz = -1.0;
     for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
         CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
@@ -102,9 +124,29 @@ static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff) {
         if (pw != w * 2) continue;
         if ((landscape && w <= h) || (!landscape && h <= w)) continue;
         double diff = fabs((double)w - (double)tw) + fabs((double)h - (double)th);
-        if (diff < bestDiff) { bestDiff = diff; best = m; }
+        double hz = CGDisplayModeGetRefreshRate(m);
+        double hzDiff = (desiredHz > 0.0) ? fabs(hz - desiredHz) : 0.0;
+        BOOL better = NO;
+        if (!best || diff < bestDiff - 0.01) {
+            better = YES;
+        } else if (fabs(diff - bestDiff) <= 0.01) {
+            if (desiredHz > 0.0) {
+                if (hzDiff < bestHzDiff - 0.01 ||
+                    (fabs(hzDiff - bestHzDiff) <= 0.01 && hz > bestHz)) {
+                    better = YES;
+                }
+            } else if (hz > bestHz) {
+                better = YES;
+            }
+        }
+        if (better) {
+            bestDiff = diff;
+            bestHzDiff = hzDiff;
+            bestHz = hz;
+            best = m;
+        }
     }
-    if (best) {
+    if (best && bestDiff <= 4.0) {
         CGDisplayConfigRef cfg = NULL;
         if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
             CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL);
@@ -155,8 +197,127 @@ static bool unlockDaemonRpc(const std::string &reqJson, std::string &respJson) {
     return !respJson.empty();
 }
 
+typedef CFUUIDRef (*CGDisplayCreateUUIDFromDisplayIDFn)(CGDirectDisplayID display);
+
+static std::vector<opd2515_orient::OnlineDisplayInfo> collectOnlineDisplays(void) {
+    std::vector<opd2515_orient::OnlineDisplayInfo> out;
+    CGDirectDisplayID ids[16] = {};
+    uint32_t count = 0u;
+    if (CGGetOnlineDisplayList(16u, ids, &count) != kCGErrorSuccess || count == 0u) {
+        return out;
+    }
+    const CGDirectDisplayID mainId = CGMainDisplayID();
+    out.reserve(count);
+    for (uint32_t i = 0u; i < count; ++i) {
+        CGDirectDisplayID d = ids[i];
+        opd2515_orient::OnlineDisplayInfo info = {};
+        info.displayId        = static_cast<uint32_t>(d);
+        info.isBuiltin        = CGDisplayIsBuiltin(d) ? true : false;
+        info.isMain           = (d == mainId);
+        info.isInMirrorSet    = CGDisplayIsInMirrorSet(d) ? true : false;
+        info.mirrorsDisplayId = static_cast<uint32_t>(CGDisplayMirrorsDisplay(d));
+        info.rotationDeg      = opd2515_orient::normalizeDisplayRotDeg(static_cast<int32_t>(llround(CGDisplayRotation(d))));
+
+        uint32_t curW = static_cast<uint32_t>(CGDisplayPixelsWide(d));
+        uint32_t curH = static_cast<uint32_t>(CGDisplayPixelsHigh(d));
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(d);
+        if (mode) {
+            const size_t pw = CGDisplayModeGetPixelWidth(mode);
+            const size_t ph = CGDisplayModeGetPixelHeight(mode);
+            if (pw > 0u && ph > 0u) {
+                curW = static_cast<uint32_t>(pw);
+                curH = static_cast<uint32_t>(ph);
+            }
+            CGDisplayModeRelease(mode);
+        }
+        opd2515_orient::unrotateDisplayDims(curW, curH, info.rotationDeg, &info.nativeWidth, &info.nativeHeight);
+        out.push_back(info);
+    }
+    return out;
+}
+
+static CGDirectDisplayID resolveBuiltinDisplayID(void) {
+    const auto list = collectOnlineDisplays();
+    return static_cast<CGDirectDisplayID>(
+        opd2515_orient::selectBuiltinDisplayId(list.data(), list.size(), static_cast<uint32_t>(CGMainDisplayID())));
+}
+
+static std::string copyBuiltinDisplayUuid(CGDirectDisplayID builtinId) {
+    static CGDisplayCreateUUIDFromDisplayIDFn fn = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/ColorSync.framework/ColorSync", RTLD_LAZY);
+        if (h) fn = (CGDisplayCreateUUIDFromDisplayIDFn)dlsym(h, "CGDisplayCreateUUIDFromDisplayID");
+        if (!fn) fn = (CGDisplayCreateUUIDFromDisplayIDFn)dlsym(RTLD_DEFAULT, "CGDisplayCreateUUIDFromDisplayID");
+    });
+    if (fn && builtinId != kCGNullDirectDisplay) {
+        CFUUIDRef uuid = fn(builtinId);
+        if (uuid) {
+            CFStringRef s = CFUUIDCreateString(kCFAllocatorDefault, uuid);
+            CFRelease(uuid);
+            if (s) {
+                char buf[96] = {};
+                if (CFStringGetCString(s, buf, sizeof(buf), kCFStringEncodingUTF8) && buf[0] != '\0') {
+                    CFRelease(s);
+                    return std::string(buf);
+                }
+                CFRelease(s);
+            }
+        }
+    }
+    // Fallback: query non-external NativeLegacyDisplay IOMFBUUID directly from IORegistry
+    CFMutableDictionaryRef match = IOServiceMatching("NativeLegacyDisplay");
+    if (!match) return {};
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) return {};
+    std::string out;
+    io_service_t svc = 0;
+    while ((svc = IOIteratorNext(iter)) != 0) {
+        CFTypeRef extRef = IORegistryEntryCreateCFProperty(svc, CFSTR("external"), kCFAllocatorDefault, 0);
+        BOOL isExt = (extRef && CFGetTypeID(extRef) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)extRef));
+        if (extRef) CFRelease(extRef);
+        if (!isExt) {
+            CFTypeRef uRef = IORegistryEntryCreateCFProperty(svc, CFSTR("IOMFBUUID"), kCFAllocatorDefault, 0);
+            if (uRef && CFGetTypeID(uRef) == CFStringGetTypeID()) {
+                char buf[96] = {};
+                if (CFStringGetCString((CFStringRef)uRef, buf, sizeof(buf), kCFStringEncodingUTF8) && buf[0] != '\0') {
+                    out = buf;
+                }
+            }
+            if (uRef) CFRelease(uRef);
+            IOObjectRelease(svc);
+            if (!out.empty()) break;
+        } else {
+            IOObjectRelease(svc);
+        }
+    }
+    IOObjectRelease(iter);
+    return out;
+}
+
+static void guardExternalDisplaysAfterRotation(uint32_t tabletTargetDeg,
+                                               const std::vector<opd2515_orient::OnlineDisplayInfo> &beforeList) {
+    const auto afterList = collectOnlineDisplays();
+    const uint32_t builtinId = opd2515_orient::selectBuiltinDisplayId(
+        afterList.data(), afterList.size(), static_cast<uint32_t>(CGMainDisplayID()));
+    for (const auto &ext : afterList) {
+        if (!opd2515_orient::isExternalOnlineDisplay(ext, builtinId)) continue;
+        uint32_t prevDeg = ext.rotationDeg;
+        for (const auto &b : beforeList) {
+            if (b.displayId == ext.displayId) {
+                prevDeg = b.rotationDeg;
+                break;
+            }
+        }
+        const auto plan = opd2515_orient::planExternalDisplayPostRotation(tabletTargetDeg, ext, prevDeg, builtinId);
+        if (plan.shouldApply) {
+            (void)callSLSSetDisplayRotation(static_cast<CGDirectDisplayID>(ext.displayId), plan.targetDeg);
+        }
+    }
+}
+
 static int32_t readCurrentDisplayRotationDeg(void) {
-    double r = CGDisplayRotation(CGMainDisplayID());
+    double r = CGDisplayRotation(resolveBuiltinDisplayID());
     return (int32_t)opd2515_kbd::normalizeRotationDeg((int)llround(r));
 }
 
@@ -210,11 +371,13 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
 
     uint32_t _mode;
     uint32_t _modeSeq;
-    uint32_t _lastActionSeq;
+    opd2515_touch::KernelGestureActionSeqTracker _actionSeqTracker;
     int32_t  _imuOrient;
     uint32_t _imuOrientSeq;
     int32_t  _displayRotDeg;
     uint32_t _displayScaleMilli;
+    BOOL     _hasExternalDisplay;
+    int32_t  _externalDisplayRotDeg;
     dispatch_queue_t _displaySyncQueue;
     dispatch_queue_t _hidIoQueue;
     BOOL     _rotationAnimation;
@@ -331,7 +494,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self writeSharedRotationState];
     [self reconcileDisplayStateFromUnlockDaemon];
     [self checkKernelOrientPropertyAnimated:NO];
-    _displayScaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
+    _displayScaleMilli = readCurrentEffectiveScaleMilli(resolveBuiltinDisplayID());
+    [self refreshExternalDisplaySummary];
     [self syncDisplayStateToUnlockDaemon];
     [self notifyStateChanged];
 
@@ -401,6 +565,9 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (BOOL)smartZoom                 { return _cfg.enableSmartZoom; }
 - (BOOL)fourFingerSingleTapToggle { return _cfg.fourFingerSingleTapToggle; }
 - (int32_t)displayRotationDeg     { return _displayRotDeg; }
+- (uint32_t)builtinDisplayID      { return static_cast<uint32_t>(resolveBuiltinDisplayID()); }
+- (BOOL)hasExternalDisplay        { return _hasExternalDisplay; }
+- (int32_t)externalDisplayRotationDeg { return _externalDisplayRotDeg; }
 - (BOOL)autoRotateEnable          { return _cfg.autoRotateEnable; }
 - (BOOL)rotationLocked            { return _cfg.rotationLocked; }
 - (BOOL)dynamicVolumeKeys         { return _cfg.dynamicVolumeKeys; }
@@ -451,7 +618,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)setNaturalScrollValue:(BOOL)v        { _cfg.naturalScroll = v; [self commitConfigChange]; }
-- (void)setTapToClickValue:(BOOL)v           { _cfg.enableTapToClick = v; [self commitConfigChange]; }
+- (void)setTapToClickValue:(BOOL)v           { (void)v; _cfg.enableTapToClick = true; [self commitConfigChange]; }
 - (void)setTwoFingerRightClickValue:(BOOL)v  { _cfg.enableTwoFingerRightClick = v; [self commitConfigChange]; }
 - (void)setTapDragValue:(BOOL)v              { _cfg.enableTapDrag = v; [self commitConfigChange]; }
 - (void)setInertiaScrollValue:(BOOL)v        { _cfg.enableInertiaScroll = v; [self commitConfigChange]; }
@@ -497,7 +664,13 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     }
 
     _rotationInFlight = YES;
-    double savedScale = currentEffectiveScale(CGMainDisplayID());
+    const auto beforeDisplays = collectOnlineDisplays();
+    const CGDirectDisplayID builtinBefore = static_cast<CGDirectDisplayID>(
+        opd2515_orient::selectBuiltinDisplayId(beforeDisplays.data(), beforeDisplays.size(),
+                                               static_cast<uint32_t>(CGMainDisplayID())));
+    double savedScale = 0.0;
+    double savedHz = 0.0;
+    snapshotDisplayScaleAndHz(builtinBefore, &savedScale, &savedHz);
     if (self.onBeforeDisplayRotation) {
         self.onBeforeDisplayRotation(norm);
     }
@@ -510,15 +683,19 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
             s->_rotationInFlight = NO;
             return;
         }
-        CGDirectDisplayID d = CGMainDisplayID();
+        CGDirectDisplayID d = resolveBuiltinDisplayID();
         CGError err = callSLSSetDisplayRotation(d, (uint32_t)norm);
         if (err == kCGErrorSuccess) {
-            if (savedScale > 0.5) {
-                preserveHiDPIScale(d, savedScale);
+            if (savedScale > 0.5 &&
+                opd2515_orient::shouldPreserveBuiltinHiDpiScale(static_cast<uint32_t>(d),
+                                                                static_cast<uint32_t>(builtinBefore))) {
+                preserveHiDPIScale(d, savedScale, savedHz);
             }
+            guardExternalDisplaysAfterRotation(static_cast<uint32_t>(norm), beforeDisplays);
             s->_displayRotDeg = readCurrentDisplayRotationDeg();
             s->_displayScaleMilli = readCurrentEffectiveScaleMilli(d);
             s->_cfg.displayRotation = (uint8_t)((s->_displayRotDeg / 90) & 3);
+            [s refreshExternalDisplaySummary];
             [s pushConfigToKernelWithMode:0];
             [s writeSharedRotationState];
             [s syncDisplayStateToUnlockDaemon];
@@ -583,6 +760,42 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self notifyStateChanged];
 }
 
+- (void)refreshExternalDisplaySummary {
+    const auto list = collectOnlineDisplays();
+    const uint32_t builtinId = opd2515_orient::selectBuiltinDisplayId(
+        list.data(), list.size(), static_cast<uint32_t>(CGMainDisplayID()));
+    BOOL hasExt = NO;
+    int32_t extRot = 0;
+    for (const auto &d : list) {
+        if (opd2515_orient::isExternalOnlineDisplay(d, builtinId)) {
+            hasExt = YES;
+            extRot = static_cast<int32_t>(d.rotationDeg);
+            break;
+        }
+    }
+    _hasExternalDisplay = hasExt;
+    _externalDisplayRotDeg = extRot;
+}
+
+- (void)resetExternalDisplaysToUpright {
+    if (!isSessionOnConsole()) return;
+    const auto list = collectOnlineDisplays();
+    const uint32_t builtinId = opd2515_orient::selectBuiltinDisplayId(
+        list.data(), list.size(), static_cast<uint32_t>(CGMainDisplayID()));
+    BOOL changed = NO;
+    for (const auto &d : list) {
+        if (opd2515_orient::isExternalOnlineDisplay(d, builtinId) && d.rotationDeg != 0u) {
+            if (callSLSSetDisplayRotation(static_cast<CGDirectDisplayID>(d.displayId), 0u) == kCGErrorSuccess) {
+                changed = YES;
+            }
+        }
+    }
+    [self refreshExternalDisplaySummary];
+    if (changed) {
+        [self notifyStateChanged];
+    }
+}
+
 - (void)onSessionDidBecomeActive:(NSNotification *)note {
     (void)note;
     _rotationInFlight = NO;
@@ -602,7 +815,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         // Reconcile locked/fixed desktop orientation first, then live IMU without a blur curtain
         [s reconcileDisplayStateFromUnlockDaemon];
         [s checkKernelOrientPropertyAnimated:NO];
-        s->_displayScaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
+        s->_displayScaleMilli = readCurrentEffectiveScaleMilli(resolveBuiltinDisplayID());
+        [s refreshExternalDisplaySummary];
         [s syncDisplayStateToUnlockDaemon];
     });
 }
@@ -610,8 +824,20 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (void)onScreenParametersChanged:(NSNotification *)note {
     (void)note;
     if (!isSessionOnConsole()) return;
-    int32_t nowDeg = readCurrentDisplayRotationDeg();
-    uint32_t nowScale = readCurrentEffectiveScaleMilli(CGMainDisplayID());
+    const auto curDisplays = collectOnlineDisplays();
+    const CGDirectDisplayID builtinId = static_cast<CGDirectDisplayID>(
+        opd2515_orient::selectBuiltinDisplayId(curDisplays.data(), curDisplays.size(),
+                                               static_cast<uint32_t>(CGMainDisplayID())));
+    int32_t nowDeg = (int32_t)opd2515_kbd::normalizeRotationDeg((int)llround(CGDisplayRotation(builtinId)));
+    // Heal mirrored landscape external displays that inherited a non-zero tablet rotation on hot-plug
+    if (!_rotationInFlight) {
+        guardExternalDisplaysAfterRotation(static_cast<uint32_t>(nowDeg), curDisplays);
+    }
+    uint32_t nowScale = readCurrentEffectiveScaleMilli(builtinId);
+    const BOOL prevHasExt = _hasExternalDisplay;
+    const int32_t prevExtRot = _externalDisplayRotDeg;
+    [self refreshExternalDisplaySummary];
+    BOOL extChanged = (prevHasExt != _hasExternalDisplay) || (prevExtRot != _externalDisplayRotDeg);
     BOOL changed = (nowDeg != _displayRotDeg) || (nowScale != 0u && nowScale != _displayScaleMilli);
     if (nowDeg != _displayRotDeg) {
         _displayRotDeg = nowDeg;
@@ -619,6 +845,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         [self pushConfigToKernelWithMode:0];
         [self writeSharedRotationState];
         [self postOrientationDidChange];
+        [self notifyStateChanged];
+    } else if (extChanged) {
         [self notifyStateChanged];
     }
     if (nowScale != 0u) _displayScaleMilli = nowScale;
@@ -629,10 +857,12 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 
 - (void)syncDisplayStateToUnlockDaemon {
     if (!isSessionOnConsole() || !_displaySyncQueue) return;
-    int32_t liveDeg = readCurrentDisplayRotationDeg();
+    CGDirectDisplayID builtinId = resolveBuiltinDisplayID();
+    int32_t liveDeg = (int32_t)opd2515_kbd::normalizeRotationDeg((int)llround(CGDisplayRotation(builtinId)));
     uint32_t rotDeg = opd_unlock::normalizeDisplayRotationDeg((int)liveDeg);
-    uint32_t scaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
+    uint32_t scaleMilli = readCurrentEffectiveScaleMilli(builtinId);
     if (scaleMilli == 0u) scaleMilli = _displayScaleMilli;
+    std::string builtinUuid = copyBuiltinDisplayUuid(builtinId);
     BOOL autoRot = _cfg.autoRotateEnable;
     BOOL locked  = _cfg.rotationLocked;
     BOOL dynVol  = _cfg.dynamicVolumeKeys;
@@ -642,7 +872,11 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
                           ",\"scaleMilli\":" + std::to_string(scaleMilli) +
                           ",\"autoRotateEnable\":" + (autoRot ? "true" : "false") +
                           ",\"rotationLocked\":" + (locked ? "true" : "false") +
-                          ",\"dynamicVolumeKeys\":" + (dynVol ? "true" : "false") + "}";
+                          ",\"dynamicVolumeKeys\":" + (dynVol ? "true" : "false");
+        if (!builtinUuid.empty()) {
+            req += ",\"builtinDisplayUuid\":\"" + opd_unlock::json_detail::escape(builtinUuid) + "\"";
+        }
+        req += "}";
         std::string resp;
         (void)unlockDaemonRpc(req, resp);
     });
@@ -662,7 +896,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     saved.rotationLocked    = _cfg.rotationLocked ? true : false;
     saved.dynamicVolumeKeys = _cfg.dynamicVolumeKeys ? true : false;
 
-    CGDirectDisplayID d = CGMainDisplayID();
+    CGDirectDisplayID d = resolveBuiltinDisplayID();
     int32_t curDeg = readCurrentDisplayRotationDeg();
     if (opd_unlock::shouldReconcileDesktopOnResume(saved, curDeg)) {
         [self setDisplayRotationDeg:(int32_t)saved.rotationDeg fromUser:NO animated:NO];
@@ -671,7 +905,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         uint32_t curScale = readCurrentEffectiveScaleMilli(d);
         int32_t diff = (int32_t)curScale - (int32_t)saved.scaleMilli;
         if (curScale > 0u && (diff > 25 || diff < -25)) {
-            preserveHiDPIScale(d, (double)saved.scaleMilli / 1000.0);
+            preserveHiDPIScale(d, (double)saved.scaleMilli / 1000.0, 0.0);
         }
     }
 }
@@ -732,7 +966,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     const uint32_t prev = _prevTouchMask;
     _prevTouchMask = mask;
     if (prev == 0u && mask != 0u && (mask & (mask - 1u)) == 0u && haveFirst) {
-        int rotDeg = (int)llround(CGDisplayRotation(CGMainDisplayID()));
+        int rotDeg = (int)llround(CGDisplayRotation(resolveBuiltinDisplayID()));
         uint8_t rot = (uint8_t)(((rotDeg / 90) % 4 + 4) % 4);
         int32_t lx = 0, ly = 0, maxX = opd2515_touch::kPanelMaxX, maxY = opd2515_touch::kPanelMaxY;
         opd2515_touch::physToLogicalPx(firstX, firstY, rot, lx, ly);
@@ -820,6 +1054,10 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     IOObjectRelease(iter);
 
     if (_ctrlService) {
+        // Seed gesture-action sequence BEFORE registering interest notifications so a
+        // boot-persistent `Opd2515GestureAction` (e.g. an earlier Power-key lock) is
+        // never replayed when the first IMU rotation fires kIOMessageServicePropertyChange.
+        [self seedKernelGestureActionBaseline];
         _notifyPort = IONotificationPortCreate(kIOMainPortDefault);
         if (_notifyPort) {
             CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(_notifyPort), kCFRunLoopDefaultMode);
@@ -827,6 +1065,19 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
                                              onServiceInterest, (__bridge void *)self, &_interestNotif);
         }
     }
+}
+
+- (void)seedKernelGestureActionBaseline {
+    uint32_t curSeq = 0u;
+    if (_ctrlService) {
+        CFNumberRef sRef = (CFNumberRef)IORegistryEntryCreateCFProperty(
+            _ctrlService, CFSTR("Opd2515GestureActionSeq"), kCFAllocatorDefault, 0);
+        if (sRef && CFGetTypeID(sRef) == CFNumberGetTypeID()) {
+            CFNumberGetValue(sRef, kCFNumberSInt32Type, &curSeq);
+        }
+        if (sRef) CFRelease(sRef);
+    }
+    opd2515_touch::seedKernelGestureActionSeq(_actionSeqTracker, curSeq);
 }
 
 - (void)reconnectIOKitIfNeeded {
@@ -872,21 +1123,17 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         uint32_t act = 0, seq = 0;
         CFNumberGetValue(aRef, kCFNumberSInt32Type, &act);
         CFNumberGetValue(sRef, kCFNumberSInt32Type, &seq);
-        if (seq != 0u && seq != _lastActionSeq) {
-            BOOL hadPrev = (_lastActionSeq != 0u);
-            _lastActionSeq = seq;
-            if (hadPrev || seq >= 1u) {
-                if (act == opd2515_touch::kGestKeyShowDesktop) {
-                    sendCoreDockNotification(CFSTR("com.apple.showdesktop.awake"));
-                } else if (act == opd2515_touch::kGestKeyLaunchpad) {
-                    sendCoreDockNotification(CFSTR("com.apple.launchpad.toggle"));
-                } else if (act == opd2515_touch::kGestKeyToggleKeyboard) {
-                    if (self.onToggleKeyboardRequested) self.onToggleKeyboardRequested();
-                } else if (act == opd2515_touch::kGestKeyControlCenter) {
-                    if (self.onTogglePanelRequested) self.onTogglePanelRequested();
-                } else if (act == opd2515_touch::kGestKeyLockScreen) {
-                    if (self.onLockScreenRequested) self.onLockScreenRequested();
-                }
+        if (opd2515_touch::consumeKernelGestureActionSeq(_actionSeqTracker, seq)) {
+            if (act == opd2515_touch::kGestKeyShowDesktop) {
+                sendCoreDockNotification(CFSTR("com.apple.showdesktop.awake"));
+            } else if (act == opd2515_touch::kGestKeyLaunchpad) {
+                sendCoreDockNotification(CFSTR("com.apple.launchpad.toggle"));
+            } else if (act == opd2515_touch::kGestKeyToggleKeyboard) {
+                if (self.onToggleKeyboardRequested) self.onToggleKeyboardRequested();
+            } else if (act == opd2515_touch::kGestKeyControlCenter) {
+                if (self.onTogglePanelRequested) self.onTogglePanelRequested();
+            } else if (act == opd2515_touch::kGestKeyLockScreen) {
+                if (self.onLockScreenRequested) self.onLockScreenRequested();
             }
         }
     }
@@ -1146,17 +1393,27 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 // -----------------------------------------------------------------------------
 // Bidirectional Sync with macOS System Settings -> Trackpad Preferences
 // -----------------------------------------------------------------------------
-static BOOL readCFBoolPref(CFStringRef key, CFStringRef domain, BOOL fallback) {
+static BOOL readOptionalCFBoolPref(CFStringRef key, CFStringRef domain, BOOL *outVal) {
     CFPropertyListRef v = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    if (!v) return fallback;
-    BOOL res = fallback;
-    if (CFGetTypeID(v) == CFBooleanGetTypeID()) res = CFBooleanGetValue((CFBooleanRef)v) ? YES : NO;
-    else if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+    if (!v) return NO;
+    BOOL ok = NO;
+    if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
+        if (outVal) *outVal = CFBooleanGetValue((CFBooleanRef)v) ? YES : NO;
+        ok = YES;
+    } else if (CFGetTypeID(v) == CFNumberGetTypeID()) {
         int iv = 0;
-        if (CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &iv)) res = (iv != 0);
+        if (CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &iv)) {
+            if (outVal) *outVal = (iv != 0);
+            ok = YES;
+        }
     }
     CFRelease(v);
-    return res;
+    return ok;
+}
+
+static BOOL readCFBoolPref(CFStringRef key, CFStringRef domain, BOOL fallback) {
+    BOOL val = fallback;
+    return readOptionalCFBoolPref(key, domain, &val) ? val : fallback;
 }
 
 static int readCFIntPref(CFStringRef key, CFStringRef domain, int fallback) {
@@ -1194,9 +1451,19 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     next.scrollStepPx = opd2515_touch::macosScrollScaleToStepPx(scrollSpd);
 
     CFStringRef mt = (__bridge CFStringRef)kDomainMultitouch;
-    next.enableTapToClick          = readCFBoolPref(CFSTR("Clicking"), mt, YES);
+    CFStringRef app = (__bridge CFStringRef)kDomainApp;
+    BOOL appTapDragVal = YES;
+    BOOL hasAppTapDrag = readOptionalCFBoolPref(CFSTR("VirtualTrackpadTapDrag"), app, &appTapDragVal);
+    opd2515_touch::VirtualTrackpadTapPolicyInput tapIn = {};
+    tapIn.macosClicking     = readCFBoolPref(CFSTR("Clicking"), mt, YES) ? true : false;
+    tapIn.macosDragging     = readCFBoolPref(CFSTR("Dragging"), mt, YES) ? true : false;
+    tapIn.hasAppTapDragPref = hasAppTapDrag ? true : false;
+    tapIn.appTapDragPref    = appTapDragVal ? true : false;
+    opd2515_touch::VirtualTrackpadTapPolicyOutput tapOut = opd2515_touch::resolveVirtualTrackpadTapPolicy(tapIn);
+
+    next.enableTapToClick          = tapOut.enableTapToClick;
     next.enableTwoFingerRightClick = readCFBoolPref(CFSTR("TrackpadRightClick"), mt, YES);
-    next.enableTapDrag             = readCFBoolPref(CFSTR("Dragging"), mt, YES);
+    next.enableTapDrag             = tapOut.enableTapDrag;
     next.enableDragLock            = readCFBoolPref(CFSTR("DragLock"), mt, NO);
     next.enableInertiaScroll       = readCFBoolPref(CFSTR("TrackpadMomentumScroll"), mt, YES);
     next.enableThreeFingerVert     = (readCFIntPref(CFSTR("TrackpadThreeFingerVertSwipeGesture"), mt, 2) != 0);
@@ -1214,7 +1481,6 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
                                      (readCFIntPref(CFSTR("TrackpadFourFingerPinchGesture"), mt, 2) != 0);
     next.enableSmartZoom           = (readCFIntPref(CFSTR("TrackpadTwoFingerDoubleTapGesture"), mt, 1) != 0);
 
-    CFStringRef app = (__bridge CFStringRef)kDomainApp;
     next.enableFourFingerToggle    = readCFBoolPref(CFSTR("FourFingerDoubleTapToggle"), app, YES);
     next.fourFingerSingleTapToggle = readCFBoolPref(CFSTR("FourFingerToggleSingleTap"), app, NO);
     next.enableEdgeFilter          = readCFBoolPref(CFSTR("EdgePalmRejection"), app, YES);
@@ -1258,11 +1524,7 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
         CFPreferencesSetValue(key, n, mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
         CFRelease(n);
     };
-    CFPreferencesSetValue(CFSTR("Clicking"), _cfg.enableTapToClick ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("TrackpadRightClick"), _cfg.enableTwoFingerRightClick ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("Dragging"), _cfg.enableTapDrag ? kCFBooleanTrue : kCFBooleanFalse,
                           mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("DragLock"), _cfg.enableDragLock ? kCFBooleanTrue : kCFBooleanFalse,
                           mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
@@ -1284,6 +1546,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     setMTInt(CFSTR("TrackpadTwoFingerDoubleTapGesture"), _cfg.enableSmartZoom ? 1 : 0);
     CFPreferencesSynchronize(mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
 
+    CFPreferencesSetValue(CFSTR("VirtualTrackpadTapDrag"), _cfg.enableTapDrag ? kCFBooleanTrue : kCFBooleanFalse,
+                          app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("FourFingerDoubleTapToggle"), _cfg.enableFourFingerToggle ? kCFBooleanTrue : kCFBooleanFalse,
                           app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("FourFingerToggleSingleTap"), _cfg.fourFingerSingleTapToggle ? kCFBooleanTrue : kCFBooleanFalse,
@@ -1457,7 +1721,11 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     if (!isSessionOnConsole()) return;
     [self checkKernelOrientProperty];
     int32_t nowDeg = readCurrentDisplayRotationDeg();
-    uint32_t nowScale = readCurrentEffectiveScaleMilli(CGMainDisplayID());
+    uint32_t nowScale = readCurrentEffectiveScaleMilli(resolveBuiltinDisplayID());
+    const BOOL prevHasExt = _hasExternalDisplay;
+    const int32_t prevExtRot = _externalDisplayRotDeg;
+    [self refreshExternalDisplaySummary];
+    BOOL extChanged = (prevHasExt != _hasExternalDisplay) || (prevExtRot != _externalDisplayRotDeg);
     BOOL dispChanged = (nowDeg != _displayRotDeg) || (nowScale != 0u && nowScale != _displayScaleMilli);
     if (nowDeg != _displayRotDeg) {
         _displayRotDeg = nowDeg;
@@ -1465,6 +1733,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
         [self pushConfigToKernelWithMode:0];
         [self writeSharedRotationState];
         [self postOrientationDidChange];
+        [self notifyStateChanged];
+    } else if (extChanged) {
         [self notifyStateChanged];
     }
     if (nowScale != 0u) _displayScaleMilli = nowScale;

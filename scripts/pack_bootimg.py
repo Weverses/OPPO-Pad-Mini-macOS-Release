@@ -59,6 +59,8 @@ def run_mtools(cmd: list[str]) -> str:
 def clone_or_copy(src: Path, dst: Path) -> None:
     """Use APFS copy-on-write clonefile (`cp -c`) when available, else shutil.copyfile."""
     if dst.exists():
+        if src.samefile(dst):
+            raise ValueError("The private payload must not overwrite its source")
         dst.unlink()
     res = subprocess.run(["cp", "-c", str(src), str(dst)], capture_output=True)
     if res.returncode != 0:
@@ -67,7 +69,10 @@ def clone_or_copy(src: Path, dst: Path) -> None:
 
 def check_gpu_selectors(config: str) -> None:
     for entry in tomllib.loads(config).get("entry", []):
-        keys = {token.partition("=")[0] for token in entry.get("args", "").split()}
+        args = entry.get("args", "")
+        if len(args.encode("utf-8")) >= 1020:
+            raise ValueError("Boot arguments exceed 1019 bytes")
+        keys = {token.partition("=")[0] for token in args.split()}
         if {"agx-tm", "agx-nmv2"} <= keys:
             raise ValueError("Mixed GPU selectors: agx-tm and agx-nmv2")
 

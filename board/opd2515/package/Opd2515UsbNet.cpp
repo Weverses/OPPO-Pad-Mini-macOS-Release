@@ -39,9 +39,11 @@ extern "C" {
 void opd2515_usbnet_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515UsbNet.cpp");
 volatile int opd2515_usbnet_state = 0;
 int      sm8845_usbnet_active(void);
+uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 int      sm8845_usbnet_tx(const void *buf, uint32_t len);
 uint32_t sm8845_usbnet_rx(void *buf, uint32_t cap);
 void     sm8845_usbnet_rx_wait(uint32_t ms);
+void     sm8845_usbnet_rx_kick(void);
 void     sm8845_usbnet_get_stats(uint32_t *active, uint32_t *alt, uint32_t *filter,
                                  uint64_t *tx_ok, uint64_t *tx_drop, uint64_t *tx_bytes,
                                  uint64_t *rx_ok, uint64_t *rx_drop, uint64_t *rx_bytes);
@@ -82,11 +84,12 @@ class Opd2515UsbNet : public IOEthernetController {
     }
 
     void rxLoop() {
+        uint32_t empty = 0; // rounds in a row without a frame: a running transfer is never slowed down
         while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
             const bool quiet = opd_quiet(OPD_QUIET_USB) != 0;
             opd2515_quiet_count[4].loops++;
             if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fInterface || !fRxBuf || !sm8845_usbnet_active()) {
-                IOSleep(quiet ? 500u : (opd2515_lpm_is_sleeping() ? 250u : 20u));
+                IOSleep(opd2515_lpm_is_sleeping() ? 250u : 20u);
                 continue;
             }
             uint32_t batch = 0;
@@ -110,7 +113,9 @@ class Opd2515UsbNet : public IOEthernetController {
                 if (batch == 0u) sm8845_usbnet_rx_wait(OPD_SLEEP_MAX_MS); // until the console thread has queued a frame
                 continue;
             }
-            IOSleep(batch > 0 ? 1u : (opd2515_lpm_is_sleeping() ? 200u : 4u));
+            empty = batch > 0u ? 0u : empty < 1000u ? empty + 1u : empty;
+            const uint32_t quietMs = (empty >= 250u) ? opd2515_quiet_delay_ms(2u) : 0u;
+            IOSleep(batch > 0 ? 1u : opd2515_lpm_is_sleeping() ? 200u : quietMs != 0u ? quietMs : 4u);
         }
     }
 
@@ -129,12 +134,14 @@ public:
 
     IOReturn enable(IONetworkInterface *) override {
         __atomic_store_n(&fEnabled, 1u, __ATOMIC_RELEASE);
+        if (opd_quiet(OPD_QUIET_USB)) sm8845_usbnet_rx_kick();
         setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, fMedium, kUsbNetLinkSpeedBps);
         return kIOReturnSuccess;
     }
 
     IOReturn disable(IONetworkInterface *) override {
         __atomic_store_n(&fEnabled, 0u, __ATOMIC_RELEASE);
+        if (opd_quiet(OPD_QUIET_USB)) sm8845_usbnet_rx_kick();
         setLinkStatus(kIONetworkLinkValid, nullptr);
         return kIOReturnSuccess;
     }
@@ -274,6 +281,7 @@ bool Opd2515UsbNet::start(IOService *provider) {
 
 void Opd2515UsbNet::stop(IOService *provider) {
     __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
+    if (opd_quiet(OPD_QUIET_USB)) sm8845_usbnet_rx_kick();
     if (fInterface) {
         detachInterface(fInterface);
         OSSafeReleaseNULL(fInterface);

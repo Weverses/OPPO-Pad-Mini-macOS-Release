@@ -37,6 +37,10 @@ extern "C" {
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515WifiAwdlBridge.h"
+#include "Opd2515Sleep.h"
+
+extern "C" volatile int opd2515_disk_async_kb, opd2515_disk_zero_copy;   // Opd2515DiskWorkers.h
+extern "C" volatile uint64_t opd2515_disk_zero_count[2];
 
 extern "C" {
 void     sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -47,8 +51,12 @@ uint32_t opd2515_thermal_get_tsens_flat(int16_t out[49], uint32_t maxAgeMs);
 void     opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz, uint32_t *outPrimeMhz,
                                        uint8_t *outGovOn, uint8_t *outPressure,
                                        uint32_t *outDdrKbps);
+int      opd2515_buttons_screen_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *now);
 uint32_t opd2515_thermal_get_profile(void);
 int      opd2515_thermal_set_profile(uint32_t p);
+uint32_t opd2515_power_mode_get(void);
+int      opd2515_power_mode_set(uint32_t mode);
+int      opd2515_stage7_handle_s6_cmd(const char *arg);   // 1 = done, 0 = not one of its words, -1 = refused or failed
 uint32_t opd2515_ddr_get_auto(void);
 int      opd2515_ddr_set_auto(uint32_t on);
 uint32_t opd2515_psci_idle_get_mode(void);
@@ -69,6 +77,12 @@ extern volatile uint32_t opd2515_touch_rotation;
 void     opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
 void     opd2515_battery_get_charge_limit(uint8_t *outOn, uint8_t *outPct, uint8_t *outPaused);
 void     opd2515_battery_set_charge_limit(int enable, uint32_t limitPct);
+uint32_t opd2515_battery_get_charge_gap(void);
+void     opd2515_battery_set_charge_gap(uint32_t percent);
+uint32_t opd2515_battery_get_bypass(void);
+void     opd2515_battery_set_bypass(uint32_t on);
+uint32_t opd2515_fastchg_get_mode(void);
+int      opd2515_fastchg_set_mode(uint32_t mode);
 
 int      opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3], int8_t *outOrient,
                                        uint8_t *outAlsOn, int32_t *outAlsLux,
@@ -134,14 +148,6 @@ static Opd2515SubsysSnapshotV1 gSnapBuf = {};
 static Opd2515WifiStatus       gWifiStBuf = {};
 static opd_awdl_status         gAwdlStBuf = {};
 static Opd2515CoreTelemetryV1  gHealthCore = {};
-static char                    gWifiDiagBuf[1024] = {};
-static char                    gUsbStatusBuf[512] = {};
-static char                    gBatteryDiagBuf[640] = {};
-static char                    gKlogChunk[OPD_KLOG_SLICE_BYTES] = {};
-static char                    gBuildInfoBuf[768] = {};
-static char                    gBootGuardBuf[256] = {};
-static char                    gFlashStatusBuf[256] = {};
-static char                    gDpStatusBuf[384] = {};
 static char                    gBootSourceCached[16] = {};
 
 static struct sysctl_oid_list  gOpd2515Children = SLIST_HEAD_INITIALIZER(gOpd2515Children);
@@ -150,9 +156,18 @@ static struct sysctl_oid       gOidTelemetry = {};
 static struct sysctl_oid       gOidSubsystems = {};
 static struct sysctl_oid       gOidAlsEnable = {};
 static struct sysctl_oid       gOidChargeLimit = {};
+static struct sysctl_oid       gOidChargeGap = {};
+static struct sysctl_oid       gOidChargeBypass = {};
+static struct sysctl_oid       gOidChargeMode = {};
 static struct sysctl_oid       gOidHallEnable = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidThermalProfile = {};
+static struct sysctl_oid       gOidPowerMode = {};
+static struct sysctl_oid       gOidScreenWait = {};
+static struct sysctl_oid       gOidSleepStatus = {};
+static struct sysctl_oid       gOidSleepWakeAfter = {};
+static struct sysctl_oid       gOidSleepDepth = {};
+static struct sysctl_oid       gOidSleepGuard = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidWifiFault = {};
@@ -166,7 +181,10 @@ static struct sysctl_oid       gOidKlogSize = {};
 static struct sysctl_oid       gOidKlog = {};
 static struct sysctl_oid       gOidBuildInfo = {};
 static struct sysctl_oid       gOidEspRwLease = {};
+static struct sysctl_oid       gOidDiskAsync = {};
+static struct sysctl_oid       gOidDiskZero = {};
 static struct sysctl_oid       gOidBootGuard = {};
+static struct sysctl_oid       gOidCmd = {};
 static struct sysctl_oid       gOidBootGuardConfirm = {};
 static struct sysctl_oid       gOidTorchLevel = {};
 static struct sysctl_oid       gOidTorchMa = {};
@@ -174,7 +192,6 @@ static struct sysctl_oid       gOidTorchStatus = {};
 static struct sysctl_oid       gOidDpEnable = {};
 static struct sysctl_oid       gOidDpStatus = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
-static char                    gIdleStatusBuf[768];
 static IOLock                 *gIdleStatusLock = nullptr;
 
 static uint64_t hwmonNowMs() {
@@ -502,6 +519,7 @@ static void sampleFastChg(void *, Opd2515SubsysEntryV1 *e) {
     const char *label = (active == 1u) ? "SuperVOOC 活跃"
                       : (active == 2u) ? "PD 快充 活跃"
                       : (active == 3u) ? "PD-PPS 活跃"
+                      : (active == 4u) ? "UFCS 活跃"
                       : (armed ? "待命" : "OFF");
     snprintf(e->summary, sizeof(e->summary), "%s · armed=%u.%uA · %d.%dW",
              label, armed / 10u, armed % 10u, mw / 1000, (mw % 1000) / 100);
@@ -656,12 +674,66 @@ static int sysctlSubsystems(struct sysctl_oid *, void *, int, struct sysctl_req 
     return err;
 }
 
+// Read: the screen's state (bit 0 off, above it a count of changes). Written {state seen last, milliseconds}, it first waits for another one,
+// so a daemon learns of the power key without polling.
+static int sysctlScreenWait(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    uint32_t ask[2] = {~0u, 1u}, now = 0u;
+    if (req->newptr != USER_ADDR_NULL) {
+        if (req->newlen != sizeof(ask)) return EINVAL;
+        const int err = SYSCTL_IN(req, ask, sizeof(ask));
+        if (err != 0) return err;
+    }
+    const int err = opd2515_buttons_screen_wait(ask[0], ask[1], &now);
+    return err != 0 ? err : SYSCTL_OUT(req, &now, sizeof(now));
+}
+
+static int sysctlSleepStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    constexpr size_t kCap = 896u;   // too large for this file's stack limit
+    char *buf = static_cast<char *>(IOMallocData(kCap));
+    if (!buf) return ENOMEM;
+    opd2515_sleep_format_status(buf, kCap);
+    const int err = SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+    IOFreeData(buf, kCap);
+    return err;
+}
+
+static int sysctlSleepWakeAfter(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_sleep_wake_after(0, 0u);
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 86400) return EINVAL;
+        if (opd2515_sleep_wake_after(1, static_cast<uint32_t>(val)) < 0) return ENXIO;
+    }
+    return err;
+}
+
+static int sysctlSleepDepth(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_sleep_depth(0, 0u);
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL && (val < 0 || opd2515_sleep_depth(1, static_cast<uint32_t>(val)) < 0)) return EINVAL;
+    return err;
+}
+
+static int sysctlSleepGuard(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_sleep_guard(0, 0u);
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL && (val < 0 || opd2515_sleep_guard(1, static_cast<uint32_t>(val)) < 0)) return EINVAL;
+    return err;
+}
+
 static int sysctlThermalProfile(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_thermal_get_profile());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
         if (opd2515_thermal_set_profile(static_cast<uint32_t>(val)) != 0) return EINVAL;
     }
+    return err;
+}
+
+static int sysctlPowerMode(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_power_mode_get());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL && (val < 0 || opd2515_power_mode_set(static_cast<uint32_t>(val)) != 0)) return EINVAL;
     return err;
 }
 
@@ -700,6 +772,33 @@ static int sysctlChargeLimit(struct sysctl_oid *, void *, int, struct sysctl_req
     return err;
 }
 
+static int sysctlChargeGap(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_battery_get_charge_gap());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 2 || val > 30) return EINVAL;
+        opd2515_battery_set_charge_gap(static_cast<uint32_t>(val));
+    }
+    return err;
+}
+
+static int sysctlChargeBypass(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_battery_get_bypass());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != 0 && val != 1) return EINVAL;
+        opd2515_battery_set_bypass(static_cast<uint32_t>(val));
+    }
+    return err;
+}
+
+static int sysctlChargeMode(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_fastchg_get_mode());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL && (val < 0 || opd2515_fastchg_set_mode(static_cast<uint32_t>(val)) != 0)) return EINVAL;
+    return err;
+}
+
 static int sysctlHallEnable(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     uint8_t on = 0u;
     (void)opd2515_sensors_get_telemetry(nullptr, nullptr, nullptr, nullptr, &on, nullptr);
@@ -722,14 +821,26 @@ static int sysctlFbPerf(struct sysctl_oid *, void *, int, struct sysctl_req *req
     return err;
 }
 
-static int sysctlWifiDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
-    memset(gWifiDiagBuf, 0, sizeof(gWifiDiagBuf));
-    opd2515_wifi_format_diag(gWifiDiagBuf, sizeof(gWifiDiagBuf));
-    int err = SYSCTL_OUT(req, gWifiDiagBuf, strlen(gWifiDiagBuf) + 1u);
-    IOLockUnlock(gHwMonLock);
+template <typename Formatter>
+static int sysctlDiagString(struct sysctl_req *req, IOLock *lock, uint32_t cap, Formatter format) {
+    if (!lock) return ENXIO;
+    auto *buf = static_cast<char *>(IOMallocData(cap));
+    if (!buf) return ENOMEM;
+    memset(buf, 0, cap);
+
+    // Formatters can use shared state (e.g. Wi-Fi scratch), but copyout is per request.
+    IOLockLock(lock);
+    format(buf, cap);
+    IOLockUnlock(lock);
+
+    buf[cap - 1u] = '\0';
+    const int err = SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+    IOFreeData(buf, cap);
     return err;
+}
+
+static int sysctlWifiDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_wifi_format_diag);
 }
 
 static int sysctlWifiFault(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -773,22 +884,11 @@ static int sysctlUsbVbusMa(struct sysctl_oid *, void *, int, struct sysctl_req *
 }
 
 static int sysctlUsbStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
-    memset(gUsbStatusBuf, 0, sizeof(gUsbStatusBuf));
-    opd2515_usb_format_status(gUsbStatusBuf, static_cast<uint32_t>(sizeof(gUsbStatusBuf)));
-    int err = SYSCTL_OUT(req, gUsbStatusBuf, strlen(gUsbStatusBuf) + 1u);
-    IOLockUnlock(gHwMonLock);
-    return err;
+    return sysctlDiagString(req, gHwMonLock, 512u, opd2515_usb_format_status);
 }
 
 static int sysctlBatteryDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
-    opd2515_battery_format_diag(gBatteryDiagBuf, static_cast<uint32_t>(sizeof(gBatteryDiagBuf)));
-    int err = SYSCTL_OUT(req, gBatteryDiagBuf, strlen(gBatteryDiagBuf) + 1u);
-    IOLockUnlock(gHwMonLock);
-    return err;
+    return sysctlDiagString(req, gHwMonLock, 640u, opd2515_battery_format_diag);
 }
 
 static int sysctlKlogHead(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -805,32 +905,28 @@ static int sysctlKlogSize(struct sysctl_oid *, void *, int, struct sysctl_req *r
 
 static int sysctlKlog(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
+    // The ring helpers lock internally. Only data reads need a private slice.
     uint32_t cap = 0u;
     uint64_t total = sm8845_usbcon_klog_info(&cap);
     uint64_t avail64 = (total > static_cast<uint64_t>(cap)) ? static_cast<uint64_t>(cap) : total;
     uint32_t avail = static_cast<uint32_t>(avail64);
     if (req->oldptr == USER_ADDR_NULL) {
+        // SYSCTL_OUT only advances oldidx on a size probe. Count the final NUL too.
         uint32_t rem = avail + 1u;
         int err = 0;
         while (rem > 0u && err == 0) {
             uint32_t chunk = (rem > OPD_KLOG_SLICE_BYTES) ? OPD_KLOG_SLICE_BYTES : rem;
-            err = SYSCTL_OUT(req, gKlogChunk, chunk);
+            err = SYSCTL_OUT(req, nullptr, chunk);
             rem -= chunk;
         }
-        IOLockUnlock(gHwMonLock);
         return err;
     }
-    if (req->oldlen == 0u) {
-        IOLockUnlock(gHwMonLock);
-        return ENOMEM;
-    }
-    if (req->oldlen == 1u) {
-        char nul = '\0';
-        int err = SYSCTL_OUT(req, &nul, 1u);
-        IOLockUnlock(gHwMonLock);
-        return err;
-    }
+    if (req->oldlen == 0u) return ENOMEM;
+    const char nul = '\0';
+    if (req->oldlen == 1u || avail == 0u) return SYSCTL_OUT(req, &nul, 1u);
+
+    auto *buf = static_cast<char *>(IOMallocData(OPD_KLOG_SLICE_BYTES));
+    if (!buf) return ENOMEM;
     uint32_t maxBytes = (req->oldlen > static_cast<size_t>(cap) + 1u)
                             ? cap
                             : static_cast<uint32_t>(req->oldlen - 1u);
@@ -843,18 +939,14 @@ static int sysctlKlog(struct sysctl_oid *, void *, int, struct sysctl_req *req) 
     while (rem > 0u && err == 0) {
         uint32_t ask = (rem > OPD_KLOG_SLICE_BYTES) ? OPD_KLOG_SLICE_BYTES : rem;
         uint64_t next = cur;
-        uint32_t got = sm8845_usbcon_klog_copy_at(cur, gKlogChunk, ask, &next);
+        uint32_t got = sm8845_usbcon_klog_copy_at(cur, buf, ask, &next);
         if (got == 0u) break;
-        err = SYSCTL_OUT(req, gKlogChunk, got);
+        err = SYSCTL_OUT(req, buf, got);
         cur = next;
         rem -= got;
     }
-    if (err == 0) {
-        char nul = '\0';
-        err = SYSCTL_OUT(req, &nul, 1u);
-    }
-    IOLockUnlock(gHwMonLock);
-    return err;
+    IOFreeData(buf, OPD_KLOG_SLICE_BYTES);
+    return err ? err : SYSCTL_OUT(req, &nul, 1u);
 }
 
 #ifndef OPD2515_BUILD_RELEASE
@@ -907,9 +999,7 @@ static const char *detectBootSlot(const char *bootSrc) {
     return opd2515_boot_guard_slot_name();
 }
 
-static int sysctlBuildInfo(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
+static void formatBuildInfo(char *buf, uint32_t size) {
     uint32_t cap = 0u;
     (void)sm8845_usbcon_klog_info(&cap);
     int espRw = 0;
@@ -921,14 +1011,34 @@ static int sysctlBuildInfo(struct sysctl_oid *, void *, int, struct sysctl_req *
     const char *bootSrc = detectBootSource();
     const char *bootSlot = detectBootSlot(bootSrc);
     const char *fwSlot = opd2515_fw_active_slot_name();
-    snprintf(gBuildInfoBuf, sizeof(gBuildInfoBuf),
+    snprintf(buf, size,
              "release=%s git=%s sha=%s abi=v%u boot=%s vroot=%s vroot_content=%s esp_found=%d esp_rw=%d built=%s_%s model=OPD2515 klog_ring=%u build_id=%s slot=%s fw_slot=%s",
              OPD2515_BUILD_RELEASE, OPD2515_BUILD_SHA, OPD2515_BUILD_SHA,
              OPD_TELEMETRY_ABI_VERSION, bootSrc, vrootSha, vrootContentSha, espFound, espRw ? 1 : 0,
              __DATE__, __TIME__, cap, OPD2515_BUILD_ID, bootSlot, fwSlot);
-    int err = SYSCTL_OUT(req, gBuildInfoBuf, strlen(gBuildInfoBuf) + 1u);
-    IOLockUnlock(gHwMonLock);
-    return err;
+}
+
+static int sysctlBuildInfo(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 768u, formatBuildInfo);
+}
+
+static int sysctlDiskAsync(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_disk_async_kb;
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val < 0 || val > 4096) return EINVAL;
+    opd2515_disk_async_kb = val;
+    return 0;
+}
+
+static int sysctlDiskZero(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_disk_zero_copy;
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val < 0 || val > 1) return EINVAL;
+    IOLog("opd2515 disk: without a copy %d -> %d (so far %llu requests without, %llu with)\n", opd2515_disk_zero_copy, val, opd2515_disk_zero_count[0], opd2515_disk_zero_count[1]);
+    opd2515_disk_zero_copy = val;
+    return 0;
 }
 
 static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -947,13 +1057,21 @@ static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req 
     return err;
 }
 
+// kern.opd2515.cmd: a console line without the USB cable, for root only and only the words of consoleWordAllowed(). The answer goes to the console
+// log, kern.opd2515.klog. ENOENT: not one of these words; EINVAL: refused, or it failed.
+static int sysctlCmd(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    char line[96] = {};
+    if (req->newptr == USER_ADDR_NULL) return SYSCTL_OUT(req, line, 1u);
+    if (req->newlen == 0u || req->newlen >= sizeof(line)) return EINVAL;
+    const int err = SYSCTL_IN(req, line, req->newlen);
+    if (err != 0) return err;
+    const char *arg = opd2515_power::consoleWordAllowed(line);
+    const int done = arg ? opd2515_stage7_handle_s6_cmd(arg) : 0;
+    return done > 0 ? 0 : done < 0 ? EINVAL : ENOENT;
+}
+
 static int sysctlBootGuard(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
-    opd2515_boot_guard_format_status(gBootGuardBuf, sizeof(gBootGuardBuf));
-    int err = SYSCTL_OUT(req, gBootGuardBuf, strlen(gBootGuardBuf) + 1u);
-    IOLockUnlock(gHwMonLock);
-    return err;
+    return sysctlDiagString(req, gHwMonLock, 256u, opd2515_boot_guard_format_status);
 }
 
 static int sysctlBootGuardConfirm(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -985,13 +1103,7 @@ static int sysctlTorchMa(struct sysctl_oid *, void *, int, struct sysctl_req *re
 }
 
 static int sysctlTorchStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
-    memset(gFlashStatusBuf, 0, sizeof(gFlashStatusBuf));
-    opd2515_flash_format_status(gFlashStatusBuf, static_cast<uint32_t>(sizeof(gFlashStatusBuf)));
-    int err = SYSCTL_OUT(req, gFlashStatusBuf, strlen(gFlashStatusBuf) + 1u);
-    IOLockUnlock(gHwMonLock);
-    return err;
+    return sysctlDiagString(req, gHwMonLock, 256u, opd2515_flash_format_status);
 }
 
 static int sysctlDpEnable(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1005,13 +1117,7 @@ static int sysctlDpEnable(struct sysctl_oid *, void *, int, struct sysctl_req *r
 }
 
 static int sysctlDpStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
-    memset(gDpStatusBuf, 0, sizeof(gDpStatusBuf));
-    opd2515_dp_format_status(gDpStatusBuf, static_cast<uint32_t>(sizeof(gDpStatusBuf)));
-    int err = SYSCTL_OUT(req, gDpStatusBuf, strlen(gDpStatusBuf) + 1u);
-    IOLockUnlock(gHwMonLock);
-    return err;
+    return sysctlDiagString(req, gHwMonLock, 384u, opd2515_dp_format_status);
 }
 
 static int sysctlIdleEnable(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1031,14 +1137,20 @@ static int sysctlIdleRequest(struct sysctl_oid *, void *, int, struct sysctl_req
 }
 
 static int sysctlIdleStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    // Serialize only these readers, including copyout. Camera sampling must
-    // stay independent of gHwMonLock.
-    if (!gIdleStatusLock) return ENXIO;
-    IOLockLock(gIdleStatusLock);
-    opd2515_idle_status(gIdleStatusBuf, sizeof(gIdleStatusBuf));
-    const int err = SYSCTL_OUT(req, gIdleStatusBuf, strlen(gIdleStatusBuf) + 1u);
-    IOLockUnlock(gIdleStatusLock);
-    return err;
+    // Camera sampling must stay independent of gHwMonLock.
+    return sysctlDiagString(req, gIdleStatusLock, 768u, opd2515_idle_status);
+}
+
+extern "C" uint32_t opd2515_battery_get_sleep_poll_ms(void);
+extern "C" int opd2515_battery_set_sleep_poll_ms(uint32_t ms);
+
+static int sysctlBattSleepPollMs(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int ms = static_cast<int>(opd2515_battery_get_sleep_poll_ms());
+    const int err = sysctl_handle_int(nullptr, &ms, 0, req);
+    if (err == ERANGE) return EINVAL;
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (ms < 0) return EINVAL;
+    return opd2515_battery_set_sleep_poll_ms(static_cast<uint32_t>(ms));
 }
 
 static void registerSysctls() {
@@ -1089,9 +1201,18 @@ static void registerSysctls() {
     regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");
     regChild(&gOidAlsEnable,   "als_enable",   kRwInt,    sysctlAlsEnable,   "I", "tcs3720 auto-brightness enable (0/1)");
     regChild(&gOidChargeLimit, "charge_limit", kRwInt,    sysctlChargeLimit, "I", "Battery charge limit (0=off, 60..95)");
+    regChild(&gOidChargeGap,   "charge_limit_gap", kRwInt, sysctlChargeGap,  "I", "A limited charge starts again so many percent below the limit (2..30)");
+    regChild(&gOidChargeBypass, "charge_bypass", kRwIntRoot, sysctlChargeBypass, "I", "1 = the charger feeds the tablet, the battery rests above 20 percent");
+    regChild(&gOidChargeMode,  "charge_mode",  kRwIntRoot, sysctlChargeMode,  "I", "Charging: 0 = as the stock system, 1 = fast (by cell voltage alone)");
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
-    regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy, 4=board)");
+    regChild(&gOidScreenWait,  "screen_wait",  kRwIntRoot, sysctlScreenWait, "I", "Screen state, bit 0 = off; written {state seen, ms}: wait for another one");
+    regChild(&gOidSleepStatus, "sleep_status", kRoString, sysctlSleepStatus, "A", "Platform sleep: counters, the last wake's reason, what each part answered");
+    regChild(&gOidSleepWakeAfter, "sleep_wake_after", kRwIntRoot, sysctlSleepWakeAfter, "I", "Seconds after which a system sleep ends by itself (0=off, for tests)");
+    regChild(&gOidSleepDepth, "sleep_depth", kRwIntRoot, sysctlSleepDepth, "I", "Platform sleep depth of the boot core: 0 WFI, 1 C4, 2 CL5, 3 SS3");
+    regChild(&gOidSleepGuard, "sleep_guard", kRwIntRoot, sysctlSleepGuard, "I", "Watchdog around a platform sleep: 0 off, 1 hypervisor, 2 SoC");
+    regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy, 3=free mode, 4=board)");
+    regChild(&gOidPowerMode,   "power_mode",   kRwIntRoot, sysctlPowerMode,   "I", "Processor: 0 = as the stock system, 1 = saver, 2 = free (protections only), 3 = not chosen");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
@@ -1104,7 +1225,10 @@ static void registerSysctls() {
     regChild(&gOidKlogSize,    "klog_size",    kRoInt,    sysctlKlogSize,    "I", "Active sm8845_usbcon kernel log ring capacity (bytes)");
     regChild(&gOidKlog,        "klog",         kRoString, sysctlKlog,        "A", "Newest tail of sm8845_usbcon kernel log ring");
     regChild(&gOidBuildInfo,   "build_info",   kRoString, sysctlBuildInfo,   "A", "OPD2515 release, git SHA, ABI, boot source, vroot SHA-256, and ESP window state");
+    regChild(&gOidDiskZero, "disk_zero_copy", kRwIntRoot, sysctlDiskZero, "I", "1: the storage controller reads and writes the memory of a request itself; 0: through a buffer");
+    regChild(&gOidDiskAsync, "disk_async_kb", kRwIntRoot, sysctlDiskAsync, "I", "Requests to the Data disk of this size (KB) and more (system volume: a quarter of it) are done by threads of their own; 0: by the caller");
     regChild(&gOidEspRwLease,  "esp_rw_lease", kRwIntRoot, sysctlEspRwLease, "I", "Root-only p17 unixnu_esp RW lease timer (0=lock RO, 1..180s timed RW)");
+    regChild(&gOidCmd, "cmd", static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlCmd, "A", "Root only: one s6 console line without the USB cable (s6 wall, s6 tune <name> <number>)");
     regChild(&gOidBootGuard,   "boot_guard",   kRoString, sysctlBootGuard,   "A", "OPD2515 Dual-Slot Boot Guard status (PMK8550 sdam@7100@0xb8)");
     regChild(&gOidBootGuardConfirm, "boot_guard_confirm", kRwInt, sysctlBootGuardConfirm, "I", "OPD2515 Dual-Slot Boot Guard control (1=confirm healthy, 2=reset cell)");
     regChild(&gOidTorchLevel,  "torch_level",  kRwInt,    sysctlTorchLevel,  "I", "PM8550 rear torch brightness level (0=off, 1..4 = 50..250mA)");
@@ -1112,6 +1236,18 @@ static void registerSysctls() {
     regChild(&gOidTorchStatus, "torch_status", kRoString, sysctlTorchStatus, "A", "PM8550 rear flash/torch live status and safety counters");
     regChild(&gOidDpEnable,    "dp_enable",    kRwInt,    sysctlDpEnable,    "I", "USB-C DisplayPort Alt-Mode hot-toggle (0=off, 1=S1, 2=S2a TPG, 3=S2b DPU bars, 4=S3 macOS)");
     regChild(&gOidDpStatus,    "dp_status",    kRoString, sysctlDpStatus,    "A", "USB-C DisplayPort Alt-Mode PAN, WAS4783 SBU, DPCD, and EDID status");
+
+    static struct sysctl_oid sleepPollOid = {
+        .oid_parent = &gOpd2515Children,
+        .oid_number = OID_AUTO,
+        .oid_kind = kRwIntRoot,
+        .oid_name = "batt_sleep_poll_ms",
+        .oid_handler = sysctlBattSleepPollMs,
+        .oid_fmt = "I",
+        .oid_descr = "Unplugged screen-off battery refresh (0=off, 5000..120000 ms)",
+        .oid_version = SYSCTL_OID_VERSION,
+    };
+    sysctl_register_oid(&sleepPollOid);
 }
 
 static void registerBuiltins() {

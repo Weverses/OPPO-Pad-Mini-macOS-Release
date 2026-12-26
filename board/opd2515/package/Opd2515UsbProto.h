@@ -741,6 +741,24 @@ static inline bool autoPoweredDockHostOpen(bool autoDockEnabled, bool statusVali
     return !powerSource || dpActive;
 }
 
+// The console and xHCI share a level interrupt. A primary handler or a
+// quiet-mode reconfiguration counts itself before testing admission. Once
+// closed, only users admitted before close can still touch the device line.
+struct DeviceIrqGate {
+    uint32_t closed, users;
+
+    bool enter() {
+        __atomic_fetch_add(&users, 1u, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&closed, __ATOMIC_SEQ_CST)) return true;
+        leave();
+        return false;
+    }
+    void leave() { __atomic_fetch_sub(&users, 1u, __ATOMIC_SEQ_CST); }
+    void close() { __atomic_store_n(&closed, 1u, __ATOMIC_SEQ_CST); }
+    bool drained() const { return !__atomic_load_n(&users, __ATOMIC_SEQ_CST); }
+    void reopen() { __atomic_store_n(&closed, 0u, __ATOMIC_SEQ_CST); }
+};
+
 struct HostGate {
     bool     wanted;
     uint32_t gen;
@@ -909,9 +927,43 @@ constexpr uint32_t kBattmgrOpSoccpSet      = 0x300u;
 constexpr uint32_t kBattmgrOpSoccpGet      = 0x301u;
 constexpr uint32_t kBattmgrSoccpPktBytes   = 24u;
 
+constexpr uint32_t kBattmgrNotifBatProperty = 0x30u;
+constexpr uint32_t kBattmgrNotifBatStatus   = 0x80u;
+constexpr uint32_t kBattmgrNotifBatInfo     = 0x81u;
 constexpr uint32_t kBattmgrNotifOtgEnable  = 0x50u; // sets otg_enable=1, VIRQ 0xa
 constexpr uint32_t kBattmgrNotifOtgDisable = 0x51u; // sets otg_enable=0, queues cid_work
 constexpr uint32_t kBattmgrNotifCidChange  = 0x53u; // queues cid_work + VIRQ 0x1
+
+// Only these BATTMGR indications can share the periodic battery sample.
+// USB, OTG, CID and unknown events must still trigger an immediate refresh.
+static inline bool routineBatteryNotification(uint32_t notifId) {
+    return notifId == kBattmgrNotifBatProperty || notifId == kBattmgrNotifBatStatus ||
+           notifId == kBattmgrNotifBatInfo;
+}
+
+constexpr uint32_t kBatteryRefreshMs = 5000u;
+constexpr uint32_t kBatterySuspRefreshMs = 2000u;
+constexpr uint32_t kMaxSleepPollMs = 120000u;
+
+static inline uint32_t clampSleepPollMs(uint32_t ms) {
+    if (!ms) return 0u;
+    if (ms < kBatteryRefreshMs) return kBatteryRefreshMs;
+    return ms > kMaxSleepPollMs ? kMaxSleepPollMs : ms;
+}
+
+static inline uint32_t effectiveBatteryRefreshMs(uint32_t ms, bool externalConnected,
+                                                bool screenOff, bool chgSuspActive) {
+    if (chgSuspActive) return kBatterySuspRefreshMs;
+    if (!screenOff || externalConnected || ms <= kBatteryRefreshMs) return kBatteryRefreshMs;
+    return clampSleepPollMs(ms);
+}
+
+static inline bool batteryNotificationInWindow(uint32_t periodMs, uint64_t nowMs,
+                                               uint64_t lastFinishMs, uint64_t lastRoutineNotifMs) {
+    if (periodMs <= kBatteryRefreshMs) return false;
+    return (lastFinishMs && nowMs - lastFinishMs < periodMs) ||
+           (lastRoutineNotifMs && nowMs - lastRoutineNotifMs < periodMs);
+}
 
 constexpr uint32_t kSoccpPropOtgApEnable   = 12u;   // 0x0c (oplus_otg_init_status_func)
 constexpr uint32_t kSoccpPropOtgSwitch     = 13u;   // 0x0d (oplus_chg_8350_{set,get}_otg_switch_status)
