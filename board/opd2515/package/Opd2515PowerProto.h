@@ -1220,6 +1220,321 @@ inline bool npuPaired(uint64_t nowNs, uint64_t npuNs, uint64_t programNs) { retu
 // The larger one of the owner's smallest clock and the rule's; below the lowest step (s6 tune ... 1) the rule is off.
 inline uint32_t leastWithNpu(uint32_t ownMhz, uint32_t ruleMhz, bool applies) { return applies && ruleMhz >= 160u && ruleMhz > ownMhz ? ruleMhz : ownMhz; }
 
+// Per AGX connection, under the connection lock. A wait on the last outstanding
+// fence is evidence for one handoff, not one per waiter. Completed status-page
+// waits never trap, so admit a denser stream of already drained submissions too.
+struct GpuWaitBurst {
+    uint64_t startNs;
+    uint32_t jobs, waited, drained;
+    uint32_t waiting, domains;  // domain bits on the previous fence and in this burst
+};
+
+// Same logical CPUs as govTickOnce: middle 0..5, prime 6..7.
+inline uint32_t gpuPairDomain(unsigned cpu) { return cpu < 6u ? 1u : cpu < 8u ? 2u : 0u; }
+
+inline bool gpuWaitSubmit(GpuWaitBurst &s, uint64_t nowNs, bool previousDone, uint32_t busyPct) {
+    if (!s.jobs || nowNs < s.startNs || nowNs - s.startNs >= 12000000ULL) {
+        s = {nowNs, 1u, 0u, 0u, 0u, 0u};
+        return false;
+    }
+    ++s.jobs;
+    if (previousDone) {
+        ++s.drained;
+        if (s.waiting) {
+            ++s.waited;
+            s.domains |= s.waiting;
+        }
+    }
+    s.waiting = 0;
+    return busyPct < 95u && ((s.jobs >= 4u && s.waited >= 2u) || (s.jobs >= 8u && s.drained >= 6u));
+}
+
+enum : uint32_t {
+    kPairCpu = 1u, kPairBoth = 2u, kPairGpu = 4u, kPairBus = 8u,
+    kPairUncap = 16u, kPairRamp = 32u, kPairEnabled = 64u, kPairHint = 128u,
+    kPairLaunch = 256u, kPairChain = 512u,
+    kPairDefault = kPairEnabled | kPairHint | kPairCpu | kPairGpu | kPairBus | kPairUncap | kPairRamp | kPairLaunch
+};
+constexpr uint32_t kPairCpuMhz = 1700u;
+constexpr uint32_t kPairGpuMhz = 714u;
+constexpr uint32_t kPairPeakMhz = 1225u;
+constexpr uint64_t kPairHoldNs = 48000000ULL;
+
+// "on" restores the boot defaults; "off" restores legacy DCVS.
+// Sub-switches are independent while the policy is enabled.
+inline bool gpuPairOptions(const char *cmd, uint32_t &flags) {
+    if (!strcmp(cmd, "on")) { flags = kPairDefault; return true; }
+    if (!strcmp(cmd, "off")) { flags = 0; return true; }
+    if (!flags) return false;
+    if (!strcmp(cmd, "cpu local")) flags = (flags | kPairCpu) & ~kPairBoth;
+    else if (!strcmp(cmd, "cpu both")) flags |= kPairCpu | kPairBoth;
+    else if (!strcmp(cmd, "cpu off")) flags &= ~(kPairCpu | kPairBoth);
+    else {
+        static constexpr struct { const char *name; uint32_t bit; } options[] = {
+            {"gpu ", kPairGpu}, {"bus ", kPairBus}, {"uncap ", kPairUncap}, {"ramp ", kPairRamp},
+            {"hint ", kPairHint}, {"launch ", kPairLaunch}, {"chain ", kPairChain}
+        };
+        for (const auto &o : options) {
+            const size_t n = strlen(o.name);
+            if (strncmp(cmd, o.name, n)) continue;
+            if (!strcmp(cmd+n, "on")) flags |= o.bit;
+            else if (!strcmp(cmd+n, "off")) flags &= ~o.bit;
+            else return false;
+            return true;
+        }
+        return false;
+    }
+    return true;
+}
+
+// Method 6 remains a 16-byte record. A negotiated, zero-time notification
+// uses a bit outside the 32-bit fence space and never performs a second wait.
+constexpr uint64_t kGpuResumeBit = 1ULL << 63;
+inline bool gpuResumeRecord(uint64_t fence, uint64_t timeoutNs) {
+    return !timeoutNs && (fence >> 32) == (kGpuResumeBit >> 32) && static_cast<uint32_t>(fence) != 0;
+}
+
+// Separate a genuine blocked fence wait (which may be on the completion
+// worker) from a subsequent, stronger signal on the consumer's own thread.
+// The latter must still be able to select the correct cluster.
+struct GpuResumeStream {
+    uint32_t last, waited;
+    uint64_t stampNs, waitNs;
+
+    uint64_t edge() const { return stampNs > waitNs ? stampNs : waitNs; }
+    bool noteWait(uint32_t fence, uint64_t nowNs) {
+        if (!fence || (last && static_cast<int32_t>(fence - last) <= 0) ||
+            (waited && static_cast<int32_t>(fence - waited) <= 0)) return false;
+        waited = fence;
+        waitNs = nowNs;
+        return true;
+    }
+    bool note(uint32_t fence, uint64_t nowNs, bool immediate = false) {
+        if (!fence || (last && static_cast<int32_t>(fence - last) <= 0)) return false;
+        const bool repeat = stampNs && nowNs >= stampNs && nowNs - stampNs < 60000000ULL;
+        stampNs = nowNs;
+        last = fence;
+        return immediate || repeat;
+    }
+};
+
+// Remember a dependency longer than we hold a clock. A 100 Hz producer
+// gets a new kick next time, not a continuous 10 ms floor.
+constexpr uint64_t kGpuEdgeNs = 20000000ULL, kGpuTailNs = 4000000ULL;
+constexpr uint64_t kGpuResumeNs = 32000000ULL;
+inline bool gpuRecentEdge(uint64_t now, uint64_t stamp) {
+    return stamp && now >= stamp && now - stamp < kGpuEdgeNs;
+}
+
+inline bool gpuPairNumber(const char *p, uint32_t max, uint32_t &out) {
+    if (!*p) return false;
+    uint64_t value = 0;
+    while (*p) {
+        if (*p < '0' || *p > '9') return false;
+        value = value * 10 + static_cast<unsigned>(*p++ - '0');
+        if (value > max) return false;
+    }
+    out = static_cast<uint32_t>(value);
+    return true;
+}
+
+// First bring-up: opt in via "gpu pair hold" and "gpu pair step" only.
+constexpr uint32_t kGpuHoldDefaultUs = 0, kGpuStepDefault = 0;
+constexpr uint64_t kGpuCpuDefault = (4000ULL << 32) | kPairCpuMhz;
+constexpr uint64_t kGpuStepNs = 1500000ULL, kGpuRunNs = 12000000ULL;
+constexpr uint32_t kGpuStepMhz = 2600u;
+inline bool gpuCpuTune(const char *p, uint64_t &out) {
+    uint32_t mhz = 0, us = 0;
+    while (*p >= '0' && *p <= '9') {
+        mhz = mhz*10u + static_cast<unsigned>(*p++ - '0');
+        if (mhz > 2800u) return false;
+    }
+    if (mhz < 384u || *p != ' ' || !gpuPairNumber(p+1,20000,us) || us < 250u) return false;
+    out = (static_cast<uint64_t>(us) << 32) | mhz;
+    return true;
+}
+
+// Only modify under the lock that also queues the actual thread call.
+struct GpuPairDeadline {
+    uint64_t due;
+    bool advance(uint64_t next) {
+        if (due && due <= next) return false;
+        due = next;
+        return true;
+    }
+    void fired() { due = 0; }
+};
+
+// Recheck only while this exact dispatch is still running. The normal
+// governor revokes the cookie on its first sample. A context switch (even
+// migration) also ends the extension; a short configured floor opts out.
+struct GpuCpuSlice { uint64_t delayNs; bool step; };
+inline GpuCpuSlice gpuCpuSlice(uint64_t now, uint64_t at, uint64_t tail, bool same) {
+    if (!at || now < at) return {};
+    const uint64_t age = now - at;
+    if (same && tail > kGpuStepNs && age < kGpuRunNs) {
+        if (age < kGpuStepNs) return {kGpuStepNs-age,false};
+        const uint64_t left = kGpuRunNs-age;
+        return {left < 1000000ULL ? left : 1000000ULL,true};
+    }
+    return {age < tail ? tail - age : 0u,false};
+}
+
+// A 100 Hz producer is a latency client, but not a reason to keep GX
+// powered between frames. Learn only from a return inside the hold budget.
+inline bool gpuHoldEligible(uint32_t us, uint64_t now, uint64_t edge, bool program, bool safe) {
+    return program && safe && us && gpuRecentEdge(now, edge) && now - edge < us * 1000ULL;
+}
+
+// The submit lock owns arm/stop; an IRQ can publish the retirement once.
+// Publishing both the fence and the time in one CAS keeps a late IRQ
+// from extending the next job. Low word: 0 off, 1 pending, else uptime us.
+struct GpuGxHold {
+    uint64_t watch, heldUs;
+    uint32_t count;
+
+    uint32_t stamp() const { return static_cast<uint32_t>(__atomic_load_n(&watch, __ATOMIC_ACQUIRE)); }
+    bool active() const { return stamp() != 0; }
+    bool pending() const { return stamp() == 1; }
+    void replace(uint64_t next, uint32_t now) {
+        const uint32_t t = static_cast<uint32_t>(__atomic_exchange_n(&watch, next, __ATOMIC_ACQ_REL));
+        if (t > 1 && static_cast<int32_t>(now - t) > 0)
+            __atomic_fetch_add(&heldUs, now - t, __ATOMIC_RELAXED);
+    }
+    void arm(uint32_t fence, uint32_t now) { replace((static_cast<uint64_t>(fence) << 32) | 1u, now); }
+    void stop(uint32_t now) { replace(0, now); }
+    bool retire(uint32_t fence, uint32_t now) {
+        uint64_t old = __atomic_load_n(&watch, __ATOMIC_ACQUIRE);
+        if (static_cast<uint32_t>(old) != 1 || static_cast<int32_t>(fence - static_cast<uint32_t>(old >> 32)) < 0)
+            return false;
+        const uint64_t next = (old & ~0xffffffffULL) | (now < 2 ? 2u : now);
+        if (!__atomic_compare_exchange_n(&watch, &old, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return false;
+        __atomic_fetch_add(&count, 1u, __ATOMIC_RELAXED);
+        return true;
+    }
+    // The submit owner takes one snapshot. IRQ can only change pending
+    // to retired; it then schedules a fresh expiry for that retirement.
+    static uint32_t leftAt(uint32_t t, uint32_t now, uint32_t limit) {
+        if (t <= 1) return 0;
+        if (t == 2 && now < 2) return limit; // reserved timestamps at wrap
+        const uint32_t elapsed = now - t;
+        return elapsed < limit ? limit - elapsed : 0;
+    }
+    uint32_t left(uint32_t now, uint32_t limit) const {
+        return leftAt(stamp(), now, limit);
+    }
+};
+inline uint64_t gpuTailLeft(uint64_t now, uint64_t middle, uint64_t prime) {
+    uint64_t left = 0;
+    const uint64_t stamps[] = {middle, prime};
+    for (uint64_t t : stamps) {
+        if (!t || now < t || now - t >= kGpuTailNs) continue;
+        const auto pending = kGpuTailNs - (now - t);
+        if (!left || pending < left) left = pending;
+    }
+    return left;
+}
+inline uint32_t gpuFastCpuIdx(uint32_t base, uint32_t floor, uint32_t cap, bool live) {
+    const uint32_t want = live && floor > base ? floor : base;
+    return want > cap ? cap : want;
+}
+struct GpuPairPlan {
+    uint64_t untilNs, resumeUntilNs;
+    uint32_t cpuMask, quickMask, gpuMhz, minBus;
+    bool keepGx, ramp, launch, useHint;
+};
+
+inline GpuPairPlan gpuPairPlan(uint64_t nowNs, uint64_t middleNs, uint64_t primeNs, uint32_t flags,
+                               bool safe, bool saver, bool off, uint32_t pressure,
+                               uint32_t mbps, uint32_t waitPct,
+                               uint64_t resumeMiddle = 0, uint64_t resumePrime = 0,
+                               uint64_t cpuTailNs = kGpuTailNs) {
+    if (!flags || !safe || saver || off || pressure) return {};
+    GpuPairPlan p{};
+    p.keepGx = (flags & kPairUncap) != 0;
+    p.ramp = (flags & kPairRamp) != 0;
+    p.launch = (flags & (kPairGpu | kPairLaunch)) == (kPairGpu | kPairLaunch);
+    p.useHint = (flags & kPairHint) != 0;
+    const auto recent = [nowNs](uint64_t t) { return t && nowNs >= t && nowNs - t < kPairHoldNs; };
+    const uint32_t mask = (recent(middleNs) ? 1u : 0u) | (recent(primeNs) ? 2u : 0u);
+    if (flags & kPairCpu) {
+        p.cpuMask = mask;
+        if (flags & kPairHint) {
+            const uint64_t tail = flags & kPairLaunch ? cpuTailNs : kGpuResumeNs;
+            auto &domains = flags & kPairLaunch ? p.quickMask : p.cpuMask;
+            if (resumeMiddle && nowNs >= resumeMiddle && nowNs - resumeMiddle < tail) {
+                domains |= 1u;
+                p.resumeUntilNs = resumeMiddle + tail;
+            }
+            if (resumePrime && nowNs >= resumePrime && nowNs - resumePrime < tail) {
+                domains |= 2u;
+                if (resumePrime + tail > p.resumeUntilNs) p.resumeUntilNs = resumePrime + tail;
+            }
+            if (p.quickMask && (flags & kPairBoth)) p.quickMask = 3u;
+        }
+        if (p.cpuMask && (flags & kPairBoth)) p.cpuMask = 3u;
+    }
+    if (!mask) return p;
+    p.untilNs = ((mask & 1u) && (!(mask & 2u) || middleNs > primeNs) ? middleNs : primeNs) + kPairHoldNs;
+    if (flags & kPairGpu) p.gpuMhz = (flags & kPairChain) ? kPairPeakMhz : kPairGpuMhz;
+    // 714 MHz normally votes index 3. Try index 5 only during observable stalls.
+    if ((flags & kPairBus) && mbps >= 8000u && waitPct >= 20u) p.minBus = 5u;
+    return p;
+}
+
+// The whole next batch belongs to the handoff, even if the first CB is
+// still running. A large IB is a weak hint: consider it only
+// when restoring MINBW, never on every frame of an active graphics client.
+inline uint32_t gpuLaunchMhz(const GpuPairPlan &p, bool program, uint64_t nowNs,
+                             uint64_t resumeNs, bool minBw, uint32_t words, uint32_t ownerMhz) {
+    if (!program || !p.launch) return 0;
+    const bool consumer = p.useHint && gpuRecentEdge(nowNs, resumeNs);
+    if (consumer || (minBw && words >= 128u)) return kPairPeakMhz;
+    return minBw ? ownerMhz : 0;
+}
+
+// One outstanding pulse, serialized with the HFI votes. A normal tick
+// returns to its own target as soon as the fence is done. Never feed the
+// temporary OPP into the governor's idle or downward hysteresis.
+struct GpuLaunchPulse {
+    uint64_t stampNs;
+    uint32_t fence;
+    void arm(uint64_t nowNs, uint32_t target) { stampNs = nowNs; fence = target; }
+    bool hold(uint64_t nowNs, uint32_t retired) const {
+        return nowNs >= stampNs && nowNs - stampNs < 32000000ULL &&
+            static_cast<int32_t>(retired - fence) < 0;
+    }
+};
+
+inline uint32_t gpuLaunchStep(uint32_t normal, uint32_t actual, uint32_t limit, bool hold, uint32_t chainOpp) {
+    uint32_t target = hold && actual > normal ? actual : normal;
+    if (target < chainOpp) target = chainOpp;
+    return target > limit ? limit : target;
+}
+
+// A program still waiting on the ring, not recent compositor traffic. The
+// ordinary governor supplies steady load; accelerate just the first two ticks.
+inline uint32_t gpuPairRamp(bool pending, uint32_t busyPct,
+                            uint64_t fullRunMs, uint32_t topMhz) {
+    if (!pending || busyPct < 85u) return 0;
+    return fullRunMs && busyPct >= 95u ? topMhz : 714u;
+}
+
+// One governor is the only writer. Count time with a floor requested, not
+// residency: clocks can already be higher or a thermal ceiling can bind.
+// Clip at expiry, even if the next sample comes after a long park.
+struct GpuPairTime {
+    uint64_t sinceNs, untilNs, totalNs;
+    void sample(uint64_t nowNs, uint64_t endNs) {
+        const uint64_t stop = nowNs < untilNs ? nowNs : untilNs;
+        if (stop > sinceNs) __atomic_fetch_add(&totalNs, stop - sinceNs, __ATOMIC_RELAXED);
+        sinceNs = nowNs;
+        untilNs = endNs;
+    }
+    uint64_t ms() const { return __atomic_load_n(&totalNs, __ATOMIC_RELAXED) / 1000000ULL; }
+};
+
 inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
                             uint64_t busyNs, uint64_t spanNs, bool fenceMoved,
                             bool uiActive, int32_t gpuTempDeciC, bool checkThermal100ms,
@@ -2089,8 +2404,8 @@ struct GpuBwDcvsState {
 // - When bwDcvsEnable && !uiActive and workload is sustained memory-bound (busy>=85%, bw>=32 GB/s),
 //   caps GX down toward bwGxFloorOpp (default 10 = 826 MHz) while keeping bwIdx=10 (18.67 GB/s + ACV).
 // - Closed-loop BW guard: if measured bwMbps drops >8% below latched refBwMbps for 3 consecutive
-//   ticks while still busy, steps GX cap back UP +1 OPP so mixed compute+BW kernels never lose
-//   throughput; if high BW stabilizes for ~2.0s (125 ticks) without drops, steps GX cap back down
+//   ticks while still busy, steps the legacy GX cap back UP +1 OPP (not a throughput guarantee).
+//   If high BW stabilizes for ~2.0s (125 ticks) without drops, steps GX cap back down
 //   toward bwGxFloorOpp so transient startup/background dips cannot pin GX high forever.
 inline void gpuBwDcvsStep(GpuBwDcvsState &st,
                           uint32_t baseBwIdx,
@@ -2106,7 +2421,7 @@ inline void gpuBwDcvsStep(GpuBwDcvsState &st,
                           uint32_t bwGxFloorOpp,
                           uint32_t &outGxCapOpp,
                           uint32_t &outBwIdx,
-                          uint32_t &outAbMbps) {
+                          uint32_t &outAbMbps, GpuPairPlan pair = {}) {
     st.lastBwMbps  = bwMbps;
     st.lastWaitPct = waitPct;
 
@@ -2142,7 +2457,7 @@ inline void gpuBwDcvsStep(GpuBwDcvsState &st,
 
     // 1. Independent memory-bound GX cap (NEVER active during uiActive / 120 Hz touch/swap)
     const uint32_t floorOpp = (bwGxFloorOpp >= 1u && bwGxFloorOpp < maxOpp) ? bwGxFloorOpp : maxOpp;
-    if (uiActive || busyPct < 70u || bwMbps < 20000u) {
+    if (pair.keepGx || uiActive || busyPct < 70u || bwMbps < 20000u) {
         st.memBoundTicks   = 0u;
         st.bwDropStreak    = 0u;
         st.stableHighTicks = 0u;
@@ -2201,13 +2516,15 @@ inline void gpuBwDcvsStep(GpuBwDcvsState &st,
 
     // 2. Decoupled DDR/LLCC bus level selection (can exceed OPP's default baseBwIdx)
     uint32_t wantBw = (baseBwIdx <= maxBwIdx) ? baseBwIdx : maxBwIdx;
-    if (st.gxCapOpp != 0u || bwMbps >= 45000u || (bwMbps >= 25000u && waitPct >= 20u)) {
+    if ((pair.keepGx && !uiActive && busyPct >= 85u && bwMbps >= 32000u) ||
+        st.gxCapOpp != 0u || bwMbps >= 45000u || (bwMbps >= 25000u && waitPct >= 20u)) {
         wantBw = maxBwIdx; // 18.67 GB/s + ACV BIT(2)
     } else if (bwMbps >= 15000u) {
         const uint32_t midBw = (maxBwIdx >= 2u) ? (maxBwIdx - 2u) : maxBwIdx; // 14.40 GB/s
         if (wantBw < midBw) wantBw = midBw;
     }
 
+    if (pair.minBus > wantBw && pair.minBus <= maxBwIdx) wantBw = pair.minBus;
     if (wantBw >= st.curBwIdx) {
         st.curBwIdx    = wantBw;
         st.bwHoldTicks = 4u; // ~64 ms hold before stepping bus down

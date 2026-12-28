@@ -71,6 +71,7 @@
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
+#include <machine/cpu_number.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
@@ -80,6 +81,8 @@
 #include "Opd2515AgxHandleIndex.h"
 #include "Opd2515AgxNmFallback.h"
 #include "Opd2515AgxSurface.h"
+#include "Opd2515PowerProto.h"
+#include "Opd2515GpuLatency.h"
 
 #if defined(XNU_TARGET_OS_OSX)
 
@@ -259,6 +262,7 @@ enum : uint32_t {
 	kAGXParamsStatusPage = 32,      /* Query flag: the 'STAT' page (IOConnectMapMemory64, read-only) */
 	kAGXParamsManifestFlex = 64,    /* Query flag: method 21 */
 	kAGXParamsImportRwCoherent = 128, /* Query flag: a writable import of write-back pages is IO-coherent (NativeMetal abi.rs) */
+	kAGXParamsComputeResume = 1u << 17, /* WaitFence: zero-time compute handoff after retirement */
 	kAGXParamsSurfaceSync = 1u << 16, /* Query flag of this kernel: method 22, the CPU's lock of a bound surface waits */
 	kAGXParamsSurfaceLockWaits = 1u << 24, /* Query flag: IOSurfaceLock waits for the GPU's last write (Opd2515AgxSurface.h). A client
 	                                  that sees it need not finish its writes itself before it reports them scheduled */
@@ -380,7 +384,7 @@ struct AGXGpu {
 	void (*space_destroy)(uint32_t space);
 	int (*map)(uint32_t space, uint64_t va, const uint64_t * pa, uint32_t pages, bool read_only);
 	int (*unmap)(uint32_t space, uint64_t va, uint64_t size);
-	int (*submit)(uint32_t space, const uint64_t * ib, const uint32_t * dwords, uint32_t n, uint32_t * fence);
+	int (*submit)(uint32_t space, const uint64_t * ib, const uint32_t * dwords, uint32_t n, uint32_t * fence, uint64_t resumeNs, OpdGpuLat *lat);
 	bool (*done)(uint32_t fence);
 	int (*wait)(uint32_t fence, uint32_t ms);
 	uint64_t (*ticks)(void);
@@ -391,6 +395,9 @@ extern "C" {
 bool opd2515_gpu_agx_up(void);
 void opd2515_gpu_prepare_submit(void);
 void opd2515_gpu_frame_submitted(uint32_t fence);
+bool opd2515_gpu_pair_enabled(void);
+void opd2515_gpu_pair_resume(opd2515_power::GpuResumeStream *stream, uint32_t fence, bool blocked);
+void opd2515_gpu_pair_submit(opd2515_power::GpuWaitBurst *burst, bool drained, uint64_t edge);
 int opd2515_gpu_space_create(uint32_t * space);
 void opd2515_gpu_space_owner(uint32_t space, const char * name, int pid, bool compositor);
 void opd2515_gpu_space_destroy(uint32_t space);
@@ -398,9 +405,10 @@ int opd2515_gpu_agx_map(uint32_t id, uint64_t va, const uint64_t * pa, uint32_t 
 int opd2515_gpu_agx_map_cc(uint32_t id, uint64_t va, const uint64_t * pa, uint32_t pages, bool read_only, bool cached);
 uint32_t opd2515_gpu_agx_cc(void);
 int opd2515_gpu_unmap(uint32_t space, uint64_t gpuva, uint64_t size);
-int opd2515_gpu_agx_submit(uint32_t id, const uint64_t * ib, const uint32_t * dwords, uint32_t n, uint32_t * fence);
+int opd2515_gpu_agx_submit(uint32_t id, const uint64_t * ib, const uint32_t * dwords, uint32_t n, uint32_t * fence, uint64_t resumeNs, OpdGpuLat *lat);
 bool opd2515_gpu_agx_done(uint32_t fence);
 int opd2515_gpu_wait(uint32_t fence, uint32_t ms);
+int opd2515_gpu_wait_consumer(uint32_t fence, uint32_t ms, uint64_t edge);
 uint64_t opd2515_gpu_agx_ticks(void);
 void opd2515_gpu_agx_facts(uint32_t * chip, uint32_t * gmem_bytes, uint64_t * gmem_base, uint64_t * trap, uint64_t * va_start, uint64_t * va_size);
 unsigned int ml_phys_read_word(vm_offset_t paddr);
@@ -528,7 +536,7 @@ agx_soft_pa(uint32_t space, uint64_t va)
 }
 
 static int
-agx_soft_submit(uint32_t space, const uint64_t * ib, const uint32_t * dwords, uint32_t n, uint32_t * fence)
+agx_soft_submit(uint32_t space, const uint64_t * ib, const uint32_t * dwords, uint32_t n, uint32_t * fence, uint64_t, OpdGpuLat *)
 {
 	if (space >= 8 || !agx_soft[space].used) {
 		return -1;
@@ -1556,6 +1564,9 @@ class AGXDeviceUserClient : public IOUserClient
 	bool cleanable_;                /* an import whose lines need cleaning was mapped once */
 	uint64_t next_;                 /* the next handle */
 	uint32_t last_;                 /* this connection's last fence */
+	uint32_t previous_;             /* computation immediately before a synchronization tail */
+	opd2515_power::GpuWaitBurst burst_;
+	opd2515_power::GpuResumeStream resumes_;
 	uint32_t made_, imports_, submits_;     /* buffers made (of them imported), submissions: the line at its end */
 	uint64_t ibs_;
 	uint64_t look_;                 /* absolute time its submissions spent looking at its buffers' page attributes */
@@ -1580,7 +1591,7 @@ class AGXDeviceUserClient : public IOUserClient
 	 */
 	uint32_t kfp_, mSubs_, mEntries_, mBad_, mSkips_, mUntagged_, rMan_[5];
 	uint64_t mCleanKb_, rCleanKb_;
-	IOReturn manifest(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize);
+	IOReturn manifest(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize, OpdGpuLat *lat);
 	void scopedClean(const AGXSubmitView * s);
 	bool surfsync_;                 /* method 22 negotiated for this connection only */
 	uint32_t watching_, bound_;     /* named imports; of those, explicit bindings */
@@ -1611,7 +1622,7 @@ class AGXDeviceUserClient : public IOUserClient
 	uint32_t dw_[kAGXMaxBuffers];
 	AGXDeviceUserClient * link_;
 	IOReturn run(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize);
-	IOReturn live(uint32_t method, const void * in, void * out, const AGXSubmitView * view = NULL);
+	IOReturn live(uint32_t method, const void * in, void * out, const AGXSubmitView * view, OpdGpuLat *lat);
 	AGXBo * find(uint64_t handle);
 	AGXBo * slot(void);
 	void noted(const AGXBo * bo);
@@ -2556,8 +2567,20 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
 	if (live_) {
 		IOReturn r;
 
+		OpdGpuLat sample, *lat = NULL;
+		if ((method == mSubmit || method == mSubmitManifest || method == mSubmitManifestFlex) && gpu_ == &agx_a840) {
+			const uint32_t epoch = __atomic_load_n(&opdGpuLatEpoch, __ATOMIC_RELAXED);
+			if (epoch) {
+				lat = &sample;
+				lat->epoch = epoch;
+				lat->pid = (uint32_t)pid_;
+				lat->method = method;
+				lat->entry = opdLatNs();
+				lat->entry_ao = opd2515_gpu_agx_ticks();
+			}
+		}
 		if (method >= mSubmitManifest && method <= mSubmitManifestFlex && (kfp_ & 2) != 0) {
-			return manifest(method, in, inSize, out, outSize);      /* KFP: its own size rules */
+			return manifest(method, in, inSize, out, outSize, lat);      /* KFP: its own size rules */
 		}
 		if (method == mBindSurface && surfsync_) {
 			opd2515_surface::BindRequest b;
@@ -2577,7 +2600,7 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
 		    (agx_out[method] != 0 && out == NULL)) {
 			return kIOReturnBadArgument;
 		}
-		r = live(method, in, out);
+		r = live(method, in, out, NULL, lat);
 		if (r == kIOReturnSuccess) {
 			*outSize = agx_out[method];
 		}
@@ -2609,7 +2632,7 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
  * (a8fa18f .cpp:203-784) and as Turnip's darwin backend reads them (UniXNU 9248bdac patches/mesa/turnip-darwin-kmd.patch).
  */
 IOReturn
-AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AGXSubmitView * view)
+AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AGXSubmitView * view, OpdGpuLat *lat)
 {
 	IOReturn r = kIOReturnSuccess;
 	AGXBo * bo;
@@ -2620,6 +2643,8 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		AGXAbiParams p = { kAGXAbiVersion, 39, 36, kAGXParamsHostImport | (agx_owned_coherent() ? kAGXParamsOwnedCoherent : 0u),
 			           maxBytes() };
 
+		if (gpu_ == &agx_a840 && !agx_is_render_server(name_, sizeof(name_)))
+			p.flags |= kAGXParamsComputeResume;
 		/* KFP: what agx-kfp lets this connection use (NativeMetal turns each path on by its flag: lib.rs query_params) */
 		if ((kfp_ & 2) != 0) {
 			p.flags |= kAGXParamsSubmitManifest | kAGXParamsManifestSeed | kAGXParamsManifestFlex;
@@ -2880,34 +2905,52 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		const AGXAbiWaitFence * w = (const AGXAbiWaitFence *)in;
 		uint32_t f = (uint32_t)w->fence, ms;
 
+		if (opd2515_power::gpuResumeRecord(w->fence, w->timeout_ns)) {
+			// This advisory edge must not retire imports, sleep on a fence, or
+			// change the result of the application's already completed wait.
+			IOLockLock(lock_);
+			if (closed_ || stopped_) r = kIOReturnNotReady;
+			else if (gpu_ != &agx_a840 || agx_is_render_server(name_, sizeof(name_))) r = kIOReturnUnsupported;
+			else if ((last_ == f || previous_ == f) && gpu_->done(f)) opd2515_gpu_pair_resume(&resumes_, f, false);
+			IOLockUnlock(lock_);
+			return r;
+		}
 		if (w->fence == 0 || w->fence > 0xffffffffull) {
 			return kIOReturnBadArgument;
 		}
 		IOLockLock(lock_);
 		r = closed_ || stopped_ ? kIOReturnNotReady : last_ == 0 || (int32_t)(f - last_) > 0 ? kIOReturnBadArgument :
 		    kIOReturnSuccess;
+		const bool observe = r == kIOReturnSuccess && w->timeout_ns && (f == last_ || f == previous_) &&
+		    gpu_ == &agx_a840 && !agx_is_render_server(name_, sizeof(name_)) && opd2515_gpu_pair_enabled();
+		const uint64_t edge = observe ? resumes_.edge() : 0;
+		if (observe && f == last_ && !gpu_->done(f))
+			burst_.waiting |= opd2515_power::gpuPairDomain(cpu_number());
 		IOLockUnlock(lock_);
 		if (r != kIOReturnSuccess) {
 			return r;
 		}
-		if (!gpu_->done(f)) {
+		const bool pending = !gpu_->done(f);
+		if (pending) {
 			/* outside the lock (NativeAdrenoPublish.cpp:770-778); Turnip asks in slices of at most 100 ms (kmd patch :537-543) */
 			ms = w->timeout_ns == 0 ? 0 : w->timeout_ns >= 0xffffffffull * 1000000 ? 0xffffffffu :
 			    (uint32_t)((w->timeout_ns + 999999) / 1000000);
 			/* render1: how long the client stood here (icerender= rows) */
 			const uint64_t began = mach_absolute_time();
-			const int k = gpu_->wait(f, ms);
+			const int k = edge ? opd2515_gpu_wait_consumer(f, ms, edge) : gpu_->wait(f, ms);
 
 			noteWait(mach_absolute_time() - began);
 			if (k != 0) {
 				return gpu_->up() ? kIOReturnTimeout : kIOReturnNotReady;
 			}
 		}
-		if (impinval_) {
+		if (impinval_ || (pending && observe)) {
 			/* KINV: the fence is done: the writable imports' lines before the client reads them (A740 wait -> release) */
 			IOLockLock(lock_);
 			if (!closed_ && !stopped_) {
-				invRetire(false);
+				if (impinval_) invRetire(false);
+				if (pending && observe && (f == last_ || f == previous_))
+					opd2515_gpu_pair_resume(&resumes_, f, true);
 			}
 			IOLockUnlock(lock_);
 		}
@@ -2936,7 +2979,12 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 	uint32_t freedWatch = 0, surface = 0;
 	uint64_t named = 0;
 
+	if (lat) lat->locking = opdLatNs();
 	IOLockLock(lock_);
+	if (lat) {
+		lat->locked = opdLatNs();
+		lat->locked_ao = opd2515_gpu_agx_ticks();
+	}
 	if (closed_ || (stopped_ && method != mBoFree && method != mBoCpuUnmap)) {
 		IOLockUnlock(lock_);
 		return kIOReturnNotReady;
@@ -3335,6 +3383,8 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 				uint32_t ms = s->wait_timeout_ns == 0 ? 0 : s->wait_timeout_ns >= 0xffffffffull * 1000000 ? 0xffffffffu :
 				    (uint32_t)((s->wait_timeout_ns + 999999) / 1000000);
 
+				if (ms && wf == last_ && gpu_ == &agx_a840 && opd2515_gpu_pair_enabled())
+					burst_.waiting |= opd2515_power::gpuPairDomain(cpu_number());
 				IOLockUnlock(lock_);
 				{
 					const uint64_t began = mach_absolute_time();
@@ -3369,6 +3419,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			break;
 		}
 		{
+			if (lat) lat->checked = opdLatNs();
 			if (gpu_ == &agx_a840) opd2515_gpu_prepare_submit();
 			/* every owned buffer in the space write-combined again where a view took the attribute away (c0e3199
 			 * NativeAdrenoSubmit.cpp:127-131 over NativeAdrenoVm.cpp:374-381) */
@@ -3424,6 +3475,12 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 						}
 					}
 				}
+			}
+			if (lat) {
+				lat->attrs = opdLatNs();
+				lat->pages = (uint32_t)pages;
+				lat->accesses = s->acc_count;
+				lat->flags = (audit ? 1u : 0u) | (s->scoped ? 2u : 0u) | (s->wait_fence ? 4u : 0u);
 			}
 			if (audit) {
 				lastAudit_ = now0;
@@ -3502,13 +3559,25 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 				}
 			}
 		}
-		k = gpu_->submit(space_, ib_, dw_, s->buffer_count, &fence);
+		const bool observe = gpu_ == &agx_a840 && opd2515_gpu_pair_enabled() &&
+		    !agx_is_render_server(name_, sizeof(name_));
+		const bool drained = observe && last_ && gpu_->done(last_);
+		const uint64_t edge = observe ? resumes_.edge() : 0;
+		if (lat) {
+			lat->imports = opdLatNs();
+			if (drained) lat->flags |= 0x100u;
+			if (opd2515_power::gpuRecentEdge(lat->imports, resumes_.waitNs)) lat->flags |= 0x200u;
+			if (opd2515_power::gpuRecentEdge(lat->imports, resumes_.stampNs)) lat->flags |= 0x400u;
+		}
+		k = gpu_->submit(space_, ib_, dw_, s->buffer_count, &fence, edge, lat);
 		if (k != 0) {
 			/* -2: the ring stays full, Turnip waits for its oldest fence and tries again (kmd patch :1578-1608) */
 			/* -3: it hung the GPU three times in a row (Opd2515GpuJobs.h) */
 			r = k == -2 ? kIOReturnBusy : k == -3 ? kIOReturnNotPermitted : gpu_->up() ? kIOReturnIOError : kIOReturnNotReady;
 			break;
 		}
+		if (observe) opd2515_gpu_pair_submit(&burst_, drained, edge);
+		previous_ = last_;
 		last_ = fence;
 		if (gpu_ == &agx_a840 && agx_is_render_server(name_, sizeof(name_))) {
 			opd2515_gpu_frame_submitted(fence);
@@ -3630,7 +3699,7 @@ AGXDeviceUserClient::publishWrites(const AGXSubmitView &s, uint32_t fence)
  * goes without a manifest; served.
  */
 IOReturn
-AGXDeviceUserClient::manifest(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize)
+AGXDeviceUserClient::manifest(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize, OpdGpuLat *lat)
 {
 	AGXSubmitView v;
 	uint32_t flags;
@@ -3696,7 +3765,7 @@ AGXDeviceUserClient::manifest(uint32_t method, const void * in, uint32_t inSize,
 	v.tags = (flags & kAGXManifestCpuTags) != 0;
 	v.scoped = (flags & (kAGXManifestHas | kAGXManifestComplete)) == (kAGXManifestHas | kAGXManifestComplete) &&
 	    (flags >> 8 & 0xff) == 0;
-	r = live(mSubmit, in, out, &v);
+	r = live(mSubmit, in, out, &v, lat);
 	if (r == kIOReturnSuccess) {
 		*outSize = sizeof(AGXAbiU64);
 		if (!(refused_ & (1u << 30))) {

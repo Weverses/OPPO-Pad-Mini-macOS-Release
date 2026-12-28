@@ -3411,6 +3411,8 @@ sources = [
     KITS / 'Opd2515FrameGovernor.h',
     KITS / 'Opd2515FrameWatch.h',
     KITS / 'Opd2515GpuDemand.inc',
+    KITS / 'Opd2515GpuLatency.h',
+    KITS / 'Opd2515GpuWait.h',
     SURF_ABI_PATH,
 ]
 

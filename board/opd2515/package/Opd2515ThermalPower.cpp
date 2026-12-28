@@ -35,6 +35,8 @@
 
 using namespace opd2515_power;
 extern "C" int opd2515_buttons_is_screen_off(void);
+extern "C" uint32_t opd2515_gpu_pair_cpu_mask(bool eligible, uint32_t *quick, uint32_t *step);
+extern "C" uint32_t opd2515_gpu_pair_cpu_mhz(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
 
 typedef struct processor *processor_t;
@@ -535,6 +537,7 @@ static bool suspended() { return (opd2515_optional_epoch() & 1u) != 0u; }
 static bool gShellValid;
 static uint64_t gSampleStartMs, gShellUntilMs;
 static bool gClockUnknown[kScmiMaxDomains];
+static uint32_t gPairOverlay[kScmiMaxDomains];
 static BoardCooling gCooling[2];
 static MemoryDemand gMemory;
 static uint32_t gMemoryRaises;
@@ -1088,6 +1091,7 @@ static void govInitDomains() {
         }
         memset(&gGov.dom[d], 0, sizeof(gGov.dom[d]));
         gGov.dom[d].curIdx     = curIdx;
+        gPairOverlay[d] = 0;
         __atomic_store_n(&gTopSince[d], curIdx >= topS ? mach_absolute_time() : 0ull, __ATOMIC_RELEASE);
         gCooling[d] = {};
         gGov.dom[d].lastLimIdx = topS;
@@ -1154,6 +1158,55 @@ extern "C" void opd2515_gov_unpark(void) {
 
 static void govBusyCore(uint64_t, int, uint64_t *) {
     opd2515_gov_unpark();
+}
+
+// gTickLock serializes the fast channel with normal governor and sleep
+// transitions. Keep the short vote out of cpuGovStep's load history.
+static void govCommitCpu(uint32_t d, uint32_t prev, uint32_t next, uint32_t quick, uint32_t step = 0) {
+    auto &ds = gScmi.dom[d];
+    const uint32_t actual = gPairOverlay[d] ? gPairOverlay[d] : prev;
+    uint32_t target = next;
+    const bool raise = (quick & (1u << d)) != 0;
+    if (raise || gPairOverlay[d]) {
+        uint32_t cap = gGov.dom[d].lastLimIdx;
+        const auto user = __atomic_load_n(&gUserCpuCapKhz[d], __ATOMIC_ACQUIRE);
+        if (user) {
+            const auto idx = scmiLevelAtMostKhz(ds.levels, ds.numLevels, user);
+            if (idx < cap) cap = idx;
+        }
+        uint32_t mhz = opd2515_gpu_pair_cpu_mhz();
+        if ((step & (1u << d)) && mhz < kGpuStepMhz) mhz = kGpuStepMhz;
+        const auto floor = scmiLevelAtMostKhz(ds.levels, ds.numLevels, mhz * 1000u);
+        target = gpuFastCpuIdx(next, floor, cap, raise && opd2515_power_gpu_ready());
+    }
+    if (target != actual || gClockUnknown[d]) {
+        if (!scmiFastSet(d, target)) {
+            gClockUnknown[d] = true;
+            return;
+        }
+        gClockUnknown[d] = target < next;
+        __atomic_store_n(&gGov.curMhz[d], (ds.levels[target].khz + 500u) / 1000u, __ATOMIC_RELEASE);
+    }
+    gPairOverlay[d] = target > next ? target : 0u;
+}
+
+// The returning thread must not block behind a sensor read. On contention
+// the scheduled call can take the lock; no additional thermal ticks.
+extern "C" bool opd2515_gov_pair_now(bool worker) {
+    if (!gTickLock) return true;
+    if (worker) IOLockLock(gTickLock);
+    else if (!IOLockTryLock(gTickLock)) return false;
+    if (!suspended() && gGov.running && gGov.freqGovOn && !opd2515_lpm_is_sleeping()) {
+        uint32_t quick = 0, step = 0;
+        (void)opd2515_gpu_pair_cpu_mask(!opd2515_buttons_is_sleep_paced() && opd2515_power_gpu_ready(), &quick, &step);
+        for (uint32_t d = 0; d < 2; ++d) {
+            if (gClockUnknown[d] || (!gPairOverlay[d] && !(quick & (1u << d)))) continue;
+            const auto base = gGov.dom[d].curIdx;
+            govCommitCpu(d, base, base, quick, step);
+        }
+    }
+    IOLockUnlock(gTickLock);
+    return true;
 }
 
 // From the battery driver's own loop: it needs neither the governor nor its thread.
@@ -1377,6 +1430,8 @@ static void govTickOnce(int32_t &pendingPressure) {
                               agoMs > 0xffffffffULL ? 0xffffffffu : static_cast<uint32_t>(agoMs), off ? 1 : 0);
     }
 
+    uint32_t quickMask = 0;
+    const uint32_t pairMask = opd2515_gpu_pair_cpu_mask(freqOn && safe && !off && !pacedOff && !p, &quickMask, nullptr);
     if (freqOn) {
         const bool swapMaskOn      = (__atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE) != 0u);
         const bool maskedSwap = fastSwapActive && swapMaskOn;
@@ -1400,7 +1455,7 @@ static void govTickOnce(int32_t &pendingPressure) {
             nanoseconds_to_absolutetime(static_cast<uint64_t>(awakeMs) * NSEC_PER_MSEC, &hold);
             opd2515_psci_idle_set_ui_until(nowAbs + hold);
         }
-        const uint32_t leastMhz = cpuLeastMhz();
+        const uint32_t baseLeast = cpuLeastMhz();
         const bool ownHold = gPowerMode == kPowerStock && (gTuneHoldMhz | gTuneHoldMs) != 0u;   // whoever chose how long and how fast has chosen the all-core limit too
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             uint32_t effShellCap = shellCapIdx[d];
@@ -1447,18 +1502,14 @@ static void govTickOnce(int32_t &pendingPressure) {
                 if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
                 if (next < f) gGov.dom[d].curIdx = next = f;
             }
+            const uint32_t leastMhz = (pairMask & (1u << d)) && kPairCpuMhz > baseLeast ? kPairCpuMhz : baseLeast;
             if (leastMhz != 0u && !off && p < 2u && !lowest) {
                 uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, leastMhz * 1000u);
                 if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
                 if (next < f) gGov.dom[d].curIdx = next = f;
             }
             if (optional && next > prev && (!valid || !opd2515_power_gpu_ready())) gGov.dom[d].curIdx = next = prev;
-            if (next != prev || gClockUnknown[d]) {
-                if (scmiFastSet(d, next)) {
-                    gClockUnknown[d] = false;
-                    __atomic_store_n(&gGov.curMhz[d], (gScmi.dom[d].levels[next].khz + 500u) / 1000u, __ATOMIC_RELEASE);
-                }
-            }
+            govCommitCpu(d, prev, next, valid && !lowest ? quickMask : 0u);
         }
     }
 
@@ -1934,6 +1985,7 @@ extern "C" void opd2515_optional_sleep_end(void) {
             for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
                 const auto &dom = gScmi.dom[d];
                 uint32_t idx = 0;
+                gPairOverlay[d] = 0;
                 gClockUnknown[d] = true;
                 for (uint32_t i = 0; i < dom.numLevels; ++i) {
                     if (dom.levels[i].level != dom.curLevel) continue;

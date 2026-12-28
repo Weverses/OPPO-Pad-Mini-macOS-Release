@@ -78,3 +78,5 @@
 0096-opd2515-debug-footprint-sysctls.patch
 0097-opd2515-contiguous-allocation-failure.patch
 0098-opd2515-zero-fill-around.patch
+0099-opd2515-gpu-wait-idle.patch
+0100-opd2515-gpu-run-cookie.patch

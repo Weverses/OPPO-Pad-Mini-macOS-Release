@@ -8,6 +8,7 @@
 
 #include "../board/opd2515/package/Opd2515PowerProto.h"
 #include "../board/opd2515/package/Opd2515ChargeGuard.h"
+#include "../board/opd2515/package/Opd2515GpuWait.h"
 
 using namespace opd2515_power;
 
@@ -2206,6 +2207,300 @@ static void testDisplayDeadline() {
     assert(deadlineOpp(0, 0, 5, 12, 0, false, false) == 5);
 }
 
+static void testGpuPair() {
+    constexpr uint64_t ms = 1000000ULL;
+    GpuWaitBurst a{}, b{};
+    // Cross-client traffic, deep queues and an isolated 144 Hz producer are not handoffs.
+    for (uint64_t i=1; i<=32; ++i) {
+        a.waiting = b.waiting = true;
+        assert(!gpuWaitSubmit(a, i*ms, false, 50));
+        assert(!gpuWaitSubmit(b, i*7*ms, true, 50));
+    }
+    a = {};
+    for (uint64_t i=1; i<=4; ++i) {
+        a.waiting = i >= 3;
+        assert(gpuWaitSubmit(a, i*ms, true, 50) == (i == 4));
+    }
+    assert(!gpuWaitSubmit(a, 13*ms, true, 50));  // window closed
+    for (uint64_t i=14; i<=20; ++i)
+        assert(gpuWaitSubmit(a, i*ms, true, 50) == (i == 20));  // status page fast path
+
+    assert(!gpuWaitSubmit(a, 21*ms, true, 95));  // saturated: no renewal
+    assert(gpuWaitSubmit(a, 22*ms, true, 94));
+
+    assert(gpuPairDomain(0)==1 && gpuPairDomain(5)==1 && gpuPairDomain(6)==2 && gpuPairDomain(7)==2);
+    assert(!gpuPairDomain(8));
+    GpuWaitBurst mixed{};
+    for (uint64_t i=1; i<=4; ++i) {
+        mixed.waiting = gpuPairDomain(i == 3 ? 6 : 5);
+        assert(gpuWaitSubmit(mixed, i*ms, true, 50) == (i == 4));
+    }
+    assert(mixed.domains == 3u);
+    assert(!gpuWaitSubmit(mixed, 13*ms, true, 50) && !mixed.domains);
+
+    auto plan = [](uint64_t now, uint64_t stamp) {
+        return gpuPairPlan(now, stamp, 0, kPairDefault, true, false, false, 0, 8000, 20);
+    };
+    auto p = plan(67*ms,20*ms);
+    assert(p.keepGx && p.ramp && p.cpuMask == 1 && p.gpuMhz == 714 && p.minBus == 5);
+    for (auto q : {plan(68*ms,20*ms), plan(0,20*ms), plan(20*ms,0)}) {
+        assert(q.keepGx && !q.cpuMask && !q.gpuMhz && !q.minBus);
+    }
+    for (unsigned i=0; i<5; ++i) {
+        auto q = gpuPairPlan(30*ms,20*ms,0,i ? kPairDefault : 0u,i!=1,i==2,i==3,i==4,35000,40);
+        assert(!q.keepGx && !q.cpuMask && !q.gpuMhz && !q.minBus && !q.ramp);
+    }
+    assert(!gpuPairPlan(30*ms,20*ms,0,kPairDefault,true,false,false,0,7999,20).minBus);
+    assert(!gpuPairPlan(30*ms,20*ms,0,kPairDefault,true,false,false,0,8000,19).minBus);
+    uint32_t flags = kPairDefault;
+    auto current = [&]() { return gpuPairPlan(70*ms,20*ms,30*ms,flags,true,false,false,0,8000,20); };
+    assert(current().cpuMask == 2u && current().untilNs == 78*ms);
+    assert(gpuPairOptions("cpu both",flags) && current().cpuMask == 3u);
+    assert(gpuPairOptions("cpu local",flags) && current().cpuMask == 2u);
+    assert(gpuPairOptions("cpu off",flags) && !current().cpuMask && current().gpuMhz==714);
+    assert(gpuPairOptions("gpu off",flags) && !current().gpuMhz && current().minBus==5);
+    assert(gpuPairOptions("bus off",flags) && !current().minBus && current().keepGx);
+    assert(gpuPairOptions("uncap off",flags) && !current().keepGx && current().ramp);
+    assert(gpuPairOptions("ramp off",flags) && !current().ramp);
+    assert(gpuPairOptions("ramp on",flags) && current().ramp);
+    assert(gpuPairOptions("off",flags) && !flags && !current().keepGx);
+    assert(!gpuPairOptions("cpu both",flags) && !flags);
+    assert(gpuPairOptions("on",flags) && flags==kPairDefault);
+    assert(!gpuPairOptions("gpu onx",flags) && flags==kPairDefault);
+
+    assert(gpuResumeRecord((1ULL << 63) | 7, 0));
+    for (const auto f : {0ULL, 7ULL, 1ULL<<63, (1ULL<<63)|(1ULL<<32)|7})
+        assert(!gpuResumeRecord(f, 0));
+    assert(!gpuResumeRecord(kGpuResumeBit | 7, 1));
+    GpuResumeStream stream{};
+    assert(gpuPairOptions("launch off",flags)); // compare with the old two-edge policy
+    assert(!stream.note(1, ms));
+    assert(!stream.note(1, 55*ms)); // duplicate must not renew
+    assert(!stream.note(2, 61*ms));
+    assert(stream.note(3, 120*ms));
+    auto resume = [&](uint64_t now) {
+        return gpuPairPlan(now,0,0,flags,true,false,false,0,40000,80,0,120*ms);
+    };
+    auto after = resume(151*ms);
+    assert(after.cpuMask == 2 && after.resumeUntilNs == 152*ms && !after.gpuMhz && !after.minBus);
+    assert(!resume(152*ms).cpuMask && !resume(119*ms).cpuMask);
+    assert(gpuPairOptions("hint off",flags) && !resume(151*ms).cpuMask && current().cpuMask == 2);
+    assert(gpuPairOptions("hint on",flags) && gpuPairOptions("cpu both",flags) && resume(151*ms).cpuMask == 3);
+    assert(gpuPairOptions("cpu off",flags) && !resume(151*ms).cpuMask);
+    for (unsigned i=0; i<4; ++i) {
+        auto h = gpuPairPlan(130*ms,0,0,kPairDefault,i!=0,i==1,i==2,i==3,0,0,120*ms,0);
+        assert(!h.cpuMask && !h.resumeUntilNs);
+    }
+    GpuPairTime held{};
+    held.sample(10*ms, 0);
+    held.sample(20*ms, 68*ms);
+    held.sample(32*ms, 80*ms);
+    assert(held.ms()==12);
+    held.sample(500*ms, 0);  // no credit for parked time after expiry
+    assert(held.ms()==60);
+    held.sample(600*ms, 648*ms);
+    held.sample(612*ms, 0);  // safety gate revoked
+    held.sample(700*ms, 0);
+    assert(held.ms()==72);
+
+    uint32_t cap=0, bw=0, ab=0;
+    GpuBwDcvsState st{};
+    for (int i=0; i<6; ++i)
+        gpuBwDcvsStep(st,3,10,17,100,35000,5,33100,false,false,true,10,cap,bw,ab);
+    assert(cap == 10 && bw == 10);   // old limiter
+    for (int i=0; i<150; ++i) {
+        gpuBwDcvsStep(st,3,10,17,100,35000,5,33100,false,false,true,10,cap,bw,ab,plan(99*ms,0));
+        assert(cap == 17 && st.gxCapOpp == 0 && bw == 10 && ab == 33100);
+    }
+    st.init();
+    gpuBwDcvsStep(st,3,10,17,45,8000,20,7600,false,false,true,10,cap,bw,ab,p);
+    assert(bw == 5);
+    for (int i=0; i<5; ++i)
+        gpuBwDcvsStep(st,3,10,17,10,100,0,100,false,false,true,10,cap,bw,ab,plan(99*ms,0));
+    assert(bw == 3);
+    gpuBwDcvsStep(st,3,10,17,45,8000,20,7600,false,true,true,10,cap,bw,ab,p);
+    assert(!bw && !ab);
+    gpuBwDcvsStep(st,3,10,17,45,8000,20,7600,false,false,false,10,cap,bw,ab,p);
+    assert(bw == 3 && !ab);
+    const uint32_t mhz[] = {0,195,301,403,500,589,646,714,732,795,826,891,925,975,1025,1075,1150,1225};
+    GpuDcvsState d{};
+    d.init(1);
+    auto step = [&](uint32_t limit) {
+        return gpuDcvsStep(mhz,d,ms,16*ms,true,false,500,false,0,16,85,860,810,nullptr,limit,p.gpuMhz);
+    };
+    assert(step(17)==7 && step(4)==4);
+    d.thermalCapOpp=2;
+    assert(step(17)==2);
+    d.init(1);
+    for (uint32_t expected : {2u,3u,5u,17u})
+        assert(gpuDcvsStep(mhz,d,16*ms,16*ms,true,false,500,false,0,16,85)==expected);
+    assert(!gpuPairRamp(false,100,16,1225) && !gpuPairRamp(true,84,0,1225));
+    assert(gpuPairRamp(true,85,0,1225)==714 && gpuPairRamp(true,94,16,1225)==714);
+    d.init(1);
+    for (uint32_t expected : {7u,17u}) {
+        const auto floor = gpuPairRamp(true,100,d.fullRunMs,1225);
+        assert(gpuDcvsStep(mhz,d,16*ms,16*ms,false,false,500,false,0,16,85,860,810,nullptr,17,floor)==expected);
+    }
+    assert(gpuDcvsStep(mhz,d,16*ms,16*ms,false,false,500,false,0,16,85,860,810,nullptr,4,1225)==4);
+    // An interactive queue can miss both detectors for ever. Even two
+    // 1 ms jobs per 16 ms sample cannot promote the idle 195 MHz vote.
+    d.init(1);
+    GpuWaitBurst spaced{};
+    for (uint64_t i=1; i<=100; ++i) {
+        spaced.waiting = 1;
+        assert(!gpuWaitSubmit(spaced,i*10*ms,true,13));
+        assert(gpuDcvsStep(mhz,d,2*ms,16*ms,true,false,500,false,0,i*16,85)==1);
+    }
+    flags = kPairDefault;
+    auto launch = [&](uint64_t when, bool program, uint64_t resume, bool cold, uint32_t words) {
+        auto q = gpuPairPlan(when,0,0,flags,true,false,false,0,0,0);
+        return gpuLaunchMhz(q,program,when,resume,cold,words,0);
+    };
+    assert(gpuPairOptions("launch off",flags) && !launch(20*ms,true,ms,true,512));
+    assert(gpuPairOptions("launch on",flags));
+    assert(!launch(20*ms,false,ms,true,512)); // not even a cold compositor
+    assert(!launch(20*ms,true,0,false,512));  // no 60 Hz render-only stream
+    assert(!launch(20*ms,true,0,true,127));
+    assert(launch(20*ms,true,0,true,128)==1225);
+    assert(gpuLaunchMhz(current(),true,20*ms,0,true,1,925)==925);
+    assert(!gpuLaunchMhz(current(),true,20*ms,0,false,1,925));
+    for (uint32_t gap : {1u,5u,10u,19u})
+        assert(launch((1+gap)*ms,true,ms,false,32)==1225);
+    assert(!launch(21*ms,true,ms,false,32) && !launch(ms,true,2*ms,false,32));
+    // A compute CB followed by a synchronization-only tail, before its
+    // predecessor retires. The application may wait on either fence.
+    GpuResumeStream client{}, unrelated{};
+    assert(client.noteWait(10,ms));
+    assert(!client.noteWait(10,2*ms) && client.edge()==ms && !unrelated.edge());
+    assert(client.note(10,3*ms,true)); // an explicit consumer can supersede the worker
+    assert(!client.note(10,4*ms,true));
+    assert(!client.noteWait(10,5*ms));
+    assert(client.edge()==3*ms);
+    assert(launch(14*ms,true,client.edge(),false,16)==1225);
+    assert(launch(14*ms+1,true,client.edge(),false,2)==1225); // no drain required
+    assert(!launch(23*ms,true,client.edge(),false,16));
+    auto quick = gpuPairPlan(4*ms,0,0,flags,true,false,false,0,0,0,0,3*ms);
+    assert(quick.quickMask==2 && !quick.cpuMask && quick.resumeUntilNs==7*ms);
+    assert(!gpuPairPlan(7*ms,0,0,flags,true,false,false,0,0,0,0,3*ms).quickMask);
+    assert(!gpuPairPlan(4*ms,0,0,flags,true,true,false,0,0,0,0,3*ms).quickMask);
+    assert(gpuFastCpuIdx(1,6,5,true)==5 && gpuFastCpuIdx(1,6,5,false)==1);
+    assert(gpuFastCpuIdx(8,6,10,true)==8 && gpuFastCpuIdx(8,6,3,true)==3);
+    assert(gpuTailLeft(3*ms,ms,2*ms)==2*ms && gpuTailLeft(5*ms,ms,2*ms)==ms);
+    assert(!gpuTailLeft(6*ms,ms,2*ms));
+    assert(gpuPairOptions("hint off",flags) && !launch(20*ms,true,ms,false,32));
+    assert(gpuPairOptions("hint on",flags) && gpuPairOptions("chain on",flags));
+    assert(current().gpuMhz==1225 && !gpuPairPlan(78*ms,20*ms,30*ms,flags,true,false,false,0,0,0).gpuMhz);
+    for (unsigned i=0; i<4; ++i) {
+        const auto q = gpuPairPlan(20*ms,ms,0,flags,i!=0,i==1,i==2,i==3,0,0);
+        assert(!q.gpuMhz && !gpuLaunchMhz(q,true,20*ms,ms,true,512,1225));
+    }
+    assert(gpuPairOptions("gpu off",flags) && !launch(20*ms,true,ms,true,512) && !current().gpuMhz);
+    assert(gpuPairOptions("on",flags) && flags==kPairDefault);
+    GpuLaunchPulse pulse{};
+    assert((flags & kPairLaunch) && !(flags & kPairChain));
+    assert(!client.note(9,6*ms,true) && !client.noteWait(9,6*ms));
+    GpuResumeStream wrap{};
+    assert(wrap.note(0xffffffffu,ms,true) && wrap.note(1,2*ms,true));
+    pulse.arm(100*ms,0xffffffffu);
+    assert(pulse.hold(101*ms,0xfffffffeu) && !pulse.hold(101*ms,0u));
+    pulse.arm(102*ms,0u);
+    assert(pulse.hold(103*ms,0xffffffffu) && !pulse.hold(104*ms,0u));
+    assert(!pulse.hold(134*ms,0xffffffffu)); // stuck fence, no renewal
+    // Release does not need a change in nextOpp: baseline still at one.
+    assert(gpuLaunchStep(1,17,12,true,0)==12 && gpuLaunchStep(1,17,12,false,0)==1);
+    assert(gpuLaunchStep(12,7,17,true,0)==12);
+    assert(gpuLaunchStep(7,7,17,false,17)==17 && gpuLaunchStep(7,17,17,false,0)==7);
+    assert(gpuLaunchStep(7,7,10,false,17)==10); // chain cannot bypass a lower ceiling
+    printf("PASS: pre-kick, spaced jobs, chain, cap, expiry, wrap and compositor exclusion\n");
+    printf("PASS: GPU pair bursts, expiry, saturation, bus votes, thermal/user caps and ramp\n");
+}
+
+static void testGxHold() {
+    assert(kGpuHoldDefaultUs == 0 && kGpuStepDefault == 0);
+    GpuPairDeadline timer{};
+    assert(timer.advance(4000) && timer.advance(1500));
+    assert(!timer.advance(4000) && timer.due == 1500);
+    assert(timer.advance(1) && !timer.advance(1500) && timer.due == 1);
+    timer.fired();
+    assert(timer.advance(4000));
+    uint32_t us = 0;
+    uint64_t tune = 0;
+    assert(gpuCpuTune("1700 4000",tune) && tune==kGpuCpuDefault);
+    assert(gpuCpuTune("2800 12000",tune) && (tune>>32)==12000 && uint32_t(tune)==2800);
+    for (const auto *bad : {"1700", "1700 0", "1700 4000!", "1700 20001", "2801 100", "384  500"})
+        assert(!gpuCpuTune(bad,tune));
+    constexpr uint64_t ms=1000000;
+    const auto start=gpuCpuSlice(ms,ms,4*ms,true);
+    assert(!start.step && start.delayNs==1500000);
+    assert(!gpuCpuSlice(2499999,ms,4*ms,true).step);
+    assert(gpuCpuSlice(2500000,ms,4*ms,true).step);
+    assert(!gpuCpuSlice(2500000,ms,4*ms,false).step); // worker blocked, unrelated thread now running
+    assert(gpuCpuSlice(12*ms,ms,4*ms,true).step); // 11 ms uninterrupted
+    assert(!gpuCpuSlice(13*ms,ms,4*ms,true).delayNs); // no renewal beyond a governor period
+    assert(!gpuCpuSlice(5*ms,ms,4*ms,false).delayNs);
+    assert(gpuCpuSlice(5*ms,ms,8*ms,false).delayNs==4*ms);
+    assert(!gpuCpuSlice(4*ms,ms,ms,true).step);
+    assert(!gpuCpuSlice(ms,0,4*ms,true).delayNs && !gpuCpuSlice(ms,ms*2,4*ms,true).delayNs);
+    assert(gpuPairNumber("1200",2000,us) && us==1200);
+    for (const auto *bad : {"", "-1", "2001", "42949672960", "10us", "100 "})
+        assert(!gpuPairNumber(bad,2000,us));
+    assert(gpuHoldEligible(1200,1500000,1000000,true,true)); // 0.5 ms return
+    assert(!gpuHoldEligible(1200,10000000,1000000,true,true)); // 100 Hz
+    assert(!gpuHoldEligible(1200,1500000,1000000,false,true));
+    assert(!gpuHoldEligible(1200,1500000,1000000,true,false));
+    assert(!gpuHoldEligible(0,1500000,1000000,true,true));
+    GpuGxHold q{};
+    q.arm(71,100);
+    assert(!q.retire(70,210) && q.pending());
+    const auto beforeIrq = q.stamp();
+    assert(q.retire(71,500) && !q.retire(71,550));
+    assert(beforeIrq == 1 && q.stamp() != beforeIrq && q.left(500,1200) == 1200);
+    assert(q.left(1600,1200)==100 && !q.left(1700,1200));
+    q.arm(72,1200);
+    assert(q.heldUs==700 && !q.retire(71,1201) && q.pending());
+    assert(q.retire(73,1350));
+    q.stop(2550);
+    assert(!q.active() && q.heldUs==1900 && q.count==2);
+    q.arm(0xffffffffu,0xffffff00u);
+    assert(q.retire(0,0xffffff80u) && q.left(128,1200)==944);
+    q.stop(128);
+    assert(!q.active() && !q.retire(1,132));
+    // At the 32-bit microsecond wrap, 0 and 1 are reserved by the watch.
+    q.arm(10,0xfffffff0u);
+    assert(q.retire(10,0) && q.left(0,1200)==1200);
+    assert(q.left(1,1200)>0 && q.left(1202,1200)==0);
+    printf("PASS: GX hold gating, coalesced fences, renewal, deadlines and wrap\n");
+}
+
+static void testGpuWait() {
+    uint32_t refs[8] = {};
+    const uint32_t m = gpuWaitMask(6,0);
+    assert(m==65 && gpuWaitMask(3,3)==8 && gpuWaitMask(4,8)==16);
+    gpuWaitRefs(refs,m,true);
+    gpuWaitRefs(refs,3,true);
+    gpuWaitRefs(refs,m,false);
+    assert(refs[0]==1 && refs[1]==1 && !refs[6]);
+    gpuWaitRefs(refs,3,false);
+    for (auto n : refs) assert(!n);
+    GpuWakeSlot q{};
+    q.arm(1,11);
+    q.irq(1,11,100,105,{0,384,2,4});
+    q.irq(1,11,110,115,{1,384,1,3}); // keep the first IRQ
+    q.wake(1,11,50,130,6,{7,1651,0,9},m);
+    q.marker(1,11,215);
+    GpuWakeData d{};
+    assert(q.get(1,11,d) && d.irq==100 && d.pub==105 && d.wake==130 && d.marker==215);
+    assert(d.in.cpu==0 && d.out.cpu==7 && d.waitCpu==6 && d.mask==m);
+    q.arm(2,1035);
+    q.irq(1,11,300,305,{});
+    assert(!q.get(1,11,d) && q.get(2,1035,d) && !d.irq && !d.wake);
+    q.arm(3,1035);
+    q.marker(2,1035,333);
+    assert(q.get(3,1035,d) && !d.marker);
+    assert(q.mismatches() == 3 && !q.contention());
+    printf("PASS: overlapping GPU idle constraints, wake stamps and slot reuse\n");
+}
+
 static void testGpuWork() {
     GpuWork w{};
     w.sample(100000000, 98765, 500);
@@ -2228,6 +2523,9 @@ int main() {
     testOpd2Policies();
     testFrameWatch();
     testGpuWork();
+    testGpuPair();
+    testGxHold();
+    testGpuWait();
     testDisplayDeadline();
     battery_test::testPoll();
     battery_test::testPlug();
