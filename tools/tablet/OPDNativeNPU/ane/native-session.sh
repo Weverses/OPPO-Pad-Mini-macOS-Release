@@ -13,7 +13,7 @@ mode=${1:-measure}
 [[ $EUID == 0 ]] || blocked "administrator required on the tablet"
 info=$(sysctl -n kern.opd2515.build_info) || blocked "OPD2515 only"
 id=$(cat build-id)
-[[ $id =~ ^[0-9a-f]+-[0-9a-f]+$ && " $info " == *" model=OPD2515 "* &&
+ane_build_id_valid "$id" && [[ " $info " == *" model=OPD2515 "* &&
     " $info " == *" boot=ramdisk "* && " $info " == *" build_id=$id "* ]] ||
     blocked "expected OPD2515 RAM build $id"
 [[ $(sw_vers -buildVersion) == 26C5035r ]] || blocked "untested OS build"

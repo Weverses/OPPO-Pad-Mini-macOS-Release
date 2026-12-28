@@ -1,5 +1,10 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
+# Kernel build IDs are <commit>-clean or <commit>-<local changes>.
+ane_build_id_valid() {
+    [[ $1 =~ ^[0-9a-f]+-(clean|[0-9a-f]+)$ ]]
+}
+
 # Selection uses live registration, not PID or a string from csrutil.
 ane_profile() {
     case "$1:$2" in

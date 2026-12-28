@@ -1561,7 +1561,9 @@ def gate_c_host_unit_test(
 
     for py_label, test_rel, watched_rels in (
         ("test_cdsp_memory", "tests/test_cdsp_memory.py", ["board/opd2515/board.toml", "scripts/npu_payload.py", "scripts/pack_bootimg.py"]),
-        ("test_npu_package", "tests/test_npu_package.py", ["scripts/build_native_npu.py", "scripts/device_lease.py"]),
+        ("test_npu_package", "tests/test_npu_package.py", [
+            "scripts/build_native_npu.py", "scripts/device_lease.py", "tools/tablet/OPDNativeNPU/ane/service-profile.sh",
+        ]),
         ("test_nativemetal", "tests/test_nativemetal.py", [
             "scripts/nativemetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
             "scripts/prepare_runtime_inputs.py", "scripts/prepare_esp_upgrade.py", "scripts/build_and_audit.sh",

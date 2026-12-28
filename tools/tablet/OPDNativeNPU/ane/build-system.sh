@@ -7,8 +7,10 @@ image=${1:?usage: build-system.sh PATH/TO/opd2515-ane.img}
 [[ -s "$image" && -s "$image.meta.json" ]] || { echo "Need RAM image and metadata" >&2; exit 1; }
 out="$(cd "$(dirname "$image")" && pwd)/kit"
 mkdir -p "$out"
+source "$src/service-profile.sh"
 id=$(plutil -extract build_id raw "$image.meta.json")
-[[ $id =~ ^[0-9a-f]+-[0-9a-f]+$ && $(plutil -extract expected_boot raw "$image.meta.json") == ramdisk ]]
+ane_build_id_valid "$id" && [[ $(plutil -extract expected_boot raw "$image.meta.json") == ramdisk ]] ||
+    { echo "Expected an OPD2515 RAM build ID" >&2; exit 1; }
 export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 for part in aned count io-check cards device-check; do bash "$src/build-$part.sh" "$out"; done
 bash "$src/build-live-text.sh" "$out" --probe-only

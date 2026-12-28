@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """ELF32 gABI program-header vectors (EM_HEXAGON=164, PT_LOAD=1, PF_X=1)."""
 import struct
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -15,6 +16,15 @@ class NativeNpuPackageTest(unittest.TestCase):
         struct.pack_into("<16sHHIIIIIHHH", self.elf, 0, b"\x7fELF\1\1\1", 3, 164, 1,
                          0, 52, 0, 0, 52, 32, 1)
         struct.pack_into("<8I", self.elf, 52, 1, 0, 0, 0, 128, 128, 5, 4096)
+
+    def test_ane_build_ids(self):
+        profile = Path(__file__).resolve().parents[1] / "tools/tablet/OPDNativeNPU/ane/service-profile.sh"
+        for value, valid in [("55fb0749-clean", True), ("0e1617b5-6f2bf6cc", True),
+                             ("unknown", False), ("55fb0749-dirty", False), ("55fb0749-clean extra", False)]:
+            with self.subTest(value=value):
+                result = subprocess.run(["bash", "-c", 'source "$1" && ane_build_id_valid "$2"',
+                                         "check", str(profile), value])
+                self.assertEqual(result.returncode, 0 if valid else 1)
 
     def test_shell_and_module(self):
         check_elf(self.elf, shell=False)
