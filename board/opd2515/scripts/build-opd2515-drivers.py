@@ -2667,7 +2667,7 @@ run_parallel([
            BOARD_OUT / 'Opd2515NpuService.o', npu_svc_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515AneService.cpp',
-           BOARD_OUT / 'Opd2515AneService.o', ane_svc_late]),
+           BOARD_OUT / 'Opd2515AneService.o', BOARD_OUT / 'Opd2515AneService.noinit.o']),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515Smc.cpp',
            BOARD_OUT / 'Opd2515Smc.o', smc_late]),
@@ -2678,6 +2678,15 @@ run_parallel([
            '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
            BOARD_OUT / 'iris_VtParavirt.o', vt_paravirt_late]),
 ])
+
+# 26C5035r: keep the DEVELOPMENT assertions. The six ANE classes add
+# 15,720 bytes of vtables. Use the spare space in the kernel's last
+# read-only page, separate from its single constructor pointer. Let ld
+# preserve the arm64e relocations; never move these tables into writable data.
+run(['xcrun', 'ld', '-r', '-arch', ARCH, '-platform_version', 'ios', IOS_VERSION, IOS_VERSION,
+     '-rename_section', '__DATA', '__const', '__LASTDATA_CONST', '__const',
+     BOARD_OUT / 'Opd2515AneService.noinit.o', '-o', ane_svc_late])
+check_object(ane_svc_late.read_bytes(), ane_svc_late.name)
 
 # 4c3. One set of IOSurface.kext thunks for metadata and method 22.
 def build_surface_bindings():
@@ -2882,7 +2891,10 @@ if gpu_fw_pins.is_file():
             gpu_fw_pinned[fname] = {'bytes': len(blob), 'sha256': got_sha}
             total_fw_bytes += len(blob)
             fw_c_lines.append(f'/* {fname}: {len(blob)} bytes */')
-            fw_c_lines.append('__attribute__((section("__DATA_CONST,__const"), used, visibility("hidden")))')
+            # The 12,088-byte ZAP image has no pointer fixups. It fits the remaining
+            # read-only __TEXT space, freeing a DATA_CONST page for GPU/NPU code.
+            segment = '__TEXT' if fname == 'gen80900_zap.mbn' else '__DATA_CONST'
+            fw_c_lines.append(f'__attribute__((section("{segment},__const"), used, visibility("hidden")))')
             fw_c_lines.append(f'const uint8_t {sym}_image[] = {{')
             for off in range(0, len(blob), 16):
                 fw_c_lines.append('    ' + ', '.join(f'0x{b:02x}' for b in blob[off:off + 16]) + ',')
