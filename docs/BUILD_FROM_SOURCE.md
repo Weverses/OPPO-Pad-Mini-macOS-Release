@@ -223,9 +223,9 @@ bash scripts/build_and_audit.sh           # 照常打包，之后的镜像两个
 
 #### NativeMetal 和 Hexagon 的可选 RAM 镜像
 
-驱动固定在 `e7742ea`（leap11、Core Image 运行时编译修复和 MPS 卸载）。2026-12-28 的实况文本测试使用了 `c708ef0` 上应用相同驱动源码修改的本地签名包，非发布二进制。
+驱动固定在 `e7742ea`（leap11、Core Image 运行时编译修复和 MPS 卸载）。[主线移植验证](CDSP_NPU.md#主线移植验证2026-12-28)使用该固定提交重编的插件。早先「预览」「照片」选字验收使用的是 `c708ef0` 上应用相同驱动修改的本地签名包。
 
-[Geekbench 7.1.2 测试记录](https://github.com/Weverses/NativeMetal-A829/blob/e7742eadb36e5265527a0b6e1645ee2b67c8d452/A829.md#opd2515-ram-test-on-27-december-2026)：驱动 `990be57`、实验内核 `2833fb64-d69b9127` 冷启动后，纯 GPU 为 **22,749**，启用 Hexagon 卸载为 **23,950**。这两次跑分和下文链接中的实况文本结果都来自移植前的 RAM 镜像；本次基于 `55fb074` 的主线组合尚未在真机复测。
+[Geekbench 7.1.2 测试记录](https://github.com/Weverses/NativeMetal-A829/blob/e7742eadb36e5265527a0b6e1645ee2b67c8d452/A829.md#opd2515-ram-test-on-27-december-2026)：驱动 `990be57`、实验内核 `2833fb64-d69b9127` 冷启动后，纯 GPU 为 **22,749**，启用 Hexagon 卸载为 **23,950**。这两次跑分来自移植前的 RAM 镜像，不代表本次主线组合的成绩。
 
 1. 先按[计算套件说明](CDSP_NPU.md#准备计算套件)准备自己的原厂固件和运行时。仅构建 GPU 驱动无需这些 NPU 输入。
 2. 用 `bash scripts/build_and_audit.sh --gpu-backend nativemetal --npu --output out/hexagon/opd2515-npu.img` 构建对照镜像，保留它用于结束实验。MPS 卸载默认关闭，需按[驱动说明](https://github.com/Weverses/NativeMetal-A829/blob/e7742eadb36e5265527a0b6e1645ee2b67c8d452/objc/NativeAdrenoMetalV2/npu/README.md)为应用单独启用。
