@@ -44,6 +44,24 @@ class CdspMemoryTest(unittest.TestCase):
                 clone_or_copy(original, original)
             self.assertEqual(original.read_bytes(), b"original payload")
 
+    def test_output_aliases(self):
+        import pack_bootimg
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "base"
+            src.write_bytes(b"original")
+            alias = Path(tmp) / "alias"
+            alias.hardlink_to(src)
+            patched = Path(tmp) / "patched"
+            for output in (src, alias, patched):
+                argv = ["pack", "--payload", str(src), "--output", str(output),
+                        "--patched-payload", str(patched), "--npu",
+                        "--unixnu-efi", "stub", "--darwinboot-efi", "stub"]
+                with self.subTest(output=output), mock.patch.object(sys, "argv", argv), self.assertRaises(SystemExit):
+                    pack_bootimg.main()
+                self.assertEqual(src.read_bytes(), b"original")
+                self.assertFalse(patched.exists())
+
     def test_boot_args(self):
         config = '[[entry]]\npath="Payloads/kernel.macho"\nargs = "opd-dog=1 agx-nmv2=/"\n'
         args = tomllib.loads(route(config))["entry"][0]["args"].split()

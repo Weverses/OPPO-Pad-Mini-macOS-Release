@@ -91,7 +91,8 @@ def build_bundle(checkout: Path | None = None) -> Path:
     else:
         src = checkout.resolve()
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=src, text=True).strip()
-    out = WORK / f"build-{revision[:12]}"
+    prefix = "build" if checkout is None else "local"
+    out = WORK / f"{prefix}-{revision[:12]}"
     if out.exists():
         return verified_bundle(out, revision)
 
@@ -102,11 +103,17 @@ def build_bundle(checkout: Path | None = None) -> Path:
         have = subprocess.run(["git", "rev-parse", "-q", "--verify", revision + "^{commit}"], cwd=src, capture_output=True)
         if have.returncode != 0:
             subprocess.run(["git", "fetch", "-q", "--depth=1", SOURCE, revision], cwd=src, check=True)
-        subprocess.run(["git", "checkout", "-q", "--detach", revision], cwd=src, check=True)
 
     # The A829 builder creates its output directory. Publish only a verified, complete build.
     WORK.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=WORK, prefix=".building-") as tmp:
+        if checkout is None:
+            # Only reuse Git objects. The persistent checkout may contain local edits.
+            cache, src = src, Path(tmp) / "src"
+            src.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=src, check=True)
+            subprocess.run(["git", "fetch", "-q", "--depth=1", str(cache), revision], cwd=src, check=True)
+            subprocess.run(["git", "checkout", "-q", "--detach", revision], cwd=src, check=True)
         fresh = Path(tmp) / "output"
         subprocess.run([str(src / "tools/build-bundle-a829"), str(fresh)], cwd=src, check=True)
         verified_bundle(fresh, revision)

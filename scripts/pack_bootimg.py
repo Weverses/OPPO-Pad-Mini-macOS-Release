@@ -209,6 +209,15 @@ def main() -> None:
     if args.nativemetal_bundle and args.gpu_backend != "nativemetal":
         ap.error("--nativemetal-bundle requires --gpu-backend nativemetal")
 
+    inputs = [args.payload, args.unixnu_efi, args.darwinboot_efi]
+    for dest in (args.patched_payload, args.output):
+        if dest is None:
+            continue
+        for src in inputs:
+            if dest.resolve() == src.resolve() or (dest.exists() and src.exists() and dest.samefile(src)):
+                ap.error(f"output {dest} must be distinct from {src}")
+        inputs.append(dest)
+
     verify_aarch64_pe(args.darwinboot_efi.read_bytes(), str(args.darwinboot_efi))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temp = (tempfile.TemporaryDirectory(dir=args.output.parent, prefix=".pack-")

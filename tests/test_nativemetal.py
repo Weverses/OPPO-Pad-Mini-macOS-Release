@@ -161,6 +161,17 @@ class NativeMetalTests(unittest.TestCase):
         run.assert_not_called()
         self.assertRegex(nm.REVISION, r"^([0-9a-f]{40}|NOT-PUBLISHED-YET)$")  # never a branch or a short id
 
+    def test_local_checkout_cannot_reuse_pinned_cache(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(nm, "WORK", Path(td)), \
+                mock.patch.object(nm.subprocess, "check_output", return_value=nm.REVISION), \
+                mock.patch.object(nm, "verified_bundle") as verify:
+            pinned = nm.WORK / f"build-{nm.REVISION[:12]}"
+            local = nm.WORK / f"local-{nm.REVISION[:12]}"
+            pinned.mkdir()
+            local.mkdir()
+            nm.build_bundle(Path(td))
+            verify.assert_called_once_with(local, nm.REVISION)
+
     def test_a829_build_and_cache(self):
         self.assertEqual(nm.SOURCE, "https://github.com/Weverses/NativeMetal-A829.git")
         with tempfile.TemporaryDirectory() as td, mock.patch.object(nm, "WORK", Path(td)), \
@@ -170,7 +181,7 @@ class NativeMetalTests(unittest.TestCase):
 
             def command(cmd, **kwargs):
                 if Path(cmd[0]).name == "build-bundle-a829":
-                    self.assertEqual(Path(cmd[0]), nm.WORK / "src/tools/build-bundle-a829")
+                    self.assertNotEqual(Path(cmd[0]), nm.WORK / "src/tools/build-bundle-a829")
                     out = Path(cmd[1])
                     self.assertFalse(out.exists())  # the A829 builder creates its own output directory
                     (out / "NMAdrenoMetal.bundle").mkdir(parents=True)
