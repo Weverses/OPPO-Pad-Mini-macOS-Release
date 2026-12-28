@@ -8,6 +8,7 @@
 
 #include "../board/opd2515/package/Opd2515PowerProto.h"
 #include "../board/opd2515/package/Opd2515ChargeGuard.h"
+#include "../board/opd2515/package/Opd2515GpuWait.h"
 
 using namespace opd2515_power;
 
@@ -1278,6 +1279,67 @@ static void testGpuLeastClock() {
     assert(run(cool, 1225u, 500, 0u, pol.gpuShellCapMhz, kTop, 0ULL, 60u).st.curOpp == 1u);           // nothing to do
 }
 
+static void testClocksWithNpu() {
+    // When it counts: within 100 ms, in any order; a stamp of another core may be a moment ahead, but nothing far from now counts.
+    constexpr uint64_t kNow = 5000000000ULL, kMs = 1000000ULL;
+    assert(npuPaired(kNow, kNow - 1ULL, kNow - 99ULL * kMs) && npuPaired(kNow, kNow - 99ULL * kMs, kNow - 1ULL));
+    assert(npuPaired(kNow, kNow + 5ULL * kMs, kNow) && npuPaired(kNow, kNow, kNow + 5ULL * kMs));
+    assert(!npuPaired(kNow, kNow - 100ULL * kMs, kNow) && !npuPaired(kNow, kNow, kNow - 100ULL * kMs));
+    assert(!npuPaired(kNow, kNow + 100ULL * kMs, kNow) && !npuPaired(kNow, kNow, kNow + 249ULL * kMs));
+    assert(!npuPaired(kNow, 0ULL, kNow) && !npuPaired(kNow, kNow, 0ULL) && !npuPaired(kNow, 0ULL, 0ULL));
+    assert(!npuPaired(50ULL * kMs, 0ULL, 40ULL * kMs));   // right after the start "never" is not "recently"
+    assert(leastWithNpu(0u, kNpuCpuMhz, true) == 1700u && leastWithNpu(0u, kNpuCpuMhz, false) == 0u);
+    assert(leastWithNpu(2400u, kNpuCpuMhz, true) == 2400u && leastWithNpu(1000u, kNpuCpuMhz, false) == 1000u);   // the owner's higher one stays
+    assert(leastWithNpu(0u, 1u, true) == 0u && leastWithNpu(600u, 1u, true) == 600u);   // s6 tune gpu.npu 1, cpu.npu 1: no rule
+
+    // The GPU's loop as in gpuDcvsTick(). Each step is one thing after the other: GPU, NPU, GPU, processor, with the sizes of Geekbench's
+    // background blur: 12.6 ms of GPU work at 195 MHz in two halves, 8 ms for the NPU, 4.2 ms for the program. Nothing here models the
+    // GPU's wake-up between the parts, so the steps come out faster than on the tablet (15.7 against 18.1 ms).
+    static constexpr uint32_t kMhz[] = { 0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225 };
+    constexpr uint64_t kTickNs = 16000000ULL, kSliceNs = 50000ULL, kForever = ~0ULL;
+    struct Result { uint32_t mhz, highest; double stepMs; };
+    // npuEnd: from then on the same program computes nothing on the NPU, its GPU work goes on. end: the program itself.
+    const auto simulate = [&](bool rule, uint64_t npuEnd, uint64_t end, uint32_t capOpp, uint8_t pressure) {
+        GpuDcvsState st = {};
+        st.init(1u);
+        uint64_t now = 0ULL, lastNpu = 0ULL, lastGpu = 0ULL;
+        uint32_t phase = 0u, steps = 0u, highest = 0u;
+        double left = 1229.0;   // thousand cycles on the GPU, otherwise microseconds
+        for (uint32_t tick = 1u; tick <= 400u; ++tick) {
+            uint64_t busy = 0ULL;
+            bool submitted = false;
+            for (; now < tick * kTickNs; now += kSliceNs) {
+                if (now >= end) continue;
+                const bool gpu = phase == 0u || phase == 2u;
+                if (gpu) busy += kSliceNs;
+                left -= kSliceNs / 1000.0 * (gpu ? kMhz[st.curOpp] / 1000.0 : 1.0);
+                if (left > 0.0) continue;
+                if (phase == 1u && now < npuEnd) lastNpu = now;
+                phase = (phase + 1u) % 4u;
+                if (phase == 0u && tick > 200u) ++steps;
+                if (phase == 1u && now < npuEnd) lastNpu = now;
+                if (phase == 0u || phase == 2u) { lastGpu = now; submitted = true; }
+                left = phase == 1u ? 8000.0 : phase == 3u ? 4200.0 : 1229.0;
+            }
+            const uint32_t least = leastWithNpu(0u, kNpuGpuMhz, rule && npuPaired(now, lastNpu, lastGpu));
+            const uint32_t opp = gpuDcvsStep(kMhz, st, busy, kTickNs, submitted, false, kTsensInvalidDeciC, false, pressure, now / kMs, 85u,
+                                             1050, 1000, nullptr, capOpp, least);
+            if (tick > 200u && kMhz[opp] > highest) highest = kMhz[opp];
+        }
+        return Result{ kMhz[st.curOpp], highest, steps ? 200.0 * kTickNs / 1e6 / steps : 0.0 };
+    };
+    const Result before = simulate(false, kForever, kForever, 17u, 0u), after = simulate(true, kForever, kForever, 17u, 0u);
+    assert(before.mhz == 195u && before.stepMs > 24.0 && before.stepMs < 26.0);   // stuck at the lowest step, as measured
+    assert(after.mhz == 714u && after.stepMs > 15.0 && after.stepMs < 16.5);
+    assert(simulate(true, 3000000000ULL, kForever, 17u, 0u).highest == 195u);     // no NPU any more, the GPU goes on: the rule is gone
+    assert(simulate(true, 3000000000ULL, 3000000000ULL, 17u, 0u).highest == 195u);
+    assert(simulate(true, kForever, kForever, 3u, 0u).highest == 403u);           // gpu.max, the heat and the memory limit win
+    for (const uint8_t warm : { 1, 2, 3 }) {                                      // a warm case: exactly as without the rule
+        const Result with = simulate(true, kForever, kForever, 17u, warm), without = simulate(false, kForever, kForever, 17u, warm);
+        assert(with.highest == without.highest && with.stepMs == without.stepMs);
+    }
+}
+
 static void testBatteryTimeEstimate() {
     static constexpr int32_t kUnk = kBatteryTimeUnknown;
 
@@ -2058,7 +2120,369 @@ static void testTimePublish() {
 }
 } // namespace battery_test
 
+static void testGpuBoostSamples() {
+    int32_t grid[kTsensCtrlCount][kTsensMaxSensors]{};
+    // Empty hardware answers 0 or -1, including before blind debounce expires.
+    for (const int32_t empty : {0, -1}) {
+        for (auto &ctrl : grid) for (auto &v : ctrl) v = empty;
+        TsensSummary ts{};
+        tsensSummarize(grid, &ts);
+        ThermalBlind blind{};
+        assert(dieUnseen(ts) && blind.step(true, 12) == ThermalBlind::kSees);
+        uint32_t never[kTsensCtrlCount]{};
+        assert(!zoneComplete(grid, 0, 1, never) && !zoneComplete(grid, 2, 3, never));
+        assert(!zoneComplete(grid, 5, 5, never) && !sensorReading(empty));
+        assert(wakeLevel(7, 1, 17, zoneComplete(grid, 5, 5, never)) == 1);
+    }
+    for (auto &ctrl : grid) for (auto &v : ctrl) v = 500;
+    assert(zoneComplete(grid, 0, 1));
+    // A console sample while the governor reads the case, four ms after
+    // approval. The fallback temperature is plausible but the GPU is blind.
+    BoostSamples samples{};
+    auto observe = [&] {
+        samples.record(zoneComplete(grid, 0, 1), zoneComplete(grid, 2, 3), zoneComplete(grid, 5, 5));
+        return samples.serial;
+    };
+    samples.approve(observe(), 1000);
+    assert(samples.ready(1004));
+    const auto governor = observe();
+    for (auto &v : grid[5]) v = 0;
+    observe();
+    TsensSummary partial{};
+    tsensSummarize(grid, &partial);
+    assert(!dieUnseen(partial) && groupTempDeciC(partial.gpuMaxDeciC, partial.overallMaxDeciC) == 500);
+    assert(!samples.ready(1004) && wakeLevel(7, 1, 17, samples.ready(1004)) == 1);
+    samples.approve(governor, 1004);
+    assert(!samples.ready(1004));
+    for (auto &v : grid[5]) v = 500;
+    const auto latest = observe();
+    samples.approve(governor, 1004); // same millisecond, not the same sample
+    assert(!samples.ready(1004));
+    samples.approve(latest, 1004);
+    assert(samples.ready(1052) && !samples.ready(1053));
+    for (auto &v : grid[0]) v = -1;
+    observe();
+    assert(!samples.ready(1005));
+    for (auto &v : grid[0]) v = 500;
+    grid[1][11] = kTsensInvalidDeciC;
+    assert(!zoneComplete(grid, 0, 1) && zoneComplete(grid, 2, 3));
+    // A sensor silent since boot does not count, one that went silent does.
+    uint32_t seen[kTsensCtrlCount]{};
+    for (unsigned c = 0; c < kTsensCtrlCount; ++c) seen[c] = (1u << kTsensCtrls[c].numSensors) - 1u;
+    for (int32_t v : {0, -1, kTsensInvalidDeciC}) {
+        grid[1][11] = v;
+        assert(!zoneComplete(grid, 0, 1, seen));
+    }
+    seen[1] &= ~(1u << 11);
+    assert(zoneComplete(grid, 0, 1, seen));
+    for (unsigned i = 0; i < kTsensCtrls[3].numSensors; ++i) grid[3][i] = kTsensInvalidDeciC;
+    assert(!zoneComplete(grid, 2, 3, seen));
+    seen[3] = 0;
+    assert(!zoneComplete(grid, 2, 3, seen)); // no core of the cluster reports, however many of its caches do
+    grid[3][0] = grid[3][2] = 500;
+    seen[3] = 5;
+    assert(zoneComplete(grid, 2, 3, seen));
+}
+
+static void testGpuPair() {
+    constexpr uint64_t ms = 1000000ULL;
+    GpuWaitBurst a{}, b{};
+    // Cross-client traffic, deep queues and an isolated 144 Hz producer are not handoffs.
+    for (uint64_t i=1; i<=32; ++i) {
+        a.waiting = b.waiting = true;
+        assert(!gpuWaitSubmit(a, i*ms, false, 50));
+        assert(!gpuWaitSubmit(b, i*7*ms, true, 50));
+    }
+    a = {};
+    for (uint64_t i=1; i<=4; ++i) {
+        a.waiting = i >= 3;
+        assert(gpuWaitSubmit(a, i*ms, true, 50) == (i == 4));
+    }
+    assert(!gpuWaitSubmit(a, 13*ms, true, 50));  // window closed
+    for (uint64_t i=14; i<=20; ++i)
+        assert(gpuWaitSubmit(a, i*ms, true, 50) == (i == 20));  // status page fast path
+
+    assert(!gpuWaitSubmit(a, 21*ms, true, 95));  // saturated: no renewal
+    assert(gpuWaitSubmit(a, 22*ms, true, 94));
+
+    assert(gpuPairDomain(0)==1 && gpuPairDomain(5)==1 && gpuPairDomain(6)==2 && gpuPairDomain(7)==2);
+    assert(!gpuPairDomain(8));
+    GpuWaitBurst mixed{};
+    for (uint64_t i=1; i<=4; ++i) {
+        mixed.waiting = gpuPairDomain(i == 3 ? 6 : 5);
+        assert(gpuWaitSubmit(mixed, i*ms, true, 50) == (i == 4));
+    }
+    assert(mixed.domains == 3u);
+    assert(!gpuWaitSubmit(mixed, 13*ms, true, 50) && !mixed.domains);
+
+    auto plan = [](uint64_t now, uint64_t stamp) {
+        return gpuPairPlan(now, stamp, 0, kPairDefault, true, false, false, 0, 8000, 20);
+    };
+    auto p = plan(67*ms,20*ms);
+    assert(p.keepGx && p.ramp && p.cpuMask == 1 && p.gpuMhz == 714 && p.minBus == 5);
+    for (auto q : {plan(68*ms,20*ms), plan(0,20*ms), plan(20*ms,0)}) {
+        assert(q.keepGx && !q.cpuMask && !q.gpuMhz && !q.minBus);
+    }
+    for (unsigned i=0; i<5; ++i) {
+        auto q = gpuPairPlan(30*ms,20*ms,0,i ? kPairDefault : 0u,i!=1,i==2,i==3,i==4,35000,40);
+        assert(!q.keepGx && !q.cpuMask && !q.gpuMhz && !q.minBus && !q.ramp);
+    }
+    assert(!gpuPairPlan(30*ms,20*ms,0,kPairDefault,true,false,false,0,7999,20).minBus);
+    assert(!gpuPairPlan(30*ms,20*ms,0,kPairDefault,true,false,false,0,8000,19).minBus);
+    uint32_t flags = kPairDefault;
+    auto current = [&]() { return gpuPairPlan(70*ms,20*ms,30*ms,flags,true,false,false,0,8000,20); };
+    assert(current().cpuMask == 2u && current().untilNs == 78*ms);
+    assert(gpuPairOptions("cpu both",flags) && current().cpuMask == 3u);
+    assert(gpuPairOptions("cpu local",flags) && current().cpuMask == 2u);
+    assert(gpuPairOptions("cpu off",flags) && !current().cpuMask && current().gpuMhz==714);
+    assert(gpuPairOptions("gpu off",flags) && !current().gpuMhz && current().minBus==5);
+    assert(gpuPairOptions("bus off",flags) && !current().minBus && current().keepGx);
+    assert(gpuPairOptions("uncap off",flags) && !current().keepGx && current().ramp);
+    assert(gpuPairOptions("ramp off",flags) && !current().ramp);
+    assert(gpuPairOptions("ramp on",flags) && current().ramp);
+    assert(gpuPairOptions("off",flags) && !flags && !current().keepGx);
+    assert(!gpuPairOptions("cpu both",flags) && !flags);
+    assert(gpuPairOptions("on",flags) && flags==kPairDefault);
+    assert(!gpuPairOptions("gpu onx",flags) && flags==kPairDefault);
+
+    assert(gpuResumeRecord((1ULL << 63) | 7, 0));
+    for (const auto f : {0ULL, 7ULL, 1ULL<<63, (1ULL<<63)|(1ULL<<32)|7})
+        assert(!gpuResumeRecord(f, 0));
+    assert(!gpuResumeRecord(kGpuResumeBit | 7, 1));
+    GpuResumeStream stream{};
+    assert(gpuPairOptions("launch off",flags)); // compare with the old two-edge policy
+    assert(!stream.note(1, ms));
+    assert(!stream.note(1, 55*ms)); // duplicate must not renew
+    assert(!stream.note(2, 61*ms));
+    assert(stream.note(3, 120*ms));
+    auto resume = [&](uint64_t now) {
+        return gpuPairPlan(now,0,0,flags,true,false,false,0,40000,80,0,120*ms);
+    };
+    auto after = resume(151*ms);
+    assert(after.cpuMask == 2 && after.resumeUntilNs == 152*ms && !after.gpuMhz && !after.minBus);
+    assert(!resume(152*ms).cpuMask && !resume(119*ms).cpuMask);
+    assert(gpuPairOptions("hint off",flags) && !resume(151*ms).cpuMask && current().cpuMask == 2);
+    assert(gpuPairOptions("hint on",flags) && gpuPairOptions("cpu both",flags) && resume(151*ms).cpuMask == 3);
+    assert(gpuPairOptions("cpu off",flags) && !resume(151*ms).cpuMask);
+    for (unsigned i=0; i<4; ++i) {
+        auto h = gpuPairPlan(130*ms,0,0,kPairDefault,i!=0,i==1,i==2,i==3,0,0,120*ms,0);
+        assert(!h.cpuMask && !h.resumeUntilNs);
+    }
+    GpuPairTime held{};
+    held.sample(10*ms, 0);
+    held.sample(20*ms, 68*ms);
+    held.sample(32*ms, 80*ms);
+    assert(held.ms()==12);
+    held.sample(500*ms, 0);  // no credit for parked time after expiry
+    assert(held.ms()==60);
+    held.sample(600*ms, 648*ms);
+    held.sample(612*ms, 0);  // safety gate revoked
+    held.sample(700*ms, 0);
+    assert(held.ms()==72);
+
+    uint32_t cap=0, bw=0, ab=0;
+    GpuBwDcvsState st{};
+    for (int i=0; i<6; ++i)
+        gpuBwDcvsStep(st,3,10,17,100,35000,5,33100,false,false,true,10,cap,bw,ab);
+    assert(cap == 10 && bw == 10);   // old limiter
+    for (int i=0; i<150; ++i) {
+        gpuBwDcvsStep(st,3,10,17,100,35000,5,33100,false,false,true,10,cap,bw,ab,plan(99*ms,0));
+        assert(cap == 17 && st.gxCapOpp == 0 && bw == 10 && ab == 33100);
+    }
+    st.init();
+    gpuBwDcvsStep(st,3,10,17,45,8000,20,7600,false,false,true,10,cap,bw,ab,p);
+    assert(bw == 5);
+    for (int i=0; i<5; ++i)
+        gpuBwDcvsStep(st,3,10,17,10,100,0,100,false,false,true,10,cap,bw,ab,plan(99*ms,0));
+    assert(bw == 3);
+    gpuBwDcvsStep(st,3,10,17,45,8000,20,7600,false,true,true,10,cap,bw,ab,p);
+    assert(!bw && !ab);
+    gpuBwDcvsStep(st,3,10,17,45,8000,20,7600,false,false,false,10,cap,bw,ab,p);
+    assert(bw == 3 && !ab);
+    const uint32_t mhz[] = {0,195,301,403,500,589,646,714,732,795,826,891,925,975,1025,1075,1150,1225};
+    GpuDcvsState d{};
+    d.init(1);
+    auto step = [&](uint32_t limit) {
+        return gpuDcvsStep(mhz,d,ms,16*ms,true,false,500,false,0,16,85,860,810,nullptr,limit,p.gpuMhz);
+    };
+    assert(step(17)==7 && step(4)==4);
+    d.thermalCapOpp=2;
+    assert(step(17)==2);
+    d.init(1);
+    for (uint32_t expected : {2u,3u,5u,17u})
+        assert(gpuDcvsStep(mhz,d,16*ms,16*ms,true,false,500,false,0,16,85)==expected);
+    assert(!gpuPairRamp(false,100,16,1225) && !gpuPairRamp(true,84,0,1225));
+    assert(gpuPairRamp(true,85,0,1225)==714 && gpuPairRamp(true,94,16,1225)==714);
+    d.init(1);
+    for (uint32_t expected : {7u,17u}) {
+        const auto floor = gpuPairRamp(true,100,d.fullRunMs,1225);
+        assert(gpuDcvsStep(mhz,d,16*ms,16*ms,false,false,500,false,0,16,85,860,810,nullptr,17,floor)==expected);
+    }
+    assert(gpuDcvsStep(mhz,d,16*ms,16*ms,false,false,500,false,0,16,85,860,810,nullptr,4,1225)==4);
+    // An interactive queue can miss both detectors for ever. Even two
+    // 1 ms jobs per 16 ms sample cannot promote the idle 195 MHz vote.
+    d.init(1);
+    GpuWaitBurst spaced{};
+    for (uint64_t i=1; i<=100; ++i) {
+        spaced.waiting = 1;
+        assert(!gpuWaitSubmit(spaced,i*10*ms,true,13));
+        assert(gpuDcvsStep(mhz,d,2*ms,16*ms,true,false,500,false,0,i*16,85)==1);
+    }
+    flags = kPairDefault;
+    auto launch = [&](uint64_t when, bool program, uint64_t resume, bool cold, uint32_t words) {
+        auto q = gpuPairPlan(when,0,0,flags,true,false,false,0,0,0);
+        return gpuLaunchMhz(q,program,when,resume,cold,words,0);
+    };
+    assert(gpuPairOptions("launch off",flags) && !launch(20*ms,true,ms,true,512));
+    assert(gpuPairOptions("launch on",flags));
+    assert(!launch(20*ms,false,ms,true,512)); // not even a cold compositor
+    assert(!launch(20*ms,true,0,false,512));  // no 60 Hz render-only stream
+    assert(!launch(20*ms,true,0,true,127));
+    assert(launch(20*ms,true,0,true,128)==1225);
+    assert(gpuLaunchMhz(current(),true,20*ms,0,true,1,925)==925);
+    assert(!gpuLaunchMhz(current(),true,20*ms,0,false,1,925));
+    for (uint32_t gap : {1u,5u,10u,19u})
+        assert(launch((1+gap)*ms,true,ms,false,32)==1225);
+    assert(!launch(21*ms,true,ms,false,32) && !launch(ms,true,2*ms,false,32));
+    // A compute CB followed by a synchronization-only tail, before its
+    // predecessor retires. The application may wait on either fence.
+    GpuResumeStream client{}, unrelated{};
+    assert(client.noteWait(10,ms));
+    assert(!client.noteWait(10,2*ms) && client.edge()==ms && !unrelated.edge());
+    assert(client.note(10,3*ms,true)); // an explicit consumer can supersede the worker
+    assert(!client.note(10,4*ms,true));
+    assert(!client.noteWait(10,5*ms));
+    assert(client.edge()==3*ms);
+    assert(launch(14*ms,true,client.edge(),false,16)==1225);
+    assert(launch(14*ms+1,true,client.edge(),false,2)==1225); // no drain required
+    assert(!launch(23*ms,true,client.edge(),false,16));
+    auto quick = gpuPairPlan(4*ms,0,0,flags,true,false,false,0,0,0,0,3*ms);
+    assert(quick.quickMask==2 && !quick.cpuMask && quick.resumeUntilNs==7*ms);
+    assert(!gpuPairPlan(7*ms,0,0,flags,true,false,false,0,0,0,0,3*ms).quickMask);
+    assert(!gpuPairPlan(4*ms,0,0,flags,true,true,false,0,0,0,0,3*ms).quickMask);
+    assert(gpuFastCpuIdx(1,6,5,true)==5 && gpuFastCpuIdx(1,6,5,false)==1);
+    assert(gpuFastCpuIdx(8,6,10,true)==8 && gpuFastCpuIdx(8,6,3,true)==3);
+    assert(gpuTailLeft(3*ms,ms,2*ms)==2*ms && gpuTailLeft(5*ms,ms,2*ms)==ms);
+    assert(!gpuTailLeft(6*ms,ms,2*ms));
+    assert(gpuPairOptions("hint off",flags) && !launch(20*ms,true,ms,false,32));
+    assert(gpuPairOptions("hint on",flags) && gpuPairOptions("chain on",flags));
+    assert(current().gpuMhz==1225 && !gpuPairPlan(78*ms,20*ms,30*ms,flags,true,false,false,0,0,0).gpuMhz);
+    for (unsigned i=0; i<4; ++i) {
+        const auto q = gpuPairPlan(20*ms,ms,0,flags,i!=0,i==1,i==2,i==3,0,0);
+        assert(!q.gpuMhz && !gpuLaunchMhz(q,true,20*ms,ms,true,512,1225));
+    }
+    assert(gpuPairOptions("gpu off",flags) && !launch(20*ms,true,ms,true,512) && !current().gpuMhz);
+    assert(gpuPairOptions("on",flags) && flags==kPairDefault);
+    GpuLaunchPulse pulse{};
+    assert((flags & kPairLaunch) && !(flags & kPairChain));
+    assert(!client.note(9,6*ms,true) && !client.noteWait(9,6*ms));
+    GpuResumeStream wrap{};
+    assert(wrap.note(0xffffffffu,ms,true) && wrap.note(1,2*ms,true));
+    pulse.arm(100*ms,0xffffffffu);
+    assert(pulse.hold(101*ms,0xfffffffeu) && !pulse.hold(101*ms,0u));
+    pulse.arm(102*ms,0u);
+    assert(pulse.hold(103*ms,0xffffffffu) && !pulse.hold(104*ms,0u));
+    assert(!pulse.hold(134*ms,0xffffffffu)); // stuck fence, no renewal
+    // Release does not need a change in nextOpp: baseline still at one.
+    assert(gpuLaunchStep(1,17,12,true,0)==12 && gpuLaunchStep(1,17,12,false,0)==1);
+    assert(gpuLaunchStep(12,7,17,true,0)==12);
+    assert(gpuLaunchStep(7,7,17,false,17)==17 && gpuLaunchStep(7,17,17,false,0)==7);
+    assert(gpuLaunchStep(7,7,10,false,17)==10); // chain cannot bypass a lower ceiling
+    printf("PASS: pre-kick, spaced jobs, chain, cap, expiry, wrap and compositor exclusion\n");
+    printf("PASS: GPU pair bursts, expiry, saturation, bus votes, thermal/user caps and ramp\n");
+}
+
+static void testGxHold() {
+    assert(kGpuHoldDefaultUs == 0 && kGpuStepDefault == 0);
+    GpuPairDeadline timer{};
+    assert(timer.advance(4000) && timer.advance(1500));
+    assert(!timer.advance(4000) && timer.due == 1500);
+    assert(timer.advance(1) && !timer.advance(1500) && timer.due == 1);
+    timer.fired();
+    assert(timer.advance(4000));
+    uint32_t us = 0;
+    uint64_t tune = 0;
+    assert(gpuCpuTune("1700 4000",tune) && tune==kGpuCpuDefault);
+    assert(gpuCpuTune("2800 12000",tune) && (tune>>32)==12000 && uint32_t(tune)==2800);
+    for (const auto *bad : {"1700", "1700 0", "1700 4000!", "1700 20001", "2801 100", "384  500"})
+        assert(!gpuCpuTune(bad,tune));
+    constexpr uint64_t ms=1000000;
+    const auto start=gpuCpuSlice(ms,ms,4*ms,true);
+    assert(!start.step && start.delayNs==1500000);
+    assert(!gpuCpuSlice(2499999,ms,4*ms,true).step);
+    assert(gpuCpuSlice(2500000,ms,4*ms,true).step);
+    assert(!gpuCpuSlice(2500000,ms,4*ms,false).step); // worker blocked, unrelated thread now running
+    assert(gpuCpuSlice(12*ms,ms,4*ms,true).step); // 11 ms uninterrupted
+    assert(!gpuCpuSlice(13*ms,ms,4*ms,true).delayNs); // no renewal beyond a governor period
+    assert(!gpuCpuSlice(5*ms,ms,4*ms,false).delayNs);
+    assert(gpuCpuSlice(5*ms,ms,8*ms,false).delayNs==4*ms);
+    assert(!gpuCpuSlice(4*ms,ms,ms,true).step);
+    assert(!gpuCpuSlice(ms,0,4*ms,true).delayNs && !gpuCpuSlice(ms,ms*2,4*ms,true).delayNs);
+    assert(gpuPairNumber("1200",2000,us) && us==1200);
+    for (const auto *bad : {"", "-1", "2001", "42949672960", "10us", "100 "})
+        assert(!gpuPairNumber(bad,2000,us));
+    assert(gpuHoldEligible(1200,1500000,1000000,true,true)); // 0.5 ms return
+    assert(!gpuHoldEligible(1200,10000000,1000000,true,true)); // 100 Hz
+    assert(!gpuHoldEligible(1200,1500000,1000000,false,true));
+    assert(!gpuHoldEligible(1200,1500000,1000000,true,false));
+    assert(!gpuHoldEligible(0,1500000,1000000,true,true));
+    GpuGxHold q{};
+    q.arm(71,100);
+    assert(!q.retire(70,210) && q.pending());
+    const auto beforeIrq = q.stamp();
+    assert(q.retire(71,500) && !q.retire(71,550));
+    assert(beforeIrq == 1 && q.stamp() != beforeIrq && q.left(500,1200) == 1200);
+    assert(q.left(1600,1200)==100 && !q.left(1700,1200));
+    q.arm(72,1200);
+    assert(q.heldUs==700 && !q.retire(71,1201) && q.pending());
+    assert(q.retire(73,1350));
+    q.stop(2550);
+    assert(!q.active() && q.heldUs==1900 && q.count==2);
+    q.arm(0xffffffffu,0xffffff00u);
+    assert(q.retire(0,0xffffff80u) && q.left(128,1200)==944);
+    q.stop(128);
+    assert(!q.active() && !q.retire(1,132));
+    // At the 32-bit microsecond wrap, 0 and 1 are reserved by the watch.
+    q.arm(10,0xfffffff0u);
+    assert(q.retire(10,0) && q.left(0,1200)==1200);
+    assert(q.left(1,1200)>0 && q.left(1202,1200)==0);
+    printf("PASS: GX hold gating, coalesced fences, renewal, deadlines and wrap\n");
+}
+
+static void testGpuWait() {
+    uint32_t refs[8] = {};
+    const uint32_t m = gpuWaitMask(6,0);
+    assert(m==65 && gpuWaitMask(3,3)==8 && gpuWaitMask(4,8)==16);
+    gpuWaitRefs(refs,m,true);
+    gpuWaitRefs(refs,3,true);
+    gpuWaitRefs(refs,m,false);
+    assert(refs[0]==1 && refs[1]==1 && !refs[6]);
+    gpuWaitRefs(refs,3,false);
+    for (auto n : refs) assert(!n);
+    GpuWakeSlot q{};
+    q.arm(1,11);
+    q.irq(1,11,100,105,{0,384,2,4});
+    q.irq(1,11,110,115,{1,384,1,3}); // keep the first IRQ
+    q.wake(1,11,50,130,6,{7,1651,0,9},m);
+    q.marker(1,11,215);
+    GpuWakeData d{};
+    assert(q.get(1,11,d) && d.irq==100 && d.pub==105 && d.wake==130 && d.marker==215);
+    assert(d.in.cpu==0 && d.out.cpu==7 && d.waitCpu==6 && d.mask==m);
+    q.arm(2,1035);
+    q.irq(1,11,300,305,{});
+    assert(!q.get(1,11,d) && q.get(2,1035,d) && !d.irq && !d.wake);
+    q.arm(3,1035);
+    q.marker(2,1035,333);
+    assert(q.get(3,1035,d) && !d.marker);
+    assert(q.mismatches() == 3 && !q.contention());
+    printf("PASS: overlapping GPU idle constraints, wake stamps and slot reuse\n");
+}
+
 int main() {
+    testGpuBoostSamples();
+    testGpuPair();
+    testGxHold();
+    testGpuWait();
     battery_test::testPoll();
     battery_test::testPlug();
     battery_test::testSupply();
@@ -2082,6 +2506,7 @@ int main() {
     testConsoleWords();
     testTunes();
     testGpuLeastClock();
+    testClocksWithNpu();
     testHeatLimits();
     testBatteryAndFbPerf();
     testBatteryTimeEstimate();

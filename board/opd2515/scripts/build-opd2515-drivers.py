@@ -24,9 +24,10 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 
-from kernel_target import ARCH, TRIPLE, check_object
+from kernel_target import ARCH, IOS_VERSION, TRIPLE, check_object
 
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '26C5035r'
 MACOS = os.environ.get('UNIXNU_XNU_TARGET') == 'macosx'
@@ -45,6 +46,7 @@ AES_ABI_PATH = Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')
 ETH_ABI_PATH = Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')
 HID_ABI_PATH = Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json')
 XHCI_ABI_PATH = Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json')
+SURF_ABI_PATH = Path(__file__).resolve().with_name(f'surface-sync-{BUILD}.json')
 abi = json.loads(ABI_PATH.read_text())
 BASE = abi.get('base_slots', 168)
 slide = int(abi['collection_slide'], 16)
@@ -2384,6 +2386,9 @@ pmic_irq_src = KITS / 'Opd2515PmicIrq.cpp'
 flash_src = KITS / 'Opd2515Flash.cpp'
 camera_src = KITS / 'Opd2515Camera.cpp'
 camera_svc_src = KITS / 'Opd2515CameraService.cpp'
+npu_svc_src = KITS / 'Opd2515NpuService.cpp'
+ane_svc_src = KITS / 'Opd2515AneService.cpp'
+npu_dma_src = KITS / 'Opd2515NpuDma.cpp'
 smc_src = KITS / 'Opd2515Smc.cpp'
 
 # 4c2. Stage 5C Wave P4: Remoteproc (SOCCP / ADSP / WPSS) + GLINK + PMIC-GLINK Battery + LUN4 RO Firmware
@@ -2419,6 +2424,9 @@ board_tasks = [
     (compile_cpp, flash_src, BOARD_OUT / 'Opd2515Flash.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, camera_src, BOARD_OUT / 'Opd2515Camera.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, camera_svc_src, BOARD_OUT / 'Opd2515CameraService.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, npu_svc_src, BOARD_OUT / 'Opd2515NpuService.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, ane_svc_src, BOARD_OUT / 'Opd2515AneService.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, npu_dma_src, BOARD_OUT / 'Opd2515NpuDma.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, smc_src, BOARD_OUT / 'Opd2515Smc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
 ]
 for qname in qcom_c_names:
@@ -2636,33 +2644,11 @@ board_tasks += [
 ]
 run_parallel(board_tasks)
 
-# IOSurface.kext's members the GPU driver calls so that a CPU lock waits for the GPU (Opd2515AgxSurface.h). Addresses of
-# the reviewed 26C5035r collection, each found by its own name in the symbol table of com.apple.iokit.IOSurface.
-surf_imports = {
-    '__ZN13IOSurfaceRoot4rootEv': 0xfffffe000aef1b04,
-    '__ZN13IOSurfaceRoot13lookupSurfaceEjP4task': 0xfffffe000aef3e80,
-    '__ZN9IOSurface25deviceCacheForAcceleratorEPvjj': 0xfffffe000aedff28,
-    '__ZNK9IOSurface21getCurrentDeviceCacheEv': 0xfffffe000aee2718,
-    '__ZN9IOSurface19getMemoryDescriptorEP9IOService': 0xfffffe000aee263c,
-    '__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE': 0xfffffe000aeee280,
-    '__ZN20IOSurfaceDeviceCache10setCurrentEv': 0xfffffe000aeee298,
-    '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb': 0xfffffe000aeee2cc,
-    '__ZN20IOSurfaceSharedEvent15signalCompletedEy': 0xfffffe000aed67c8,
-}
-surf_used = {n for n, _, k in object_symbols((BOARD_OUT / 'Opd2515AgxAccelerator.o').read_bytes()) if k == 1 and 'IOSurface' in n}
-require(surf_used == set(surf_imports), f'IOSurface imports of the GPU driver: {sorted(surf_used ^ set(surf_imports))}')
-surf_text, surf_addresses = '.text\n.p2align 2\n', ''
-for name, va in sorted(surf_imports.items()):
-    surf_addresses += f'.globl {name}.original\n.set {name}.original, {va + slide:#x}\n'
-    surf_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
-for stem, source in [('surf-bindings', surf_text), ('surf-addresses', surf_addresses)]:
-    write_if_changed(BOARD_OUT / f'{stem}.S', source)
-    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c',
-         BOARD_OUT / f'{stem}.S', '-o', BOARD_OUT / f'{stem}.o'])
-
 agx_accel_late = BOARD_OUT / 'Opd2515AgxAccelerator.late.o'
 battery_late = BOARD_OUT / 'Opd2515Battery.late.o'
 camera_svc_late = BOARD_OUT / 'Opd2515CameraService.late.o'
+npu_svc_late = BOARD_OUT / 'Opd2515NpuService.late.o'
+ane_svc_late = BOARD_OUT / 'Opd2515AneService.late.o'
 smc_late = BOARD_OUT / 'Opd2515Smc.late.o'
 audio_dev_late = BOARD_OUT / 'Opd2515AudioDevice.late.o'
 vt_paravirt_late = BOARD_OUT / 'iris_VtParavirt.late.o'
@@ -2677,6 +2663,12 @@ run_parallel([
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515CameraService.cpp',
            BOARD_OUT / 'Opd2515CameraService.o', camera_svc_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+           '--globalize-symbol=__GLOBAL__sub_I_Opd2515NpuService.cpp',
+           BOARD_OUT / 'Opd2515NpuService.o', npu_svc_late]),
+    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+           '--globalize-symbol=__GLOBAL__sub_I_Opd2515AneService.cpp',
+           BOARD_OUT / 'Opd2515AneService.o', ane_svc_late]),
+    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515Smc.cpp',
            BOARD_OUT / 'Opd2515Smc.o', smc_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -2686,6 +2678,39 @@ run_parallel([
            '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
            BOARD_OUT / 'iris_VtParavirt.o', vt_paravirt_late]),
 ])
+
+# 4c3. One set of IOSurface.kext thunks for metadata and method 22.
+def build_surface_bindings():
+    surface = json.loads(SURF_ABI_PATH.read_text())
+    require(surface['kernelcache_sha256'] == abi['kernelcache_sha256'] and int(surface['collection_slide'], 16) == slide,
+            'IOSurface bindings do not match the collection')
+    imports = surface['bindings']
+    used = {n for driver in ('Opd2515AgxAccelerator.o', 'Opd2515AneService.o')
+            for n, _, k in object_symbols((BOARD_OUT / driver).read_bytes())
+            if k == 1 and 'IOSurface' in n}
+    require(used == set(imports), f'IOSurface import mismatch: {sorted(used ^ set(imports))}')
+    text, addresses = '.text\n.p2align 2\n', ''
+    for name, va in sorted(imports.items()):
+        text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+        addresses += f'.globl {name}.original\n.set {name}.original, {int(va, 16) + slide:#x}\n'
+
+    # Mach-O needs an external BR26 relocation: the assembler cannot branch to an absolute .set
+    # in its own input. Combine the two fragments before archiving so neither can be omitted.
+    output = BOARD_OUT / 'surf-bindings.o'
+    with tempfile.TemporaryDirectory(dir=BOARD_OUT) as tmp:
+        parts = []
+        for stem, source in (('thunks', text), ('targets', addresses)):
+            part = Path(tmp) / f'{stem}.o'
+            run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-x', 'assembler', '-c', '-', '-o', part],
+                input=source.encode())
+            parts.append(part)
+        run(['xcrun', 'ld', '-r', '-arch', ARCH, '-platform_version', 'ios', IOS_VERSION, IOS_VERSION,
+             '-o', output, *parts])
+    check_object(output.read_bytes(), output.name)
+    return output
+
+
+surface_bindings = build_surface_bindings()
 
 # 4d. Stage 5B.3 macOS 27.3 IOHIDDevice Touch Screen (Opd2515TouchHid, verified against hid-device-26C5035r.json)
 HID_OUT = ROOT / 'build/opd2515-hid'
@@ -3179,7 +3204,7 @@ objects = [
     ETH_OUT / 'eth-bindings.o',
     ETH_OUT / 'eth-addresses.o',
     BOARD_OUT / 'Opd2515GpuProbe.o',
-    agx_accel_late, BOARD_OUT / 'surf-bindings.o', BOARD_OUT / 'surf-addresses.o',
+    agx_accel_late, surface_bindings,
     BOARD_OUT / 'Opd2515CrashDump.o',
     BOARD_OUT / 'Opd2515DpuProbe.o',
     BOARD_OUT / 'Opd2515HwSurvey.o',
@@ -3200,6 +3225,8 @@ objects = [
     BOARD_OUT / 'Opd2515Flash.o',
     BOARD_OUT / 'Opd2515Camera.o',
     camera_svc_late,
+    npu_svc_late, ane_svc_late,
+    BOARD_OUT / 'Opd2515NpuDma.o',
     smc_late,
     *qcom_objs,
     BOARD_OUT / 'Opd2515Firmware.o',
@@ -3358,6 +3385,13 @@ sources = [
     audio_dev_src,
     KITS / 'Opd2515AudioVolume.h',
     KITS / 'Opd2515Rproc.h',
+    KITS / 'Opd2515CdspProto.h', KITS / 'Opd2515CdspStart.h', KITS / 'Opd2515NpuReserve.h',
+    KITS / 'Opd2515CdspRpc.h', KITS / 'Opd2515Cdsp.inc', KITS / 'Opd2515NpuPower.h',
+    npu_svc_src, npu_dma_src, ane_svc_src,
+    KITS / 'Opd2515AneService.h', KITS / 'Opd2515AneAbi.h', KITS / 'Opd2515AneProto.h',
+    KITS / 'Opd2515AneCompiled.h', KITS / 'Opd2515AneIdentity.h', KITS / 'Opd2515AneEnvelope.h',
+    KITS / 'Opd2515NpuService.h', KITS / 'Opd2515NpuAbi.h',
+    KITS / 'Opd2515NpuProto.h', KITS / 'Opd2515NpuDma.h', KITS / 'Opd2515NpuDmaProto.h',
     KITS / 'Opd2515WpssProto.h',
     KITS / 'Opd2515RprocProto.h',
     geni_spi_src,
@@ -3375,6 +3409,12 @@ sources = [
     ABI_PATH,
     AES_ABI_PATH,
     ETH_ABI_PATH,
+    KITS / 'Opd2515AgxSurface.h',
+    KITS / 'Opd2515AgxNmFallback.h',
+    KITS / 'Opd2515AgxHandleIndex.h',
+    KITS / 'Opd2515GpuLatency.h',
+    KITS / 'Opd2515GpuWait.h',
+    SURF_ABI_PATH,
 ]
 
 

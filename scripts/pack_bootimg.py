@@ -58,6 +58,8 @@ def run_mtools(cmd: list[str]) -> str:
 def clone_or_copy(src: Path, dst: Path) -> None:
     """Use APFS copy-on-write clonefile (`cp -c`) when available, else shutil.copyfile."""
     if dst.exists():
+        if src.samefile(dst):
+            raise ValueError("The private payload must not overwrite its source")
         dst.unlink()
     res = subprocess.run(["cp", "-c", str(src), str(dst)], capture_output=True)
     if res.returncode != 0:
@@ -189,7 +191,11 @@ def main() -> None:
     ap.add_argument("--payload", type=Path, required=True)
     ap.add_argument("--darwinboot-efi", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
+    ap.add_argument("--ane", action="store_true", help="also publish the experimental ANE bridge (requires --npu)")
+    ap.add_argument("--npu", action="store_true", help="reserve CDSP memory and opt into the NPU on this RAM image")
     ap.add_argument("--gpu-backend", choices=("turnip", "nativemetal"), default="turnip")
+    ap.add_argument("--nativemetal-bundle", type=Path,
+                    help="test image only: use a signed local NMAdrenoMetal.bundle with its build receipt")
     ap.add_argument("--patched-payload", type=Path, default=None,
                     help="Keep patched payload at this path (default: use temporary clone on same volume)")
     ap.add_argument("--base", type=lambda s: int(s, 0), default=0x10000000)
@@ -198,6 +204,10 @@ def main() -> None:
     ap.add_argument("--tags-offset", type=lambda s: int(s, 0), default=0x100)
     ap.add_argument("--cmdline", default="")
     args = ap.parse_args()
+    if args.ane and not args.npu:
+        ap.error("--ane requires --npu")
+    if args.nativemetal_bundle and args.gpu_backend != "nativemetal":
+        ap.error("--nativemetal-bundle requires --gpu-backend nativemetal")
 
     verify_aarch64_pe(args.darwinboot_efi.read_bytes(), str(args.darwinboot_efi))
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -209,7 +219,10 @@ def main() -> None:
         inject_darwinboot(args.payload, patched, args.darwinboot_efi)
         if args.gpu_backend == "nativemetal":
             from nativemetal import inject
-            inject(patched)
+            inject(patched, local_bundle=args.nativemetal_bundle)
+        if args.npu:
+            from npu_payload import inject as inject_npu
+            inject_npu(patched, ane=args.ane)
         pack_and_verify(args.unixnu_efi, patched, args.output,
                         args.base, args.kernel_offset, args.ramdisk_offset, args.tags_offset, args.cmdline)
 

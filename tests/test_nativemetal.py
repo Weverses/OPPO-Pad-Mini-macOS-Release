@@ -80,6 +80,30 @@ class NativeMetalTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn("requires packing", result.stderr)
 
+    def test_local_bundle_requires_explicit_native_test_image(self):
+        for args in (["--gpu-backend", "nativemetal"], ["--output", "trial.img"]):
+            run = subprocess.run(["bash", "scripts/build_and_audit.sh", "--audit-only", "--nativemetal-bundle",
+                                  "NMAdrenoMetal.bundle", *args], cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("requires --gpu-backend nativemetal and an explicit --output", run.stderr)
+
+    def test_local_bundle_receipt(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(nm, "_codesign_cdhash", return_value=HASH), \
+                mock.patch.object(nm.subprocess, "run") as verify:
+            bundle = Path(td) / "NMAdrenoMetal.bundle"
+            bundle.mkdir()
+            receipt = Path(td) / "plugin-build.txt"
+            revision = "ab" * 20
+            receipt.write_text(f"source={revision}\ncdhash={HASH}\n")
+            self.assertEqual(nm.verify_build(bundle, receipt), (revision, HASH))
+            verify.assert_called_once_with(["codesign", "--verify", "--strict", str(bundle)], check=True)
+            receipt.write_text(f"source=HEAD\ncdhash={HASH}\n")
+            with self.assertRaisesRegex(RuntimeError, "source"):
+                nm.verify_build(bundle, receipt)
+            receipt.write_text(f"source={revision}\ncdhash={'0' * 40}\n")
+            with self.assertRaisesRegex(RuntimeError, "CDHash"):
+                nm.verify_build(bundle, receipt)
+
     def test_select_switches_one_entry_and_returns(self):
         for eol in ("\n", "\r\n"):
             cfg = TEMPLATE.replace("@KERNEL_ARGS@", "gpuprobe=1 autologin=1").replace("\n", eol)
@@ -136,6 +160,39 @@ class NativeMetalTests(unittest.TestCase):
             nm.build_bundle()
         run.assert_not_called()
         self.assertRegex(nm.REVISION, r"^([0-9a-f]{40}|NOT-PUBLISHED-YET)$")  # never a branch or a short id
+
+    def test_a829_build_and_cache(self):
+        self.assertEqual(nm.SOURCE, "https://github.com/Weverses/NativeMetal-A829.git")
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(nm, "WORK", Path(td)), \
+                mock.patch.object(nm, "_codesign_cdhash", return_value=HASH), \
+                mock.patch.object(nm.subprocess, "run") as run:
+            builds = []
+
+            def command(cmd, **kwargs):
+                if Path(cmd[0]).name == "build-bundle-a829":
+                    self.assertEqual(Path(cmd[0]), nm.WORK / "src/tools/build-bundle-a829")
+                    out = Path(cmd[1])
+                    self.assertFalse(out.exists())  # the A829 builder creates its own output directory
+                    (out / "NMAdrenoMetal.bundle").mkdir(parents=True)
+                    (out / "build.txt").write_text(f"source={nm.REVISION}\ncdhash={HASH}\n")
+                    builds.append(out)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            run.side_effect = command
+            bundle = nm.build_bundle()
+            self.assertTrue(bundle.is_dir())
+            self.assertEqual(len(builds), 1)
+            run.reset_mock()
+            self.assertEqual(nm.build_bundle(), bundle)
+            run.assert_called_once_with(["codesign", "--verify", "--strict", str(bundle)], check=True)
+            receipt = bundle.parent / "build.txt"
+            receipt.write_text(f"source={'0' * 40}\ncdhash={HASH}\n")
+            with self.assertRaisesRegex(RuntimeError, "source"):
+                nm.build_bundle()
+            receipt.write_text(f"source={nm.REVISION}\ncdhash={'0' * 40}\n")
+            with self.assertRaisesRegex(RuntimeError, "CDHash"):
+                nm.build_bundle()
+            self.assertEqual(len(builds), 1)
 
     def test_documents_name_the_pinned_source(self):
         source = nm.SOURCE.removesuffix(".git")

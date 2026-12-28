@@ -62,3 +62,6 @@
 0080-opd2515-ufs-page-lists.patch
 0081-opd2515-ufs-coherent-after-sleep.patch
 0082-upstream-owner-compat-inject.patch
+0099-opd2515-gpu-wait-idle.patch
+0100-opd2515-gpu-run-cookie.patch
+0101-opd2515-ane-client-profile.patch

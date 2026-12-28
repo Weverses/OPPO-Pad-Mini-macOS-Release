@@ -74,6 +74,13 @@ PENCHG_HOST_TEST_CPP = ROOT / "tests/penchg_host_test.cpp"
 DISP_IDLE_HOST_TEST_CPP = ROOT / "tests/disp_idle_host_test.cpp"
 STYLUS_HOST_TEST_CPP = ROOT / "tests/stylus_host_test.cpp"
 TELEMETRY_HOST_TEST_CPP = ROOT / "tests/telemetry_host_test.cpp"
+CDSP_RPC_HOST_TEST_CPP = ROOT / "tests/cdsp_rpc_host_test.cpp"
+NPU_HOST_TEST_CPP = ROOT / "tests/npu_host_test.cpp"
+ANE_BRIDGE_HOST_TEST_CPP = ROOT / "tests/ane_bridge_host_test.cpp"
+ANE_SERVICE_HOST_TEST_CPP = ROOT / "tests/ane_service_host_test.cpp"
+NPU_SLEEP_HOST_TEST_CPP = ROOT / "tests/npu_sleep_host_test.cpp"
+NPU_DMA_HOST_TEST_CPP = ROOT / "tests/npu_dma_host_test.cpp"
+NPU_RUNTIME_HOST_TEST_CPP = ROOT / "tools/tablet/OPDNativeNPU/host_test.cpp"
 COLOUR_HOST_TEST_CPP = ROOT / "tests/colour_host_test.cpp"
 USB_HOST_TEST_CPP = ROOT / "tests/usb_host_test.cpp"
 DP_HOST_TEST_CPP = ROOT / "tests/dp_host_test.cpp"
@@ -86,6 +93,8 @@ CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
 CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 CAMERA_USE_HOST_TEST_CPP = ROOT / "tests/camera_use_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
+AGX_HANDLE_INDEX_HOST_TEST_CPP = ROOT / "tests/agx_handle_index_host_test.cpp"
+AGX_SURFACE_SYNC_HOST_TEST_CPP = ROOT / "tests/agx_surface_sync_host_test.cpp"
 GPU_JOBS_HOST_TEST_CPP = ROOT / "tests/gpu_jobs_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
 AGX_NM_FALLBACK_HOST_TEST_CPP = ROOT / "tests/agx_nm_fallback_host_test.cpp"
@@ -225,6 +234,7 @@ def gate_a_binary_audit():
     for req_obj in (
         "Opd2515Wifi.o", "Opd2515WifiNet.o", "Opd2515Ethernet.late.o", "Opd2515UsbNet.late.o",
         "Opd2515Bluetooth.o", "Opd2515ThermalPower.o", "NativeKeyStoreEvents.late.o", "KeyStoreProbe.o",
+        "Opd2515Rproc.o", "Opd2515NpuDma.o", "Opd2515NpuService.late.o",
     ):
         if req_obj not in max_by_name:
             errs.append(f"Gate A: required built object missing: {req_obj}")
@@ -818,6 +828,13 @@ def gate_c_host_unit_test(
         ("disp_idle_host_test", DISP_IDLE_HOST_TEST_CPP),
         ("stylus_host_test", STYLUS_HOST_TEST_CPP),
         ("telemetry_host_test", TELEMETRY_HOST_TEST_CPP),
+        ("cdsp_rpc_host_test", CDSP_RPC_HOST_TEST_CPP),
+        ("npu_host_test", NPU_HOST_TEST_CPP),
+        ("ane_bridge_host_test", ANE_BRIDGE_HOST_TEST_CPP),
+        ("ane_service_host_test", ANE_SERVICE_HOST_TEST_CPP),
+        ("npu_sleep_host_test", NPU_SLEEP_HOST_TEST_CPP),
+        ("npu_dma_host_test", NPU_DMA_HOST_TEST_CPP),
+        ("npu_runtime_host_test", NPU_RUNTIME_HOST_TEST_CPP),
         ("colour_host_test", COLOUR_HOST_TEST_CPP),
         ("usb_host_test", USB_HOST_TEST_CPP),
         ("dp_host_test", DP_HOST_TEST_CPP),
@@ -830,6 +847,8 @@ def gate_c_host_unit_test(
         ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
         ("camera_use_host_test", CAMERA_USE_HOST_TEST_CPP),
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
+        ("agx_handle_index_host_test", AGX_HANDLE_INDEX_HOST_TEST_CPP),
+        ("agx_surface_sync_host_test", AGX_SURFACE_SYNC_HOST_TEST_CPP),
         ("gpu_jobs_host_test", GPU_JOBS_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
         ("agx_nm_fallback_host_test", AGX_NM_FALLBACK_HOST_TEST_CPP),
@@ -867,6 +886,37 @@ def gate_c_host_unit_test(
             if use_cache:
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
+
+    def _run_npu_script(label, script, deps, cc):
+        key = _compute_cache_key(label, [script, *deps], [cc])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        result = subprocess.run(["bash", str(script)], capture_output=True, text=True,
+                                env={**os.environ, "CC": cc, "UBSAN_OPTIONS": "halt_on_error=1"})
+        if result.returncode:
+            return label, "FAIL", f"Gate C ({label}): {result.stdout}\n{result.stderr}", False
+        out = result.stdout.strip()
+        if use_cache:
+            _write_gate_c_cache(label, key, out)
+        return label, "PASS", out, False
+
+    def _run_npu_dsp():
+        dsp = NPU_RUNTIME_HOST_TEST_CPP.parent / "dsp"
+        deps = [dsp.parent / "opd_npu.h", PKG_DIR / "Opd2515NpuAbi.h",
+                *sorted(p for p in dsp.iterdir() if p.suffix in {".h", ".c", ".cpp", ".inc"})]
+        return _run_npu_script("npu_dsp_host_test", dsp / "test-host.sh", deps, _host_cc(cxx=False))
+
+    def _run_npu_daemon():
+        # The simulator uses native arm64 Mach services, not the tablet's firmware.
+        src = NPU_RUNTIME_HOST_TEST_CPP.parent
+        sources = [ROOT / "tests/npu_daemon_test.cpp", src / "Stress.cpp",
+                   src / "daemon/opd-npud.cpp", src / "daemon/Simulator.cpp",
+                   *sorted((src / "dsp").glob("*.c"))]
+        deps = _collect_local_includes(sources, [src, PKG_DIR])
+        deps.extend([src / "daemon/build-sim.sh", src / "dsp/build-host.sh"])
+        return _run_npu_script("npu_daemon_test", ROOT / "tests/npu_daemon.sh", deps, "clang")
 
     def _run_iris():
         label = "iris_session_host_test"
@@ -1147,6 +1197,7 @@ def gate_c_host_unit_test(
             jobs.append(lambda l=label, p=src_path: _run_cpp(l, p))
             if src_path in (KEYSTORE_STATE_HOST_TEST_CPP, KEYSTORE_CONFIG_HOST_TEST_CPP):
                 jobs.append(lambda l=label, p=src_path: _run_cpp(l + "_non_macos", p, ("-DXNU_TARGET_OS_OSX=0",)))
+        jobs.append(_run_npu_dsp)
         if IRIS_SESSION_HOST_TEST_C.is_file():
             jobs.append(_run_iris)
         if IRIS_MEDIA_HOST_TEST_CPP.is_file():
@@ -1156,6 +1207,8 @@ def gate_c_host_unit_test(
         if TFA9866_CNT_HOST_TEST_CPP.is_file():
             jobs.append(_run_tfa_cnt)
 
+    if run_macos and platform.machine() == "arm64":
+        jobs.append(_run_npu_daemon)
     if run_macos and AUDIOX_HOST_TEST_C.is_file():
         jobs.append(_run_audiox)
 
@@ -1507,6 +1560,8 @@ def gate_c_host_unit_test(
     all_probe_suites = sorted((ROOT / "scripts/probes/suites").glob("*.suite"))
 
     for py_label, test_rel, watched_rels in (
+        ("test_cdsp_memory", "tests/test_cdsp_memory.py", ["board/opd2515/board.toml", "scripts/npu_payload.py", "scripts/pack_bootimg.py"]),
+        ("test_npu_package", "tests/test_npu_package.py", ["scripts/build_native_npu.py", "scripts/device_lease.py"]),
         ("test_nativemetal", "tests/test_nativemetal.py", [
             "scripts/nativemetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
             "scripts/prepare_runtime_inputs.py", "scripts/prepare_esp_upgrade.py", "scripts/build_and_audit.sh",

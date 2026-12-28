@@ -1,0 +1,20 @@
+{
+  "kernelcache_sha256": "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9",
+  "collection_slide": "0x1f000000000",
+  "bundle": "com.apple.iokit.IOSurface",
+  "bindings": {
+    "__ZN13IOSurfaceRoot4rootEv": "0xfffffe000aef1b04",
+    "__ZN13IOSurfaceRoot13lookupSurfaceEjP4task": "0xfffffe000aef3e80",
+    "__ZN9IOSurface25deviceCacheForAcceleratorEPvjj": "0xfffffe000aedff28",
+    "__ZNK9IOSurface21getCurrentDeviceCacheEv": "0xfffffe000aee2718",
+    "__ZN9IOSurface19getMemoryDescriptorEP9IOService": "0xfffffe000aee263c",
+    "__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE": "0xfffffe000aeee280",
+    "__ZN20IOSurfaceDeviceCache10setCurrentEv": "0xfffffe000aeee298",
+    "__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb": "0xfffffe000aeee2cc",
+    "__ZNK9IOSurface12getAllocSizeEv": "0xfffffe000aedf3d8",
+    "__ZNK9IOSurface13getBaseOffsetEv": "0xfffffe000aee2774",
+    "__ZN20IOSurfaceSharedEvent14retainFromTaskEP4taskj": "0xfffffe000aed74a8",
+    "__ZNK20IOSurfaceSharedEvent17getCompletedValueEv": "0xfffffe000aed7584",
+    "__ZN20IOSurfaceSharedEvent15signalCompletedEy": "0xfffffe000aed67c8"
+  }
+}

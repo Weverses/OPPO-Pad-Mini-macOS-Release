@@ -189,7 +189,7 @@ python3 scripts/nativemetal.py status     # 查看固定的提交、已编译和
 bash scripts/build_and_audit.sh           # 照常打包，之后的镜像两个驱动都有
 ```
 
-只需要 Command Line Tools（含 macOS 27 SDK）。Python、Meson、Ninja、Bison、Rust 和 Mesa 按哈希下载到 `work/nativemetal/`，不装进系统，不需要 root；共约 2 GB，删掉该目录就清干净。全新生成运行时输入时，也可以用 `prepare_runtime_inputs.py build-gpu-and-trust --with-nativemetal` 一步完成。
+首次构建需先准备[下列工具链](#nativemetal-供应链与更新规则)。首次切换至 A829 版本时需重编内核，不能只重打包旧镜像。全新生成运行时输入时，也可以用 `prepare_runtime_inputs.py build-gpu-and-trust --with-nativemetal` 一步完成。
 
 **2. 打开**（二选一）
 
@@ -221,21 +221,30 @@ bash scripts/build_and_audit.sh           # 照常打包，之后的镜像两个
 
 **已知限制**：RAM 镜像不要用于首次初始化、导入运行时或升级 ESP。连续运行 2 小时以上还没有测过。
 
+#### NativeMetal 和 Hexagon 的可选 RAM 镜像
+
+驱动固定在 `e7742ea`（leap11、Core Image 运行时编译修复和 MPS 卸载）。2026-12-28 的实况文本测试使用了 `c708ef0` 上应用相同驱动源码修改的本地签名包，非发布二进制。
+
+[Geekbench 7.1.2 测试记录](https://github.com/Weverses/NativeMetal-A829/blob/e7742eadb36e5265527a0b6e1645ee2b67c8d452/A829.md#opd2515-ram-test-on-27-december-2026)：驱动 `990be57`、实验内核 `2833fb64-d69b9127` 冷启动后，纯 GPU 为 **22,749**，启用 Hexagon 卸载为 **23,950**。这两次跑分和下文链接中的实况文本结果都来自移植前的 RAM 镜像；本次基于 `55fb074` 的主线组合尚未在真机复测。
+
+1. 先按[计算套件说明](CDSP_NPU.md#准备计算套件)准备自己的原厂固件和运行时。仅构建 GPU 驱动无需这些 NPU 输入。
+2. 用 `bash scripts/build_and_audit.sh --gpu-backend nativemetal --npu --output out/hexagon/opd2515-npu.img` 构建对照镜像，保留它用于结束实验。MPS 卸载默认关闭，需按[驱动说明](https://github.com/Weverses/NativeMetal-A829/blob/e7742eadb36e5265527a0b6e1645ee2b67c8d452/objc/NativeAdrenoMetalV2/npu/README.md)为应用单独启用。
+3. 测试[系统实况文本](../tools/tablet/OPDNativeNPU/ane/README.md)时另加 `--ane` 并换用独立输出目录。该接口只用于临时服务；撤回后系统可能继续引用旧模型，必须切回对照镜像。
+
 #### NativeMetal 供应链与更新规则
 
-[`scripts/nativemetal.py`](../scripts/nativemetal.py) 只在执行 `build`、`add`、`--with-nativemetal` 或 `--gpu-backend nativemetal` 时下载并运行外部代码。默认构建、CI 和 Gate C 都不运行它。它以当前用户的权限运行，不是沙箱；不接受这些来源时，继续使用默认驱动即可。
+[打包工具](../scripts/nativemetal.py)只在显式选择 NativeMetal 构建、添加或打包时才需要外部源码。默认构建和 Gate C 不运行外部构建脚本。首次构建需联网；[A829 构建入口](https://github.com/Weverses/NativeMetal-A829/blob/e7742eadb36e5265527a0b6e1645ee2b67c8d452/tools/build-bundle-a829)由 Weverses 维护，不是 UniXNU 官方发行版。脚本以当前用户权限运行，临时目录不是沙箱。建议在没有发布凭据的环境中审阅并构建。
 
-| 输入 | 固定方式 |
+需要完整 Xcode 和 macOS 27 SDK、Python 3.11 以上（Mako、PyYAML、packaging）、Meson、Ninja、Flex、Bison 3、llvm-objcopy 和 mtools。用 `rustup toolchain install 1.98.0 -c rust-src` 准备 Rust。工具在 `work/nativemetal/` 按提交缓存构建结果。每次使用都核对 `build.txt` 的完整源码提交和 CDHash，并执行 `codesign --verify --strict`。本地 ad hoc 签名只验证完整性，不认证发布者。`--checkout DIR` 供开发者使用本地提交，不能把它的结果当成固定提交的实测。
+
+| 输入 | 固定方式与执行范围 |
 |---|---|
-| [GuangYiDing/NativeMetal](https://github.com/GuangYiDing/NativeMetal) 的 `opd2515` 分支（同步自贡献者 `Songyt1110/NativeMetal` 的 OPD2515 适配），由项目维护者镜像托管，不是 UniXNU 的官方发行版 | `REVISION` 写完整提交，不跟随分支。改动基于 [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)，来源和许可见该仓的 `NOTICE` |
-| Mesa `1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49` | 核对 Git tree `b7eb8787f9d499670539a56cf22f57748a579eae`，再应用该仓 `patches/` 里的补丁。`MESA_REMOTE` 只改变下载地址，不取消校验 |
-| Python、Meson、Ninja、Mako、MarkupSafe、PyYAML、packaging、Bison、Rust 1.98.0，以及 UniXNU 的 `rust-pac-rewrite.py` | 该仓 `manifests/bundle_downloads.txt` 逐个写明地址和 SHA-256，不符就停止 |
-| Rust 依赖 | 该仓没有外部 crate；标准库的依赖取自 Rust 源码包，编译时不联网 |
-| 编译器和 SDK | 由本机的 Command Line Tools 提供，未固定；版本写进 `build.txt` |
+| [NativeMetal-A829](https://github.com/Weverses/NativeMetal-A829/tree/e7742eadb36e5265527a0b6e1645ee2b67c8d452) | 按 `REVISION` 检出完整提交 `e7742eadb36e5265527a0b6e1645ee2b67c8d452`，不跟随分支。入口会加载 `tools/a830-build-config` 和 `tools/a830-pac`，编译仓内 C、C++、Objective-C++ 和 Rust 源码。 |
+| Mesa | 默认从 [Chromium 镜像](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49) 获取 `1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49`，核对 Git tree `b7eb8787f9d499670539a56cf22f57748a579eae` 后应用 A829 的 `patches/0003` 至 `0011`，用 Meson/Ninja 构建。设置 `MESA_REMOTE` 仅改变来源，不取消校验。 |
+| [UniXNU 的 rust-pac-rewrite.py](https://github.com/UniXNU/UniXNU/blob/c7c6964d4ec5d4a2d7d9291b32cfa7e3ace31e3e/scripts/rust-pac-rewrite.py) | 从固定提交下载，执行前比对 SHA-256 `a138b706f0738124472322643ec55738d980bbeef5a65f2f73465e9ea21ec48a`，用于处理链接产物。 |
+| 主机工具链 | Cargo 使用 Rust 1.98.0、`--locked` 和 `-Z build-std`。标准库构建可能联网获取依赖。Xcode、SDK、Python 包、`LLVM_OBJCOPY` 等由构建者提供，未由本仓完整锁定。 |
 
-固定提交便于复核，但不能证明代码安全，也不保证在不同的 Mac 上逐字节相同。插件是本地 ad hoc 签名，`codesign --verify --strict` 只检查完整性。只有它的 CDHash 会加入信任缓存。
-
-**更新**：在 PR 里写明旧提交和新提交，审阅两者之间的全部差异，重点看下载地址、构建脚本和补丁。改 `REVISION`，重跑 Gate C，在真机上跑驱动自带的测试并确认能退回默认驱动。校验失败时停止，不改用浮动版本。如果项目希望由维护者掌握来源，只需把 `SOURCE` 换成维护者的镜像仓，提交号不变。
+**更换来源或更新提交**：列出新旧提交，审阅源码、下载地址、脚本、补丁和锁文件。同步更新 `REVISION`、本节、NOTICE、两份第三方声明及发行清单。重跑 Gate C，用同一份输入检查默认镜像和试验镜像的签名、信任模块、启动参数与回退。注明真机实际验证的版本。校验失败就停止，不能退回浮动分支。
 
 RAM 镜像和启动路由的做法来自 Weverses 的 [PR #137](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/137)。
 

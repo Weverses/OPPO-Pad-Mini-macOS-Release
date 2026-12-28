@@ -27,6 +27,13 @@ enum { kAGXNmfbNone = 0, kAGXNmfbCleared, kAGXNmfbStrike, kAGXNmfbOff };
 enum { kAGXNmfbLookDone = 0, kAGXNmfbLookAgain, kAGXNmfbLookHung };
 enum { kAGXNmfbLookSeconds = 5, kAGXNmfbHungSeconds = 60 };
 
+/* Sample once at open: falling back does not revoke any earlier bind. */
+static inline bool
+agx_offer_surface_bind(const struct agx_nmfb *s, bool enabled, bool cpulock)
+{
+	return enabled && cpulock && __atomic_load_n(&s->off, __ATOMIC_ACQUIRE) == 0;
+}
+
 /* true: this is a new render server, and somebody has to look after it (agx_nmfb_look) */
 static inline bool
 agx_nmfb_told(struct agx_nmfb * s, int pid, uint32_t swaps)
@@ -53,7 +60,7 @@ agx_nmfb_left(struct agx_nmfb * s, int pid, uint32_t swaps, bool armed)
 	}
 	s->strikes++;
 	if (armed && s->strikes >= 2 && s->off == 0) {
-		s->off = 1;
+		__atomic_store_n(&s->off, 1u, __ATOMIC_RELEASE);
 		return kAGXNmfbOff;
 	}
 	return kAGXNmfbStrike;
@@ -73,7 +80,7 @@ agx_nmfb_look(struct agx_nmfb * s, int pid, uint32_t swaps, bool screen_off, boo
 	if (s->dark < kAGXNmfbHungSeconds) {
 		return kAGXNmfbLookAgain;
 	}
-	s->off = 1;
+	__atomic_store_n(&s->off, 1u, __ATOMIC_RELEASE);
 	s->pid = 0;
 	return kAGXNmfbLookHung;
 }

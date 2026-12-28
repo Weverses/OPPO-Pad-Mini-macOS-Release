@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: APSL-2.0
+# OPD2515: Read a CPU dispatch timestamp without keeping a thread pointer or modifying context switches.
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -10003,3 +10003,25 @@
+ #endif /* !SCHED_TEST_HARNESS */
+ 
+ #endif /* DEVELOPMENT || DEBUG */
++
++#if !SCHED_TEST_HARNESS
++/* Only compare a dispatch with itself. A preemption, migration or block
++ * ends the opportunity. This is never a thread identity or a reference. */
++uint64_t opd2515_gpu_run_cookie(unsigned cpu, int capture);
++uint64_t
++opd2515_gpu_run_cookie(unsigned cpu, int capture)
++{
++	if (cpu >= 8u) {
++		return 0;
++	}
++	uint64_t result = 0;
++	disable_preemption();
++	processor_t p = processor_array[cpu];
++	if (p != PROCESSOR_NULL && (!capture || p == current_processor()) &&
++	    p->state == PROCESSOR_RUNNING) {
++		result = (__atomic_load_n(&p->last_dispatch, __ATOMIC_RELAXED) << 3) | cpu;
++	}
++	enable_preemption();
++	return result;
++}
++#endif

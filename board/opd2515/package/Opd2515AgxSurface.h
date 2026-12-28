@@ -18,9 +18,12 @@
  *     program;
  *   - the control function waits for that fence, at most 250 ms (50 ms in the compositor), and never takes a lock of the driver.
  *
- * Who counts as the last writer: ONLY an access with both bits, read and write (3). Write without read (2) means "may be written":
+ * For metadata imports ONLY an access with both bits, read and write (3), identifies the last writer. Write without read (2) means "may be written":
  * the client's residency sets name what shaders can reach, not what they write, and the kernel cleans and invalidates the CPU's
  * cache for it as for a write, but nobody waits for it. Otherwise every lock would wait for everything that is resident.
+ *
+ * Method 22 imports instead promise to wait for both 2 and 3. Without a complete manifest every method 22 import
+ * of the submitting connection is a possible writer. The distinction belongs to the import, never to the shared cache.
  *
  * Order of the two sides, without a common lock. The driver: note the fence, full barrier, look whether the cache is the current
  * one, make it so if not. The lock: take the current one off (under the surface's lock), full barrier, read the fence. So either
@@ -96,7 +99,40 @@ struct Table {
     uint32_t size;          // a power of two
     uint32_t used, full;    // now, and how often there was no room
 };
-constexpr uint32_t kTableEntries = 1024u;   // 24 KiB, made at the first name
+constexpr uint32_t kTableEntries = 1024u;   // made at the first name
+
+// Method 22 is an acknowledgement, unlike the advisory metadata name. No reply bytes.
+struct BindRequest {
+    uint64_t handle;
+    uint32_t surface_id, reserved;
+};
+static_assert(sizeof(BindRequest) == 16, "method 22 wire size");
+inline bool decodeBind(const void *in, uint32_t bytes, BindRequest &b) {
+    if (!in || bytes != sizeof(b)) return false;
+    __builtin_memcpy(&b, in, sizeof(b));
+    return b.handle != 0 && b.surface_id != 0 && b.reserved == 0;
+}
+
+// Protected by the connection lock. A successful bind cannot be undone by a later SetMetadata.
+struct Binding {
+    uint32_t watch;     // table index + 1, zero if unnamed
+    uint32_t boundId;   // nonzero only for method 22
+
+    bool accepts(uint32_t candidate, uint32_t id, bool bind) const {
+        if (!candidate) return false;
+        if (boundId) return boundId == id && watch == candidate;
+        return !bind || !watch || watch == candidate;
+    }
+
+    bool written(uint32_t access, bool scoped) const {
+        if (!watch) return false;
+        return boundId ? !scoped || invalidatesCpuLines(access) : isLastWriter(access);
+    }
+};
+
+inline bool canBind(bool imported, bool mapped, bool writable, bool snooped) {
+    return imported && mapped && writable && snooped;
+}
 
 inline void *goneKey() { return reinterpret_cast<void *>(static_cast<uintptr_t>(1)); }
 inline uint32_t slotOf(const Table &t, const void *cache) {
@@ -208,6 +244,7 @@ struct Stats {
     uint32_t marks;                 // times a cache was made the current one
     uint32_t asked, waited, late;   // waits asked for; the GPU was not done yet; it was not done in time either
     uint64_t waitedAbs, longestAbs;
+    uint32_t binds, unscoped, signals;
 };
 
 template <class Os>
@@ -237,6 +274,7 @@ void control(Os &os, const Table &t, Stats &s, void *cache, uint32_t operation, 
         SignalRequest *const r = reinterpret_cast<SignalRequest *>(static_cast<uintptr_t>(argument));
         waitForWriter(os, t, s, cache);
         os.signal(r->event, r->value);
+        __atomic_add_fetch(&s.signals, 1u, __ATOMIC_RELAXED);
         r->result = 0;
     }
 }
@@ -290,6 +328,86 @@ void wrote(Os &os, Table &t, Stats &s, int slot, uint32_t fence) {
     }
     os.markValid(t.entries[slot].cache);
 }
+
+// A candidate owns one table reference. Commit under the connection lock, then detach the returned
+// reference outside it. On a racing close or a conflicting name the candidate itself goes back.
+inline bool install(Binding *binding, uint32_t candidate, uint32_t id, bool bind,
+                    uint32_t &watching, uint32_t &bound, uint32_t &release, bool accepting = true) {
+    release = candidate;
+    if (!accepting || !binding || !binding->accepts(candidate, id, bind)) return false;
+    release = binding->watch;
+    if (!binding->watch) ++watching;
+    binding->watch = candidate;
+    if (bind && !binding->boundId) {
+        binding->boundId = id;
+        ++bound;
+    }
+    return true;
+}
+
+inline uint32_t remove(Binding &binding, uint32_t &watching, uint32_t &bound) {
+    const uint32_t watch = binding.watch;
+    if (watch) --watching;
+    if (binding.boundId) --bound;
+    binding = {};
+    return watch;
+}
+
+// Snapshot the touched slots before releasing the connection lock. One temporary reference per
+// cache, even with aliases, an incomplete manifest or more imports than fit in a stack array.
+struct Writes {
+    uint64_t slots[kTableEntries / 64u];
+
+    void add(Table &t, const Binding &binding) {
+        const uint32_t slot = binding.watch - 1u;
+        const uint64_t bit = uint64_t(1) << (slot % 64u);
+        uint64_t &word = slots[slot / 64u];
+        if (!(word & bit)) {
+            hold(t, static_cast<int>(slot));
+            word |= bit;
+        }
+    }
+
+    // Both wire formats have the same 16-byte prefix. An incomplete list still names
+    // metadata writers, but cannot exclude any explicit import, even for plain Submit.
+    template <class Bo, class View, class Find>
+    void collect(Table &t, Stats &stats, Bo *bos, uint32_t count, uint32_t bound,
+                 const View &view, uint32_t fence, Find find, bool metadata = true) {
+        // Turning off advisory tracking does not revoke a method-22 promise.
+        if (!metadata && !bound) return;
+        for (uint32_t i = 0; i < view.acc_count; ++i) {
+            struct { uint64_t handle; uint32_t offset, flags; } a;
+            __builtin_memcpy(&a, view.acc + i * view.acc_stride, sizeof(a));
+            const uint32_t access = a.flags >> 30;
+            if (!invalidatesCpuLines(access)) continue;
+            Bo *bo = find(a.handle);
+            if (bo && (metadata || bo->binding.boundId) && bo->binding.written(access, true)) {
+                add(t, bo->binding);
+                if (bo->binding.boundId) bo->fence = fence;
+            }
+        }
+        if (view.scoped || !bound) return;
+        __atomic_add_fetch(&stats.unscoped, 1u, __ATOMIC_RELAXED);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (bos[i].binding.written(0, false)) {
+                add(t, bos[i].binding);
+                bos[i].fence = fence;
+            }
+        }
+    }
+
+    template <class Os>
+    void publish(Os &os, Table &t, Stats &s, uint32_t fence) {
+        for (uint32_t w = 0; w < kTableEntries / 64u; ++w) {
+            while (slots[w]) {
+                const int slot = static_cast<int>(64u * w) + __builtin_ctzll(slots[w]);
+                slots[w] &= slots[w] - 1u;
+                wrote(os, t, s, slot, fence);
+                detach(os, t, slot);
+            }
+        }
+    }
+};
 
 }  // namespace opd2515_surface
 

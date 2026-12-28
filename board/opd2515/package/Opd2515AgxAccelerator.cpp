@@ -47,6 +47,8 @@
  * plain form instead of Turnip's (hakios_iceland_gpu.c agx_full_form). iceagx_cc=0 keeps Query's flag 2 (owned-coherent)
  * off (agx_owned_coherent). iceagx_impclean=0 (KFIX; default 1) cleans no import's CPU lines (agx_import_clean).
  * iceagx_impinval=0 (KINV; default 1) leaves writable imports' CPU lines alone after the GPU's completion (agx_impinval).
+ * agx-surfsync=1 (default 0; console: gpu surfsync on|off, for connections made from then on): a CPU lock of an IOSurface
+ * waits for the GPU's writes to it, so NativeMetal hands a frame on without waiting (agx_surface_control).
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -69,14 +71,18 @@
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
+#include <machine/cpu_number.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
 #include <sys/signal.h>
 #include <vm/memory_types.h>
 #include "Opd2515AgxBoHold.h"
+#include "Opd2515AgxHandleIndex.h"
 #include "Opd2515AgxNmFallback.h"
 #include "Opd2515AgxSurface.h"
+#include "Opd2515PowerProto.h"
+#include "Opd2515GpuLatency.h"
 
 #if defined(XNU_TARGET_OS_OSX)
 
@@ -252,6 +258,9 @@ enum : uint32_t {
 	kAGXParamsManifestSeed = 16,    /* Query flag: a manifest's cpu_tag skips a range already cleaned at that tag */
 	kAGXParamsStatusPage = 32,      /* Query flag: the 'STAT' page (IOConnectMapMemory64, read-only) */
 	kAGXParamsManifestFlex = 64,    /* Query flag: method 21 */
+	kAGXParamsImportRwCoherent = 128, /* Query flag: a writable import of write-back pages is IO-coherent (NativeMetal abi.rs) */
+	kAGXParamsComputeResume = 1u << 17, /* WaitFence: zero-time compute handoff after retirement */
+	kAGXParamsSurfaceSync = 1u << 16, /* Query flag of this kernel: method 22, the CPU's lock of a bound surface waits */
 	kAGXParamsSurfaceLockWaits = 1u << 24, /* Query flag: IOSurfaceLock waits for the GPU's last write (Opd2515AgxSurface.h). A client
 	                                  that sees it need not finish its writes itself before it reports them scheduled */
 	kAGXStatType = 0x53544154,      /* 'STAT' */
@@ -265,9 +274,10 @@ enum : uint32_t {
 	/* NMPREP (owner D4, 4 Dec): NativeMetal's numbers (b17c4b7 abi.rs:46-48; Adreno740 a8a41de NativeAdrenoABI.h:34-35).
 	 * KFP (6 Dec): served by AGXDeviceUserClient::manifest with agx-kfp (built in =1), outside the tables of 1..18;
 	 * with agx-kfp=0 as before: above kAGXMethods, Unsupported */
-	mSubmitManifest, mGetSurfaceGen, mSubmitManifestFlex
+	mSubmitManifest, mGetSurfaceGen, mSubmitManifestFlex,
+	mBindSurface            /* this kernel's own (kAGXParamsSurfaceSync) */
 };
-static_assert(mNote == 18 && mSubmitManifest == 19 && mSubmitManifestFlex == 21, "ABI v2 methods");
+static_assert(mNote == 18 && mSubmitManifest == 19 && mSubmitManifestFlex == 21 && mBindSurface == 22, "ABI v2 methods");
 struct AGXAbiParams {           /* NativeAdrenoAbiParams */
 	uint32_t abi_version, input_bits, output_bits, flags;
 	uint64_t max_bo_bytes;
@@ -371,7 +381,7 @@ struct AGXGpu {
 	void (*space_destroy)(uint32_t space);
 	int (*map)(uint32_t space, uint64_t va, const uint64_t * pa, uint32_t pages, bool read_only);
 	int (*unmap)(uint32_t space, uint64_t va, uint64_t size);
-	int (*submit)(uint32_t space, const uint64_t * ib, const uint32_t * dwords, uint32_t n, uint32_t * fence);
+	int (*submit)(uint32_t space, const uint64_t * ib, const uint32_t * dwords, uint32_t n, uint32_t * fence, uint64_t resumeNs, OpdGpuLat *lat);
 	bool (*done)(uint32_t fence);
 	int (*wait)(uint32_t fence, uint32_t ms);
 	uint64_t (*ticks)(void);
@@ -380,6 +390,9 @@ struct AGXGpu {
 
 extern "C" {
 bool opd2515_gpu_agx_up(void);
+bool opd2515_gpu_pair_enabled(void);
+void opd2515_gpu_pair_resume(opd2515_power::GpuResumeStream *stream, uint32_t fence, bool blocked);
+void opd2515_gpu_pair_submit(opd2515_power::GpuWaitBurst *burst, bool drained, uint64_t edge);
 int opd2515_gpu_space_create(uint32_t * space);
 void opd2515_gpu_space_owner(uint32_t space, const char * name, int pid, bool compositor);
 void opd2515_gpu_space_destroy(uint32_t space);
@@ -387,9 +400,10 @@ int opd2515_gpu_agx_map(uint32_t id, uint64_t va, const uint64_t * pa, uint32_t 
 int opd2515_gpu_agx_map_cc(uint32_t id, uint64_t va, const uint64_t * pa, uint32_t pages, bool read_only, bool cached);
 uint32_t opd2515_gpu_agx_cc(void);
 int opd2515_gpu_unmap(uint32_t space, uint64_t gpuva, uint64_t size);
-int opd2515_gpu_agx_submit(uint32_t id, const uint64_t * ib, const uint32_t * dwords, uint32_t n, uint32_t * fence);
+int opd2515_gpu_agx_submit(uint32_t id, const uint64_t * ib, const uint32_t * dwords, uint32_t n, uint32_t * fence, uint64_t resumeNs, OpdGpuLat *lat);
 bool opd2515_gpu_agx_done(uint32_t fence);
 int opd2515_gpu_wait(uint32_t fence, uint32_t ms);
+int opd2515_gpu_wait_consumer(uint32_t fence, uint32_t ms, uint64_t edge);
 uint64_t opd2515_gpu_agx_ticks(void);
 void opd2515_gpu_agx_facts(uint32_t * chip, uint32_t * gmem_bytes, uint64_t * gmem_base, uint64_t * trap, uint64_t * va_start, uint64_t * va_size);
 unsigned int ml_phys_read_word(vm_offset_t paddr);
@@ -517,7 +531,7 @@ agx_soft_pa(uint32_t space, uint64_t va)
 }
 
 static int
-agx_soft_submit(uint32_t space, const uint64_t * ib, const uint32_t * dwords, uint32_t n, uint32_t * fence)
+agx_soft_submit(uint32_t space, const uint64_t * ib, const uint32_t * dwords, uint32_t n, uint32_t * fence, uint64_t, OpdGpuLat *)
 {
 	if (space >= 8 || !agx_soft[space].used) {
 		return -1;
@@ -1057,7 +1071,7 @@ struct AGXBo {
 	uint32_t meta_bytes;
 	char meta[64];
 	uint64_t wc_event;              /* iceagx_wcscan=2: absolute time of the last view event (map, mapping, last unmap) */
-	uint32_t watch;                 /* an import whose IOSurface the client named: its place in agx_watched + 1; 0: none */
+	opd2515_surface::Binding binding;
 };
 
 /*
@@ -1368,7 +1382,24 @@ void agx_event_signal(IOSurfaceSharedEvent *, uint64_t value) __asm("__ZN20IOSur
 static opd2515_surface::Table agx_watched;      /* its entries are made at the first name */
 static opd2515_surface::Stats agx_watch_stats;
 static IOLock * agx_watched_lock;               /* watch() and drop() only: neither a CPU lock nor a submission needs it */
-static uint32_t agx_cpulock = 1;                /* `gpu cpulock on|off`; off: no surface is asked for, marked or waited for */
+static uint32_t agx_cpulock = 1;                /* `gpu cpulock on|off`; off: stop accepting names; honor existing explicit bindings */
+
+/* Route fallback affects later opens only. Existing bindings live until their BO or connection goes away. */
+static struct agx_nmfb agx_nmfb_live;
+static uint32_t agx_sync_setting;   /* 0: boot argument not read, 1: off, 2: on */
+static bool
+agx_surfsync(void)
+{
+	uint32_t setting = __atomic_load_n(&agx_sync_setting, __ATOMIC_ACQUIRE);
+	if (setting == 0) {
+		uint32_t on = 0;
+		(void)PE_parse_boot_argn("agx-surfsync", &on, sizeof(on));
+		if (__atomic_compare_exchange_n(&agx_sync_setting, &setting, on ? 2u : 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			return on != 0;
+		}
+	}
+	return setting == 2;
+}
 
 static void agx_surface_control(void * accelerator, IOSurfaceDeviceCache * cache, unsigned operation, unsigned long long argument,
     unsigned long long);
@@ -1376,7 +1407,7 @@ static void agx_surface_control(void * accelerator, IOSurfaceDeviceCache * cache
 struct AGXSurfaceOs {
 	void * accelerator;
 
-	bool done(uint32_t fence) { return __atomic_load_n(&agx_cpulock, __ATOMIC_RELAXED) == 0 || opd2515_gpu_agx_done(fence); }
+	bool done(uint32_t fence) { return opd2515_gpu_agx_done(fence); }
 	int wait(uint32_t fence, uint32_t ms) { return opd2515_gpu_wait(fence, ms); }
 	uint32_t limitMs(void)
 	{
@@ -1462,9 +1493,15 @@ agx_surface_watch(void * accelerator, uint32_t id, task_t task, const opd2515_su
 		if (agx_watched.entries == NULL) {
 			opd2515_surface::Entry * e = IONewZero(opd2515_surface::Entry, opd2515_surface::kTableEntries);
 
-			agx_watched_lock = e != NULL ? IOLockAlloc() : NULL;
-			agx_watched.size = opd2515_surface::kTableEntries;
-			__atomic_store_n(&agx_watched.entries, agx_watched_lock != NULL ? e : NULL, __ATOMIC_RELEASE);
+			if (e != NULL) {
+				agx_watched_lock = IOLockAlloc();
+				if (agx_watched_lock != NULL) {
+					agx_watched.size = opd2515_surface::kTableEntries;
+					__atomic_store_n(&agx_watched.entries, e, __ATOMIC_RELEASE);
+				} else {
+					IODelete(e, opd2515_surface::Entry, opd2515_surface::kTableEntries);
+				}
+			}
 		}
 		IOLockUnlock(agx_clients_lock);
 	}
@@ -1475,9 +1512,6 @@ agx_surface_watch(void * accelerator, uint32_t id, task_t task, const opd2515_su
 			__atomic_add_fetch(&agx_watch_stats.other, 1, __ATOMIC_RELAXED);
 			surface->release();
 		}
-	}
-	if (slot < 0) {
-		__atomic_add_fetch(&agx_watch_stats.refused, 1, __ATOMIC_RELAXED);
 	}
 	return (uint32_t)(slot + 1);
 }
@@ -1492,7 +1526,7 @@ opd2515_agx_cpulock(int on)
 	uint64_t all = 0, longest = 0;
 
 	if (on >= 0) {
-		__atomic_store_n(&agx_cpulock, on != 0 ? 1u : 0u, __ATOMIC_RELAXED);
+		__atomic_store_n(&agx_cpulock, on != 0 ? 1u : 0u, __ATOMIC_RELEASE);
 	}
 	absolutetime_to_nanoseconds(s.waitedAbs, &all);
 	absolutetime_to_nanoseconds(s.longestAbs, &longest);
@@ -1519,9 +1553,15 @@ class AGXDeviceUserClient : public IOUserClient
 	uint32_t space_;
 	bool live_, closed_, stopped_;
 	AGXBo * bos_;
-	uint32_t cap_, count_;          /* slots, live objects; a CPU-map token is a slot's index + 1 */
+	uint32_t cap_, count_;          /* slots (a power of two), live objects; a CPU-map token is a slot's index + 1 */
+	AgxHandleIndex index_;          /* where a handle's slot was seen last (lock_ held) */
+	uint32_t probe_;                /* where the search for a free slot goes on */
+	bool cleanable_;                /* an import whose lines need cleaning was mapped once */
 	uint64_t next_;                 /* the next handle */
 	uint32_t last_;                 /* this connection's last fence */
+	uint32_t previous_;             /* computation immediately before a synchronization tail */
+	opd2515_power::GpuWaitBurst burst_;
+	opd2515_power::GpuResumeStream resumes_;
 	uint32_t made_, imports_, submits_;     /* buffers made (of them imported), submissions: the line at its end */
 	uint64_t ibs_;
 	uint64_t look_;                 /* absolute time its submissions spent looking at its buffers' page attributes */
@@ -1546,11 +1586,12 @@ class AGXDeviceUserClient : public IOUserClient
 	 */
 	uint32_t kfp_, mSubs_, mEntries_, mBad_, mSkips_, mUntagged_, rMan_[5];
 	uint64_t mCleanKb_, rCleanKb_;
-	IOReturn manifest(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize);
+	IOReturn manifest(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize, OpdGpuLat *lat);
 	void scopedClean(const AGXSubmitView * s);
-	uint32_t watching_;             /* imports ever named by this client: none, and a submission has nothing to note */
-	void nameImport(uint64_t handle, uint32_t id);
-	void noteWrites(const AGXSubmitView * s, uint32_t fence);
+	bool surfsync_;                 /* method 22 negotiated for this connection only */
+	uint32_t watching_, bound_;     /* named imports; of those, explicit bindings */
+	IOReturn nameImport(uint64_t handle, uint32_t id, bool bind);
+	void publishWrites(const AGXSubmitView &s, uint32_t fence);
 	/* KFIX (iceagx_impclean): on for this connection; submissions that cleaned imports, their pages, time, longest */
 	bool impclean_;
 	uint32_t cleanSubs_;
@@ -1576,9 +1617,10 @@ class AGXDeviceUserClient : public IOUserClient
 	uint32_t dw_[kAGXMaxBuffers];
 	AGXDeviceUserClient * link_;
 	IOReturn run(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize);
-	IOReturn live(uint32_t method, const void * in, void * out, const AGXSubmitView * view = NULL);
+	IOReturn live(uint32_t method, const void * in, void * out, const AGXSubmitView * view, OpdGpuLat *lat);
 	AGXBo * find(uint64_t handle);
 	AGXBo * slot(void);
+	void noted(const AGXBo * bo);
 	void unmapAll(bool wait);
 	bool shut(void);
 	bool releaseBo(IOMemoryDescriptor * memory, IOMemoryDescriptor * view, AgxBoHoldNode * hold, uint64_t bytes, bool owned, bool cc = false);
@@ -1949,6 +1991,25 @@ AGXDeviceUserClient::usbconDump(void)
 	sm8845_usbcon_printf("[agx] END clients=%u busy=%u\r\n", total, busy);
 }
 
+/* gpu surfsync [status|on|off]: the switch is sampled at open, the counters cover both protocols. */
+extern "C" void opd2515_agx_surfsync(int on);
+extern "C" void
+opd2515_agx_surfsync(int on)
+{
+	if (on >= 0) {
+		__atomic_store_n(&agx_sync_setting, on ? 2u : 1u, __ATOMIC_RELEASE);
+	}
+	const auto &s = agx_watch_stats;
+	const uint32_t waits = __atomic_load_n(&s.waited, __ATOMIC_RELAXED);
+	uint64_t mean = 0, longest = 0;
+	absolutetime_to_nanoseconds(waits ? __atomic_load_n(&s.waitedAbs, __ATOMIC_RELAXED) / waits : 0, &mean);
+	absolutetime_to_nanoseconds(__atomic_load_n(&s.longestAbs, __ATOMIC_RELAXED), &longest);
+	sm8845_usbcon_printf("\r\n[agx] surfsync=%u (new connections) ready=%u surfaces=%u binds=%u refused=%u marks=%u unscoped=%u "
+	    "cpuwaits=%u(%lluus,max=%lluus) signals=%u timeouts=%u\r\n", agx_surfsync() ? 1u : 0u,
+	    __atomic_load_n(&agx_watched.entries, __ATOMIC_ACQUIRE) != NULL ? 1u : 0u, agx_watched.used, s.binds, s.refused,
+	    s.marks, s.unscoped, waits, (unsigned long long)(mean / 1000), (unsigned long long)(longest / 1000), s.signals, s.late);
+}
+
 extern "C" void opd2515_agx_usbcon_dump(void);
 extern "C" void
 opd2515_agx_usbcon_dump(void)
@@ -2004,12 +2065,17 @@ AGXDeviceUserClient::mount(void)
 			if (bos_ == NULL) {
 				gpu_->space_destroy(space_);
 				r = kIOReturnNoMemory;
+			} else {
+				index_.entry = IONewZero(uint32_t, cap_ / 2 * AgxHandleIndex::kWays);
+				index_.sets = index_.entry != NULL ? cap_ / 2 : 0;
 			}
 		}
 		if (r == kIOReturnSuccess) {
 			if (gpu_ == &agx_a840) {
 				opd2515_gpu_space_owner(space_, name_, pid_, agx_is_render_server(name_, sizeof(name_)));
 			}
+			surfsync_ = (kfp_ & 2) != 0 && gpu_ == &agx_a840 && task_ != kernel_task &&
+			    agx_offer_surface_bind(&agx_nmfb_live, agx_surfsync(), __atomic_load_n(&agx_cpulock, __ATOMIC_ACQUIRE) != 0);
 			next_ = 1;
 			queues_ = 1;
 			live_ = true;
@@ -2038,20 +2104,36 @@ AGXDeviceUserClient::maxBytes(void)
 AGXBo *
 AGXDeviceUserClient::find(uint64_t handle)
 {
+	const uint32_t hint = index_.find(handle, [this](uint32_t i) { return bos_[i].handle; });
+
+	if (hint != 0) {
+		return &bos_[hint - 1];
+	}
 	for (uint32_t i = 0; handle != 0 && i < cap_; i++) {
 		if (bos_[i].handle == handle) {
+			noted(&bos_[i]);
 			return &bos_[i];
 		}
 	}
 	return NULL;
 }
 
+/* the index learns where a buffer is (lock_ held) */
+void
+AGXDeviceUserClient::noted(const AGXBo * bo)
+{
+	index_.note(bo->handle, (uint32_t)(bo - bos_), [this](uint32_t i) { return bos_[i].handle; });
+}
+
 /* a free slot, the table grown when full (lock_ held) */
 AGXBo *
 AGXDeviceUserClient::slot(void)
 {
-	for (uint32_t i = 0; i < cap_; i++) {
+	for (uint32_t n = 0; n < cap_; n++) {
+		const uint32_t i = (probe_ + n) & (cap_ - 1);
+
 		if (bos_[i].handle == 0) {
+			probe_ = i + 1;
 			return &bos_[i];
 		}
 	}
@@ -2066,6 +2148,19 @@ AGXDeviceUserClient::slot(void)
 	IODelete(bos_, AGXBo, cap_);
 	bos_ = made;
 	cap_ *= 2;
+	uint32_t * entry = IONewZero(uint32_t, cap_ / 2 * AgxHandleIndex::kWays);
+	if (entry != NULL) {
+		/* (without memory for a larger one the old index stays: every buffer kept its slot) */
+		if (index_.entry != NULL) {
+			IODelete(index_.entry, uint32_t, index_.entries());
+		}
+		index_.entry = entry;
+		index_.sets = cap_ / 2;
+		for (uint32_t i = 0; i < cap_ / 2; i++) {
+			noted(&bos_[i]);
+		}
+	}
+	probe_ = cap_ / 2 + 1;
 	return &bos_[cap_ / 2];
 }
 
@@ -2334,7 +2429,7 @@ bool
 AGXDeviceUserClient::shut(void)
 {
 	AGXBo * gone = NULL;
-	uint32_t n = 0, cap = 0;
+	uint32_t cap = 0;
 
 	IOLockLock(lock_);
 	if (closed_) {
@@ -2344,24 +2439,18 @@ AGXDeviceUserClient::shut(void)
 	closed_ = true;
 	if (live_) {
 		unmapAll(true);
+		/* Transfer the whole array. Close cannot depend on allocating a second copy of it. */
+		gone = bos_;
 		cap = cap_;
-		gone = cap != 0 ? IONewZero(AGXBo, cap) : NULL;
-		for (uint32_t i = 0; i < cap_; i++) {
-			if (((bos_[i].handle != 0 && bos_[i].memory != NULL) || bos_[i].watch != 0) && gone != NULL) {
-				gone[n++] = bos_[i];
-			}
-			if (gone != NULL) {
-				bzero(&bos_[i], sizeof(bos_[i]));
-			}
-		}
-		count_ = 0;
+		bos_ = NULL;
+		cap_ = count_ = watching_ = bound_ = 0;
 	}
 	IOLockUnlock(lock_);
-	for (uint32_t i = 0; i < n; i++) {
+	for (uint32_t i = 0; i < cap; i++) {
 		if (gone[i].handle != 0 && gone[i].memory != NULL) {
 			(void)releaseBo(gone[i].memory, gone[i].view, gone[i].hold, gone[i].bytes, !gone[i].imported, gone[i].cc);
 		}
-		agx_surface_unwatch(gone[i].watch);
+		agx_surface_unwatch(gone[i].binding.watch);
 	}
 	if (gone != NULL) {
 		IODelete(gone, AGXBo, cap);
@@ -2401,6 +2490,11 @@ AGXDeviceUserClient::free(void)
 		/* (closed: every slot is empty; never opened past mount: nothing was made) */
 		IODelete(bos_, AGXBo, cap_);
 		bos_ = NULL;
+	}
+	if (index_.entry != NULL) {
+		IODelete(index_.entry, uint32_t, index_.entries());
+		index_.entry = NULL;
+		index_.sets = 0;
 	}
 	if (inv_ != NULL) {
 		IODelete(inv_, AGXInv, invCap_);        /* KINV */
@@ -2468,8 +2562,30 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
 	if (live_) {
 		IOReturn r;
 
+		OpdGpuLat sample, *lat = NULL;
+		if ((method == mSubmit || method == mSubmitManifest || method == mSubmitManifestFlex) && gpu_ == &agx_a840) {
+			const uint32_t epoch = __atomic_load_n(&opdGpuLatEpoch, __ATOMIC_RELAXED);
+			if (epoch) {
+				lat = &sample;
+				lat->epoch = epoch;
+				lat->pid = (uint32_t)pid_;
+				lat->method = method;
+				lat->entry = opdLatNs();
+				lat->entry_ao = opd2515_gpu_agx_ticks();
+			}
+		}
 		if (method >= mSubmitManifest && method <= mSubmitManifestFlex && (kfp_ & 2) != 0) {
-			return manifest(method, in, inSize, out, outSize);      /* KFP: its own size rules */
+			return manifest(method, in, inSize, out, outSize, lat);      /* KFP: its own size rules */
+		}
+		if (method == mBindSurface && surfsync_) {
+			opd2515_surface::BindRequest b;
+			if (!opd2515_surface::decodeBind(in, inSize, b)) {
+				__atomic_add_fetch(&agx_watch_stats.refused, 1u, __ATOMIC_RELAXED);
+				return kIOReturnBadArgument;
+			}
+			r = nameImport(b.handle, b.surface_id, true);
+			if (r == kIOReturnSuccess) *outSize = 0;
+			return r;
 		}
 		/* exact records both ways; an unknown method is unsupported (NativeAdrenoUserClient.cpp:562-565) */
 		if (method < 1 || method > kAGXMethods) {
@@ -2479,7 +2595,7 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
 		    (agx_out[method] != 0 && out == NULL)) {
 			return kIOReturnBadArgument;
 		}
-		r = live(method, in, out);
+		r = live(method, in, out, NULL, lat);
 		if (r == kIOReturnSuccess) {
 			*outSize = agx_out[method];
 		}
@@ -2511,7 +2627,7 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
  * (a8fa18f .cpp:203-784) and as Turnip's darwin backend reads them (UniXNU 9248bdac patches/mesa/turnip-darwin-kmd.patch).
  */
 IOReturn
-AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AGXSubmitView * view)
+AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AGXSubmitView * view, OpdGpuLat *lat)
 {
 	IOReturn r = kIOReturnSuccess;
 	AGXBo * bo;
@@ -2522,6 +2638,8 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		AGXAbiParams p = { kAGXAbiVersion, 39, 36, kAGXParamsHostImport | (agx_owned_coherent() ? kAGXParamsOwnedCoherent : 0u),
 			           maxBytes() };
 
+		if (gpu_ == &agx_a840 && !agx_is_render_server(name_, sizeof(name_)))
+			p.flags |= kAGXParamsComputeResume;
 		/* KFP: what agx-kfp lets this connection use (NativeMetal turns each path on by its flag: lib.rs query_params) */
 		if ((kfp_ & 2) != 0) {
 			p.flags |= kAGXParamsSubmitManifest | kAGXParamsManifestSeed | kAGXParamsManifestFlex;
@@ -2529,8 +2647,11 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		if ((kfp_ & 1) != 0 && gpu_ == &agx_a840 && agx_stat_page() != NULL) {
 			p.flags |= kAGXParamsStatusPage;
 		}
+		if (surfsync_ && __atomic_load_n(&agx_cpulock, __ATOMIC_ACQUIRE)) {
+			p.flags |= kAGXParamsSurfaceSync | ((agx_cc_now() & 4) != 0 ? kAGXParamsImportRwCoherent : 0u);
+		}
 		/* only together with manifests: they say what a submission writes */
-		if (agx_cpulock != 0 && (p.flags & kAGXParamsManifestFlex) != 0) {
+		if (__atomic_load_n(&agx_cpulock, __ATOMIC_ACQUIRE) && (p.flags & kAGXParamsManifestFlex) != 0) {
 			p.flags |= kAGXParamsSurfaceLockWaits;
 		}
 
@@ -2717,6 +2838,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			bo->bytes = a->bytes;
 			bo->memory = md;
 			bo->cc = cc && agx_wc_explicit();
+			noted(bo);
 			count_++;
 			made_++;
 			((AGXAbiHandle *)out)->handle = bo->handle;
@@ -2760,6 +2882,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			bo->memory = md;
 			bo->imported = true;
 			bo->read_only = read_only;
+			noted(bo);
 			count_++;
 			made_++;
 			imports_++;
@@ -2777,34 +2900,52 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		const AGXAbiWaitFence * w = (const AGXAbiWaitFence *)in;
 		uint32_t f = (uint32_t)w->fence, ms;
 
+		if (opd2515_power::gpuResumeRecord(w->fence, w->timeout_ns)) {
+			// This advisory edge must not retire imports, sleep on a fence, or
+			// change the result of the application's already completed wait.
+			IOLockLock(lock_);
+			if (closed_ || stopped_) r = kIOReturnNotReady;
+			else if (gpu_ != &agx_a840 || agx_is_render_server(name_, sizeof(name_))) r = kIOReturnUnsupported;
+			else if ((last_ == f || previous_ == f) && gpu_->done(f)) opd2515_gpu_pair_resume(&resumes_, f, false);
+			IOLockUnlock(lock_);
+			return r;
+		}
 		if (w->fence == 0 || w->fence > 0xffffffffull) {
 			return kIOReturnBadArgument;
 		}
 		IOLockLock(lock_);
 		r = closed_ || stopped_ ? kIOReturnNotReady : last_ == 0 || (int32_t)(f - last_) > 0 ? kIOReturnBadArgument :
 		    kIOReturnSuccess;
+		const bool observe = r == kIOReturnSuccess && w->timeout_ns && (f == last_ || f == previous_) &&
+		    gpu_ == &agx_a840 && !agx_is_render_server(name_, sizeof(name_)) && opd2515_gpu_pair_enabled();
+		const uint64_t edge = observe ? resumes_.edge() : 0;
+		if (observe && f == last_ && !gpu_->done(f))
+			burst_.waiting |= opd2515_power::gpuPairDomain(cpu_number());
 		IOLockUnlock(lock_);
 		if (r != kIOReturnSuccess) {
 			return r;
 		}
-		if (!gpu_->done(f)) {
+		const bool pending = !gpu_->done(f);
+		if (pending) {
 			/* outside the lock (NativeAdrenoPublish.cpp:770-778); Turnip asks in slices of at most 100 ms (kmd patch :537-543) */
 			ms = w->timeout_ns == 0 ? 0 : w->timeout_ns >= 0xffffffffull * 1000000 ? 0xffffffffu :
 			    (uint32_t)((w->timeout_ns + 999999) / 1000000);
 			/* render1: how long the client stood here (icerender= rows) */
 			const uint64_t began = mach_absolute_time();
-			const int k = gpu_->wait(f, ms);
+			const int k = edge ? opd2515_gpu_wait_consumer(f, ms, edge) : gpu_->wait(f, ms);
 
 			noteWait(mach_absolute_time() - began);
 			if (k != 0) {
 				return gpu_->up() ? kIOReturnTimeout : kIOReturnNotReady;
 			}
 		}
-		if (impinval_) {
+		if (impinval_ || (pending && observe)) {
 			/* KINV: the fence is done: the writable imports' lines before the client reads them (A740 wait -> release) */
 			IOLockLock(lock_);
 			if (!closed_ && !stopped_) {
-				invRetire(false);
+				if (impinval_) invRetire(false);
+				if (pending && observe && (f == last_ || f == previous_))
+					opd2515_gpu_pair_resume(&resumes_, f, true);
 			}
 			IOLockUnlock(lock_);
 		}
@@ -2830,10 +2971,15 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 	uint64_t freedBytes = 0;
 	bool freedOwned = false;
 	bool freedCc = false;
-	uint32_t freedWatch = 0, surface = 0, wrote = 0;
+	uint32_t freedWatch = 0, surface = 0;
 	uint64_t named = 0;
 
+	if (lat) lat->locking = opdLatNs();
 	IOLockLock(lock_);
+	if (lat) {
+		lat->locked = opdLatNs();
+		lat->locked_ao = opd2515_gpu_agx_ticks();
+	}
 	if (closed_ || (stopped_ && method != mBoFree && method != mBoCpuUnmap)) {
 		IOLockUnlock(lock_);
 		return kIOReturnNotReady;
@@ -3079,6 +3225,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 					}
 				}
 			}
+			if (r == kIOReturnSuccess && surfsync_ && bo->imported && !ro && m->writeback != 0 && !cached && !allCpuNc) {
+				r = kIOReturnBadArgument;       /* coherence was offered, these pages have none: the client maps again and cleans */
+			}
 			if (r == kIOReturnSuccess && bo->imported && !cached && !allCpuNc && impclean_) {
 				/* KFIX: before the GPU can see it, once (piano NativeAdrenoVm.cpp:510-518); then before each submission */
 				kclean = ro ? 1 : 2;
@@ -3097,9 +3246,11 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		IODeleteData(pa, uint64_t, pages);
 		if (r == kIOReturnSuccess) {
 			bo->iova = m->iova;
+			bo->read_only = ro;
 			bo->ktag = 0;                   /* KFP: nothing cleaned at this mapping yet */
 			bo->klo = bo->khi = 0;
 			bo->clean = kclean;             /* KFIX */
+			cleanable_ |= kclean != 0;
 			if (impinval_ && bo->imported && !bo->snooped && !ro) {
 				invEnlist(bo);          /* KINV: the GPU may write it through a non-cacheable PTE */
 			}
@@ -3131,7 +3282,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 					 */
 					IOLog("agx: %s: BoFree %llu (%llu bytes at %#llx): the TLB sync did not finish: its pages are kept "
 					    "(icegpu_tlbkeep)\n", name_, bo->handle, bo->bytes, bo->iova);
-					freedWatch = bo->watch;
+					freedWatch = opd2515_surface::remove(bo->binding, watching_, bound_);
 					bzero(bo, sizeof(*bo));
 					count_--;
 					break;
@@ -3145,7 +3296,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			freedBytes = bo->bytes;
 			freedOwned = !bo->imported;
 			freedCc = bo->cc;
-			freedWatch = bo->watch;
+			freedWatch = opd2515_surface::remove(bo->binding, watching_, bound_);
 			bzero(bo, sizeof(*bo));
 			count_--;
 		}
@@ -3227,6 +3378,8 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 				uint32_t ms = s->wait_timeout_ns == 0 ? 0 : s->wait_timeout_ns >= 0xffffffffull * 1000000 ? 0xffffffffu :
 				    (uint32_t)((s->wait_timeout_ns + 999999) / 1000000);
 
+				if (ms && wf == last_ && gpu_ == &agx_a840 && opd2515_gpu_pair_enabled())
+					burst_.waiting |= opd2515_power::gpuPairDomain(cpu_number());
 				IOLockUnlock(lock_);
 				{
 					const uint64_t began = mach_absolute_time();
@@ -3261,6 +3414,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			break;
 		}
 		{
+			if (lat) lat->checked = opdLatNs();
 			/* every owned buffer in the space write-combined again where a view took the attribute away (c0e3199
 			 * NativeAdrenoSubmit.cpp:127-131 over NativeAdrenoVm.cpp:374-381) */
 			static volatile SInt32 told;
@@ -3316,6 +3470,12 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 					}
 				}
 			}
+			if (lat) {
+				lat->attrs = opdLatNs();
+				lat->pages = (uint32_t)pages;
+				lat->accesses = s->acc_count;
+				lat->flags = (audit ? 1u : 0u) | (s->scoped ? 2u : 0u) | (s->wait_fence ? 4u : 0u);
+			}
 			if (audit) {
 				lastAudit_ = now0;
 			}
@@ -3353,7 +3513,10 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			 * on, its walk below cleans and invalidates the same imports at once, so none of their own */
 			invRetire(impclean_);
 		}
-		if (impclean_) {
+		if (impclean_ && !cleanable_) {
+			/* every import so far is snooped or non-cacheable for the CPU too: nothing to walk the table for */
+			__asm__ volatile ("dsb sy" ::: "memory");
+		} else if (impclean_) {
 			/* KFIX: every import of this connection the GPU sees non-cacheable, its lines to memory before the ring
 			 * (piano NativeAdrenoVm.cpp:782-796 from NativeAdrenoSubmit.cpp:225-226; agx_import_clean above) */
 			const uint64_t began = mach_absolute_time();
@@ -3390,13 +3553,25 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 				}
 			}
 		}
-		k = gpu_->submit(space_, ib_, dw_, s->buffer_count, &fence);
+		const bool observe = gpu_ == &agx_a840 && opd2515_gpu_pair_enabled() &&
+		    !agx_is_render_server(name_, sizeof(name_));
+		const bool drained = observe && last_ && gpu_->done(last_);
+		const uint64_t edge = observe ? resumes_.edge() : 0;
+		if (lat) {
+			lat->imports = opdLatNs();
+			if (drained) lat->flags |= 0x100u;
+			if (opd2515_power::gpuRecentEdge(lat->imports, resumes_.waitNs)) lat->flags |= 0x200u;
+			if (opd2515_power::gpuRecentEdge(lat->imports, resumes_.stampNs)) lat->flags |= 0x400u;
+		}
+		k = gpu_->submit(space_, ib_, dw_, s->buffer_count, &fence, edge, lat);
 		if (k != 0) {
 			/* -2: the ring stays full, Turnip waits for its oldest fence and tries again (kmd patch :1578-1608) */
 			/* -3: it hung the GPU three times in a row (Opd2515GpuJobs.h) */
 			r = k == -2 ? kIOReturnBusy : k == -3 ? kIOReturnNotPermitted : gpu_->up() ? kIOReturnIOError : kIOReturnNotReady;
 			break;
 		}
+		if (observe) opd2515_gpu_pair_submit(&burst_, drained, edge);
+		previous_ = last_;
 		last_ = fence;
 		if (impinval_ && invN_ != 0) {
 			/* KINV: its completion walks the list (the ring full: the oldest goes, a later fence's walk covers it) */
@@ -3416,7 +3591,10 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			}
 		}
 		((AGXAbiU64 *)out)->value = fence;
-		wrote = view != NULL && watching_ != 0 ? fence : 0;
+		if (watching_ && (bound_ || s->acc_count)) {
+			publishWrites(*s, fence);    /* consumes lock_; even plain method 5 has a live view here */
+			return kIOReturnSuccess;
+		}
 		break;
 	}
 	default:
@@ -3424,11 +3602,8 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		break;
 	}
 	IOLockUnlock(lock_);
-	if (wrote != 0) {
-		noteWrites(view, wrote);
-	}
-	if (named != 0) {
-		nameImport(named, surface);
+	if (named != 0 && __atomic_load_n(&agx_cpulock, __ATOMIC_ACQUIRE)) {
+		(void)nameImport(named, surface, false);   /* advisory: the metadata itself was stored */
 	}
 	agx_surface_unwatch(freedWatch);
 	if (drop != NULL) {
@@ -3441,67 +3616,65 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 	return r;
 }
 
-/* The client said which IOSurface an import is (Opd2515AgxSurface.h, parseName): from now on a CPU lock of it waits for what this
- * connection draws into it. Without lock_ held. A surface the client may not see, one with other memory than the import's, or no
- * room: as if it had not said it. */
-void
-AGXDeviceUserClient::nameImport(uint64_t handle, uint32_t id)
+/* Look up only the calling task's surface. No IOSurface call under a driver lock. A handle is never reused:
+ * after the lookup either it still names those pages, or free/close won the race and we undo the attach. */
+IOReturn
+AGXDeviceUserClient::nameImport(uint64_t handle, uint32_t id, bool bind)
 {
-	opd2515_surface::Span import = {};
-	uint32_t watch, was;
-	AGXBo * bo;
+	using namespace opd2515_surface;
+	Span pages = {};
+	IOReturn r = kIOReturnBadArgument;
+	IOLockLock(lock_);
+	AGXBo *bo = closed_ || stopped_ ? NULL : find(handle);
+	if (bo == NULL) {
+		if (closed_ || stopped_) r = kIOReturnNotReady;
+	} else if (bind && (!__atomic_load_n(&agx_cpulock, __ATOMIC_ACQUIRE) ||
+	    !canBind(bo->imported, bo->iova != 0, !bo->read_only, bo->snooped))) {
+		r = kIOReturnUnsupported;
+	} else if (bo->binding.boundId) {
+		if (bo->binding.boundId == id) r = kIOReturnSuccess;
+	} else if (bo->imported && bo->memory != NULL) {
+		pages = spanOf(bo->bytes, [bo](uint64_t off) { return agx_page_at(bo->memory, bo->from + off); });
+	}
+	IOLockUnlock(lock_);
 
-	if (agx_cpulock == 0) {
-		return;
+	if (pages.bytes != 0) {
+		const uint32_t watch = agx_surface_watch(getProvider(), id, task_, pages);
+		if (watch != 0) {
+			uint32_t release = 0;
+			IOLockLock(lock_);
+			bo = closed_ || stopped_ ? NULL : find(handle);
+			const bool accepting = __atomic_load_n(&agx_cpulock, __ATOMIC_ACQUIRE) != 0;
+			if (install(bo ? &bo->binding : NULL, watch, id, bind, watching_, bound_, release, accepting)) {
+				r = kIOReturnSuccess;
+			} else if (!bo) {
+				r = kIOReturnNotReady;
+			} else if (!accepting) {
+				r = kIOReturnUnsupported;
+			}
+			IOLockUnlock(lock_);
+			agx_surface_unwatch(release);
+		}
 	}
-	IOLockLock(lock_);
-	bo = closed_ || stopped_ ? NULL : find(handle);
-	if (bo != NULL && bo->imported) {       /* (under lock_: its pages stay wired only as long as nobody frees it) */
-		import = opd2515_surface::spanOf(bo->bytes, [bo](uint64_t offset) { return agx_page_at(bo->memory, bo->from + offset); });
+	if (r != kIOReturnSuccess) {
+		__atomic_add_fetch(&agx_watch_stats.refused, 1u, __ATOMIC_RELAXED);
+	} else if (bind) {
+		__atomic_add_fetch(&agx_watch_stats.binds, 1u, __ATOMIC_RELAXED);
 	}
-	IOLockUnlock(lock_);
-	watch = import.bytes != 0 ? agx_surface_watch(getProvider(), id, task_, import) : 0;
-	if (watch == 0) {
-		return;
-	}
-	was = watch;
-	IOLockLock(lock_);
-	bo = closed_ || stopped_ ? NULL : find(handle);         /* a handle never comes back: still the same memory */
-	if (bo != NULL) {
-		was = bo->watch;
-		bo->watch = watch;
-		watching_++;
-	}
-	IOLockUnlock(lock_);
-	agx_surface_unwatch(was);               /* named twice, or gone in the meantime */
+	return r;
 }
 
-/* The surfaces the submission `fence` writes for certain: noted before the call returns to the client. Without lock_ held. */
-void
-AGXDeviceUserClient::noteWrites(const AGXSubmitView * s, uint32_t fence)
+/* Called with lock_ after a successful submit. An incomplete list can still name metadata writers,
+ * but cannot exclude any explicit binding. Keep the selected slots alive across free and close. */
+__attribute__((noinline)) void
+AGXDeviceUserClient::publishWrites(const AGXSubmitView &s, uint32_t fence)
 {
+	opd2515_surface::Writes writes = {};
 	AGXSurfaceOs os = { NULL };
-	uint32_t batch[16], n, i = 0;
-
-	while (agx_cpulock != 0 && i < s->acc_count) {
-		n = 0;
-		IOLockLock(lock_);
-		for (; i < s->acc_count && n < 16; i++) {
-			AGXAbiAccess a;
-			const AGXBo * bo;
-
-			memcpy(&a, s->acc + (size_t)i * s->acc_stride, 16);
-			if (opd2515_surface::isLastWriter(a.pages_and_flags >> 30) && (bo = find(a.handle)) != NULL && bo->watch != 0) {
-				batch[n] = bo->watch - 1;
-				opd2515_surface::hold(agx_watched, (int)batch[n++]);
-			}
-		}
-		IOLockUnlock(lock_);
-		while (n != 0) {
-			opd2515_surface::wrote(os, agx_watched, agx_watch_stats, (int)batch[--n], fence);
-			opd2515_surface::detach(os, agx_watched, (int)batch[n]);
-		}
-	}
+	writes.collect(agx_watched, agx_watch_stats, bos_, cap_, bound_, s, fence,
+	    [this](uint64_t handle) { return find(handle); }, __atomic_load_n(&agx_cpulock, __ATOMIC_ACQUIRE) != 0);
+	IOLockUnlock(lock_);
+	writes.publish(os, agx_watched, agx_watch_stats, fence);
 }
 
 /*
@@ -3517,7 +3690,7 @@ AGXDeviceUserClient::noteWrites(const AGXSubmitView * s, uint32_t fence)
  * goes without a manifest; served.
  */
 IOReturn
-AGXDeviceUserClient::manifest(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize)
+AGXDeviceUserClient::manifest(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize, OpdGpuLat *lat)
 {
 	AGXSubmitView v;
 	uint32_t flags;
@@ -3583,7 +3756,7 @@ AGXDeviceUserClient::manifest(uint32_t method, const void * in, uint32_t inSize,
 	v.tags = (flags & kAGXManifestCpuTags) != 0;
 	v.scoped = (flags & (kAGXManifestHas | kAGXManifestComplete)) == (kAGXManifestHas | kAGXManifestComplete) &&
 	    (flags >> 8 & 0xff) == 0;
-	r = live(mSubmit, in, out, &v);
+	r = live(mSubmit, in, out, &v, lat);
 	if (r == kIOReturnSuccess) {
 		*outSize = sizeof(AGXAbiU64);
 		if (!(refused_ & (1u << 30))) {
@@ -3866,8 +4039,6 @@ agx_list_has(const char * list, const char * name)
  *           after two strikes, and the process is ended, so that launchd starts the next one.
  * Two strikes take about 2 s in wsnm1's pattern; the watchdog waits 120 s. The counting is in Opd2515AgxNmFallback.h.
  */
-static struct agx_nmfb agx_nmfb_live;
-
 static uint32_t agx_nm_one(void);     /* NMP2, below */
 
 /*

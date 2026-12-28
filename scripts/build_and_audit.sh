@@ -11,8 +11,9 @@
 #   bash scripts/build_and_audit.sh --no-fast-gate-c     # skip pre-compile Gate C fast-fail (still runs full audit at [3/3])
 #   bash scripts/build_and_audit.sh --skip-gate-c        # skip Gate C in [3/3] audit (used when Gate C already passed)
 #   bash scripts/build_and_audit.sh --skip-companion-sync # skip automatic stale companion kit repack check
-#   bash scripts/build_and_audit.sh --gpu-backend nativemetal  # RAM image on NativeMetal; default: turnip
-#   bash scripts/build_and_audit.sh --output out/foo.img
+#   bash scripts/build_and_audit.sh --gpu-backend nativemetal  # experimental A829 RAM image
+#   Add --nativemetal-bundle PATH --output out/trial.img to use a signed local bundle in a NativeMetal test image
+#   bash scripts/build_and_audit.sh --npu [--ane] --output out/foo.img # opt-in CDSP and optional ANE, RAM only
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -29,6 +30,8 @@ SKIP_COMPANION_SYNC="${OPD_SKIP_COMPANION_SYNC:-0}"
 OUTPUT_IMG="out/opd2515-stage6b.img"
 OUTPUT_IMG_EXPLICIT=0
 GPU_BACKEND=turnip
+NPU_ARGS=()
+NM_ARGS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -39,6 +42,10 @@ while [[ $# -gt 0 ]]; do
     --no-fast-gate-c)      FAST_GATE_C=0; shift ;;
     --skip-gate-c)         SKIP_GATE_C=1; shift ;;
     --skip-companion-sync) SKIP_COMPANION_SYNC=1; shift ;;
+    --npu|--ane) NPU_ARGS+=("$1"); shift ;;
+    --nativemetal-bundle)
+      [[ -n "${2:-}" ]] || { echo "ERROR: --nativemetal-bundle expects a bundle path" >&2; exit 2; }
+      NM_ARGS=(--nativemetal-bundle "$2"); shift 2 ;;
     --gpu-backend)
       case "${2:-}" in
         turnip|nativemetal) GPU_BACKEND="$2"; shift 2 ;;
@@ -46,7 +53,7 @@ while [[ $# -gt 0 ]]; do
       esac ;;
     --output)              OUTPUT_IMG="$2"; OUTPUT_IMG_EXPLICIT=1; shift 2 ;;
     -h|--help)
-      sed -n '2,15p' "$0"
+      sed -n '2,16p' "$0"
       exit 0
       ;;
     *)
@@ -62,8 +69,23 @@ if [[ "$MODE_COUNT" -gt 1 ]]; then
   exit 2
 fi
 
-if [[ "$GPU_BACKEND" == nativemetal && ( "$BUILD_ONLY" -eq 1 || "$AUDIT_ONLY" -eq 1 ) ]]; then
-  echo "ERROR: --gpu-backend nativemetal requires packing a RAM image" >&2
+if [[ ${#NM_ARGS[@]} -gt 0 && ( "$GPU_BACKEND" != nativemetal || "$OUTPUT_IMG_EXPLICIT" -eq 0 ) ]]; then
+  echo "ERROR: --nativemetal-bundle requires --gpu-backend nativemetal and an explicit --output" >&2
+  exit 2
+fi
+
+if [[ "$GPU_BACKEND" != turnip && ( "$BUILD_ONLY" -eq 1 || "$AUDIT_ONLY" -eq 1 ) ]]; then
+  echo "ERROR: --gpu-backend $GPU_BACKEND requires packing a RAM image" >&2
+  exit 2
+fi
+
+if [[ ${#NPU_ARGS[@]} -gt 0 && " ${NPU_ARGS[*]} " != *" --npu "* ]]; then
+  echo "ERROR: --ane requires --npu" >&2
+  exit 2
+fi
+
+if [[ ${#NPU_ARGS[@]} -gt 0 && ( "$BUILD_ONLY" -eq 1 || "$AUDIT_ONLY" -eq 1 || "$OUTPUT_IMG_EXPLICIT" -eq 0 ) ]]; then
+  echo "ERROR: --npu requires packing a RAM image with an explicit --output" >&2
   exit 2
 fi
 
@@ -181,10 +203,10 @@ if [[ "$AUDIT_ONLY" -eq 0 && "$BUILD_ONLY" -eq 0 ]]; then
   python3 "$ROOT/scripts/pack_bootimg.py" \
     --unixnu-efi "$UNIXNU_EFI" \
     --gpu-backend "$GPU_BACKEND" \
-    --payload "$PAYLOAD_IMG" \
+    ${NM_ARGS[@]+"${NM_ARGS[@]}"} ${NPU_ARGS[@]+"${NPU_ARGS[@]}"} --payload "$PAYLOAD_IMG" \
     --darwinboot-efi "$DARWINBOOT_EFI" \
     --output "$OUTPUT_IMG"
-  python3 - "$OUTPUT_IMG" "$OUT_BASE/tree/build/opd2515-drivers/build-identity.json" "$OUT_BASE/kernel/kernel.macho" <<'PYMETA'
+  python3 - "$OUTPUT_IMG" "$OUT_BASE/tree/build/opd2515-drivers/build-identity.json" "$OUT_BASE/kernel/kernel.macho" "${#NM_ARGS[@]}" <<'PYMETA'
 import datetime, hashlib, json, sys
 from pathlib import Path
 
@@ -223,6 +245,8 @@ meta = {
     "bootimg_sha256": sha256_file(img_path),
     "kernel_macho_sha256": sha256_file(km_path) if km_path.is_file() else "",
 }
+if int(sys.argv[4]):
+    meta["test_image"] = True
 meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 print(f"  build_id            : {meta['build_id']} (meta -> {meta_path})")
 PYMETA
