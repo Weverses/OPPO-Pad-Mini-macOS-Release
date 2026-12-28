@@ -891,14 +891,8 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
-    def _run_npu_dsp():
-        label = "npu_dsp_host_test"
-        dsp = NPU_RUNTIME_HOST_TEST_CPP.parent / "dsp"
-        script = dsp / "test-host.sh"
-        cc = _host_cc(cxx=False)
-        deps = [script, dsp.parent / "opd_npu.h", PKG_DIR / "Opd2515NpuAbi.h",
-                *sorted(p for p in dsp.iterdir() if p.suffix in {".h", ".c", ".cpp", ".inc"})]
-        key = _compute_cache_key(label, deps, [cc])
+    def _run_npu_script(label, script, deps, cc):
+        key = _compute_cache_key(label, [script, *deps], [cc])
         if use_cache:
             cached = _read_gate_c_cache(label, key)
             if cached is not None:
@@ -911,6 +905,22 @@ def gate_c_host_unit_test(
         if use_cache:
             _write_gate_c_cache(label, key, out)
         return label, "PASS", out, False
+
+    def _run_npu_dsp():
+        dsp = NPU_RUNTIME_HOST_TEST_CPP.parent / "dsp"
+        deps = [dsp.parent / "opd_npu.h", PKG_DIR / "Opd2515NpuAbi.h",
+                *sorted(p for p in dsp.iterdir() if p.suffix in {".h", ".c", ".cpp", ".inc"})]
+        return _run_npu_script("npu_dsp_host_test", dsp / "test-host.sh", deps, _host_cc(cxx=False))
+
+    def _run_npu_daemon():
+        # The simulator uses native arm64 Mach services, not the tablet's firmware.
+        src = NPU_RUNTIME_HOST_TEST_CPP.parent
+        sources = [ROOT / "tests/npu_daemon_test.cpp", src / "Stress.cpp",
+                   src / "daemon/opd-npud.cpp", src / "daemon/Simulator.cpp",
+                   *sorted((src / "dsp").glob("*.c"))]
+        deps = _collect_local_includes(sources, [src, PKG_DIR])
+        deps.extend([src / "daemon/build-sim.sh", src / "dsp/build-host.sh"])
+        return _run_npu_script("npu_daemon_test", ROOT / "tests/npu_daemon.sh", deps, "clang")
 
     def _run_iris():
         label = "iris_session_host_test"
@@ -1224,6 +1234,8 @@ def gate_c_host_unit_test(
         if TFA9866_CNT_HOST_TEST_CPP.is_file():
             jobs.append(_run_tfa_cnt)
 
+    if run_macos and platform.machine() == "arm64":
+        jobs.append(_run_npu_daemon)
     if run_macos and AUDIOX_HOST_TEST_C.is_file():
         jobs.append(_run_audiox)
 
