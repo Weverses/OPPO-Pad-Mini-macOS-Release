@@ -86,6 +86,30 @@ class NativeMetalTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn("requires packing", result.stderr)
 
+    def test_local_bundle_requires_explicit_native_test_image(self):
+        for args in (["--gpu-backend", "nativemetal"], ["--output", "trial.img"]):
+            run = subprocess.run(["bash", "scripts/build_and_audit.sh", "--audit-only", "--nativemetal-bundle",
+                                  "NMAdrenoMetal.bundle", *args], cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("requires --gpu-backend nativemetal and an explicit --output", run.stderr)
+
+    def test_local_bundle_receipt(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(nm, "_codesign_cdhash", return_value=HASH), \
+                mock.patch.object(nm.subprocess, "run") as verify:
+            bundle = Path(td) / "NMAdrenoMetal.bundle"
+            bundle.mkdir()
+            receipt = Path(td) / "plugin-build.txt"
+            revision = "ab" * 20
+            receipt.write_text(f"source={revision}\ncdhash={HASH}\n")
+            self.assertEqual(nm.verify_build(bundle, receipt), (revision, HASH))
+            verify.assert_called_once_with(["codesign", "--verify", "--strict", str(bundle)], check=True)
+            receipt.write_text(f"source=HEAD\ncdhash={HASH}\n")
+            with self.assertRaisesRegex(RuntimeError, "source"):
+                nm.verify_build(bundle, receipt)
+            receipt.write_text(f"source={revision}\ncdhash={'0' * 40}\n")
+            with self.assertRaisesRegex(RuntimeError, "CDHash"):
+                nm.verify_build(bundle, receipt)
+
     def test_select_switches_one_entry_and_returns(self):
         for eol in ("\n", "\r\n"):
             cfg = TEMPLATE.replace("@KERNEL_ARGS@", "gpuprobe=1 autologin=1").replace("\n", eol)

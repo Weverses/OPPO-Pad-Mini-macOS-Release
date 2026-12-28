@@ -61,6 +61,7 @@ extern volatile uint64_t opd2515_ui_fast_swap_abs;
 extern volatile uint32_t opd2515_ui_swap_boost;
 extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
+extern volatile uint64_t opd2515_npu_work_abs;   // Opd2515NpuService.cpp: a graph went to the DSP or came back
 
 bool     opd2515_gpu_agx_up(void);
 int      opd2515_gpu_space_create(uint32_t *space);
@@ -1802,6 +1803,23 @@ static bool gpuIsUiActive(uint64_t nowAbs, bool *swapOnly = nullptr) {
 
 extern "C" int opd2515_power_saver_on(void);   // Opd2515ThermalPower.cpp
 static volatile uint32_t gGpuMemPref = 0u;   // s6 tune gpu.mem
+static volatile uint32_t gNpuPairMhz = opd2515_power::kNpuGpuMhz;   // s6 tune gpu.npu
+static volatile uint64_t gProgramWorkAbs = 0ULL;   // the last submission of a program, not of the compositor
+static volatile uint32_t gNpuPairTicks = 0u;   // ticks in which the rule decided the clock
+
+// The smallest clock now: the owner's, or the higher one while a program alternates between the NPU and the GPU. The rule needs a
+// temperature below the point where the heat limit lets go, it must not wait for the sixth tick that looks at the heat.
+static uint32_t gpuLeastMhz(int32_t coolDeci) {
+    const uint32_t own = gMinMhz;
+    const int32_t deci = opd2515_thermal_get_gpu_deci();
+    if (!opd2515_power::gpuMayPause(deci, coolDeci) || opd2515_power_saver_on() || opd2515_buttons_is_screen_off()) return own;
+    const uint64_t npuAbs = __atomic_load_n(&opd2515_npu_work_abs, __ATOMIC_ACQUIRE), programAbs = __atomic_load_n(&gProgramWorkAbs, __ATOMIC_ACQUIRE);
+    uint64_t now = 0ULL, npu = 0ULL, program = 0ULL;
+    absolutetime_to_nanoseconds(npuAbs, &npu);
+    absolutetime_to_nanoseconds(programAbs, &program);
+    absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+    return opd2515_power::leastWithNpu(own, __atomic_load_n(&gNpuPairMhz, __ATOMIC_RELAXED), opd2515_power::npuPaired(now, npu, program));
+}
 
 static uint32_t gpuDefaultBwIdxForOpp(uint32_t opp) {
     uint32_t bwIdx = 0u;
@@ -2091,9 +2109,12 @@ void gpuDcvsTick() {
             if (age < 300000000ull && press < 2 && request < floor) request = floor;
         }
     }
+    const uint32_t least = gpuLeastMhz(coolDeci);
     const uint32_t nextOpp = opd2515_power::gpuDcvsStep(
         gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm && (!optional || safe || gpuDeci >= passiveDeci), press,
-        nowNs / 1000000ULL, utilPct, board ? opd2515_power::kGpuFloorTripDeciC : passiveDeci, coolDeci, capTable, limit, gMinMhz, request);
+        nowNs / 1000000ULL, utilPct, board ? opd2515_power::kGpuFloorTripDeciC : passiveDeci, coolDeci, capTable, limit, least, request);
+    if (least > gMinMhz && nextOpp == opd2515_power::gpuOppForMhz(gGpuMhz, gDcvs.maxOpp, least))
+        __atomic_fetch_add(&gNpuPairTicks, 1u, __ATOMIC_RELAXED);
     if (limit > gDcvs.thermalCapOpp) limit = gDcvs.thermalCapOpp;
     if (capTable) {
         const auto cap = capTable[press < 3 ? press : 3];
@@ -5347,6 +5368,7 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     const uint64_t ttbrPa = s ? s->l1Pa : 0ULL;
     const uint32_t asid = s ? s->asid : 0u;
     const bool refused = s && opd2515_gpu_jobs::refused(s->strikes, s->compositor);
+    const bool program = s && !s->compositor;
     IOLockUnlock(gSpaceLock);
     if (!ttbrPa) return -1;
     if (refused) {
@@ -5387,6 +5409,7 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     const uint32_t f = __atomic_add_fetch(&gLastFence, 1u, __ATOMIC_ACQ_REL);
     ringJobEnd(f);
     noteKick(f);
+    if (program) __atomic_store_n(&gProgramWorkAbs, mach_absolute_time(), __ATOMIC_RELEASE);
     if (gJobs && gHangMs != 0u) (void)opd2515_gpu_jobs::note(*gJobs, gFenceView[kFenceOff / 4u], f, id, ttbrPa, ib, dwords, n);
     ringKick();
     statPublish();
@@ -5577,6 +5600,7 @@ void opd2515_gpu_agx_stat(void *line) {
 void opd2515_gpu_tune_max(uint32_t mhz) { gCapMhz = mhz; }
 void opd2515_gpu_tune_min(uint32_t mhz) { gMinMhz = mhz; }
 void opd2515_gpu_tune_mem(uint32_t preference) { gGpuMemPref = preference; }
+void opd2515_gpu_tune_npu(uint32_t mhz) { __atomic_store_n(&gNpuPairMhz, mhz != 0u ? mhz : opd2515_power::kNpuGpuMhz, __ATOMIC_RELAXED); }
 
 void opd2515_gpu_set_dcvs(int on) {
     __atomic_store_n(&gGpuDcvsWant, on ? 1u : 0u, __ATOMIC_RELEASE);
@@ -5702,12 +5726,13 @@ static int opd2515GpuUsbconCmd(const char *line) {
     }
     if (strcmp(arg, "dcvs status") == 0 || strcmp(arg, "dcvs") == 0) {
         sm8845_usbcon_printf(
-            "\r\n[gpu] dcvs=%u opp=%u(%uMHz) busy_pct=%u%% changes=%u idle_ms=%llu tcap=%u minbw=%u bwdcvs=%u(bw_idx=%u gbif=%uMB/s wait=%u%% ab=%uMB/s gxcap=%u ent=%u abt=%u)\r\n",
+            "\r\n[gpu] dcvs=%u opp=%u(%uMHz) busy_pct=%u%% changes=%u idle_ms=%llu least=%u npu_ticks=%u tcap=%u minbw=%u bwdcvs=%u(bw_idx=%u gbif=%uMB/s wait=%u%% ab=%uMB/s gxcap=%u ent=%u abt=%u)\r\n",
             __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gCurGpuMhz, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gGpuBusyPct, __ATOMIC_ACQUIRE),
-            gDcvs.changes, (unsigned long long)gDcvs.idleMs, gDcvs.thermalCapOpp,
+            gDcvs.changes, (unsigned long long)gDcvs.idleMs, gpuLeastMhz(1000),
+            __atomic_load_n(&gNpuPairTicks, __ATOMIC_RELAXED), gDcvs.thermalCapOpp,
             __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gGpuBwDcvsOn, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE),

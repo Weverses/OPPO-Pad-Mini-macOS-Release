@@ -1201,6 +1201,25 @@ inline bool gpuDcvsSyncProfileGen(GpuDcvsState &st, uint32_t &lastGen, uint32_t 
 // than the point where that cap lets go again, and only with a reading.
 inline bool gpuMayPause(int32_t gpuDeciC, int32_t gpuCoolDeciC) { return gpuDeciC > kTsensInvalidDeciC && gpuDeciC < gpuCoolDeciC; }
 
+// A program that hands its neural network to the NPU waits for one unit after the other: processor, GPU, NPU. The busy share of each then
+// stays below the governors' targets at any clock, so both leave their clocks at the lowest step and the whole program waits for them.
+// While graph jobs of the NPU keep coming, the processor gets a smallest clock (the one it has while the storage works), and the GPU too if
+// a program, not the compositor, gives it work in between. Both act like the owner's cpu.min and gpu.min: every limit still lowers them.
+// Another program's GPU work counts as well: the NPU only knows its daemon. Programs have to ask for the NPU, so that is rare.
+// Measured 2026-12-27 with Geekbench 7, ms a step of background blur / super resolution:
+//   processor and GPU as the governors like      22.6-26.3 / 13.4     GPU at least 714 MHz                18.3-20.8 / 11.6-12.0
+//   and the processor at least 1000 MHz               15.1 / 10.0     1700 MHz 13.5 / 9.3                 2400 MHz 13.1 / 8.7
+//   the network on the GPU: 24.3 / 45.3; with a processor of at least 1700 MHz 16.3 / 40.5
+// More than 714 MHz for the GPU adds little: 16.5 / 10.4 at 1225 MHz against 18.1 / 10.7, both without the processor's part.
+constexpr uint32_t kNpuGpuMhz = 714u, kNpuCpuMhz = 1700u;
+constexpr uint64_t kNpuPairNs = 100000000ULL;   // "in between" and "keep coming": within this time; 0 = never happened
+
+// now is read after the other two. A stamp another core writes meanwhile is only a moment ahead.
+inline bool workRecent(uint64_t nowNs, uint64_t t) { return t != 0ULL && (t >= nowNs ? t - nowNs : nowNs - t) < kNpuPairNs; }
+inline bool npuPaired(uint64_t nowNs, uint64_t npuNs, uint64_t programNs) { return workRecent(nowNs, npuNs) && workRecent(nowNs, programNs); }
+// The larger one of the owner's smallest clock and the rule's; below the lowest step (s6 tune ... 1) the rule is off.
+inline uint32_t leastWithNpu(uint32_t ownMhz, uint32_t ruleMhz, bool applies) { return applies && ruleMhz >= 160u && ruleMhz > ownMhz ? ruleMhz : ownMhz; }
+
 inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
                             uint64_t busyNs, uint64_t spanNs, bool fenceMoved,
                             bool uiActive, int32_t gpuTempDeciC, bool checkThermal100ms,

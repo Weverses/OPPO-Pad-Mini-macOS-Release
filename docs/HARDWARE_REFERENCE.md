@@ -15,6 +15,8 @@
 | **Adreno 829 GPU** | `gen80900` + GMU（`kgsl-smmu@3da0000`） | 17 档 DCVS（`195–1225 MHz`）+ `HFI FEATURE_CTRL(IFPC=9)` + `MINBW` 帧间 GX 断电；固件经 `board/opd2515/configs/gpu-firmware.pins` 校验 |
 | **温控 / 调频 / 休眠** | TSENS-v2（`0x0c229000..f000`，49 路），SCMI `0x13` FC（`dom0 set=0x19980118 get=0x17610120`，`dom1 set=0x1a980118 get=0x17610128`），RPMh `MC0@0x50000`/`SH0@0x50004`，PSCI OSI `C4=0x04`/`CL5=0x1000054`，PMIC-GLINK `op=0x300 prop=5` | **严禁写 SCMI RX `0x17610000` 或 64-bit RMW**（触发 `900e` Crashdump）；**严禁在无完整 ICC 投票时向 `MC0/SH0` 写入低带宽（`<16.5 GB/s`）**（会导致 UFS/APFS 哈希不匹配）；新增深度休眠/激进调频特性首轮验证默认 OFF，先串口热开关验稳 |
 | **Audio（ADSP/TFA9866/WCD9378）** | `CB7` | 严禁在 `coreaudiod` 持有活跃音频流时直接 `rproc audio stop`（卸载 CB7 会触发 ADSP DMA 冲突进入 Crashdump `05c6:900e`） |
+| **Hexagon CDSP（NPU）** | PID 5，IPCC client 5，PAS 18 / 37 | 主固件和 DTB 一起占用 `[0x9D700000, 0x9F080000)`。用 [`rproc cdsp`](CDSP_NPU.md) 核对运行时保留区与固件布局。 |
+| **CDSP FastRPC** | Root PD：SID `0xc01` / CB11 / SMR17；User PD：SID `0xc08` / CB12 / SMR18 | 前者仅映射能力查询页，后者仅在用户申请共享区时启用。会话号 1 和 8 位于 DSP 地址的高 8 位，不是硬件流 ID。隔离后只能通过重启恢复。 |
 | **Goodix GT9966 触控** | `CB79` + GENI SPI | 原生 `IOHIDDevice`，默认开机 `mode=touch`（`touchmode=1`）；自动化测试严禁擅自切为 `trackpad` 模式 |
 | **WCN7750 SNOC Wi-Fi** | `CB78`，BAR `0x41e00000`（2 MiB），WPSS `qcom,smp2p-wpss` | **严禁发送 QMI `SOC_WAKE (0x004f)`**（致 WPSS 崩溃）；单 MAC 射频（`hwModes=1, DBS=0`）下多 VDEV 须在扫描期暂停并发 Mgmt TX 并由 Host 闭环处理 RX `ADDBA_REQ` + 丢弃 `REO_EXC` `reoErrCode == 11`；ODM BDF 经 `wifi-bdf.pins` 校验 |
 | **WCN7750 Orne Bluetooth** | QUP2 SE6 `0x00898000`（SPI `0x136`/INTID 342），`GPIO24..27` + 共享 `GPIO18`，`bt_en` SPMI PPID `0x38a` | `0x2001`（`LE_Set_Event_Mask`）必须清零高 5 字节（`lefix_mask=0x27`），否则入站 BLE ACL 静默归零；HFP/mSBC 必须将 `0x0428` 转为 `0x043D` 并配置片上转码（`air=0x05 ↔ host=0x04 Linear PCM 32000 B/s`） |

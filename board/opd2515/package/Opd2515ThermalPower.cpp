@@ -14,6 +14,7 @@
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include "Opd2515NpuPower.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -110,6 +111,7 @@ void opd2515_psci_idle_get_stats(uint64_t *wfi_cnt, uint64_t *c4_cnt, uint64_t *
 
 extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_fast_swap_abs;
+extern volatile uint64_t opd2515_npu_work_abs;   // Opd2515NpuService.cpp
 extern volatile uint32_t opd2515_ui_swap_mask;
 extern volatile uint32_t opd2515_ui_swap_boost;
 extern volatile uint32_t opd2515_ui_swap_ms;
@@ -655,7 +657,16 @@ static volatile uint32_t gPowerMode = kPowerAtStart;   // kern.opd2515.power_mod
 static volatile uint8_t gOwnProfile = kThermalProfileBalanced;   // the profile chosen by hand; "no mode" gives it back
 static CpuBounce gBounce[kScmiMaxDomains];
 // The owner's own values, `s6 tune <name> <value>`; 0 = what the mode says. The largest clocks are gUserCpuCapKhz.
-static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneCaseC;
+static volatile uint32_t gTuneCpuMin, gTuneCpuNpu, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneCaseC;
+// The smallest processor clock now: the owner's, or the higher one while the NPU computes for a program (Opd2515PowerProto.h, kNpuPairNs).
+static uint32_t cpuLeastMhz() {
+    const uint32_t own = gTuneCpuMin, rule = gTuneCpuNpu;
+    const uint64_t npuAbs = __atomic_load_n(&opd2515_npu_work_abs, __ATOMIC_ACQUIRE);
+    uint64_t now = 0ULL, npu = 0ULL;
+    absolutetime_to_nanoseconds(npuAbs, &npu);
+    absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+    return leastWithNpu(own, rule != 0u ? rule : kNpuCpuMhz, gPowerMode != kPowerSaver && workRecent(now, npu));
+}
 static volatile uint32_t gTuneDisk;
 static DiskFloor gDiskFloor;           // mutated solely by govTickOnce
 static volatile uint32_t gTuneDark = 1u, gTuneAhead = 1u;   // these two are on by themselves, 0 = off
@@ -1389,6 +1400,7 @@ static void govTickOnce(int32_t &pendingPressure) {
             nanoseconds_to_absolutetime(static_cast<uint64_t>(awakeMs) * NSEC_PER_MSEC, &hold);
             opd2515_psci_idle_set_ui_until(nowAbs + hold);
         }
+        const uint32_t leastMhz = cpuLeastMhz();
         const bool ownHold = gPowerMode == kPowerStock && (gTuneHoldMhz | gTuneHoldMs) != 0u;   // whoever chose how long and how fast has chosen the all-core limit too
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             uint32_t effShellCap = shellCapIdx[d];
@@ -1435,8 +1447,8 @@ static void govTickOnce(int32_t &pendingPressure) {
                 if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
                 if (next < f) gGov.dom[d].curIdx = next = f;
             }
-            if (gTuneCpuMin != 0u && !off && p < 2u && !lowest) {
-                uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, gTuneCpuMin * 1000u);
+            if (leastMhz != 0u && !off && p < 2u && !lowest) {
+                uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, leastMhz * 1000u);
                 if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
                 if (next < f) gGov.dom[d].curIdx = next = f;
             }
@@ -1884,6 +1896,7 @@ extern "C" bool opd2515_power_options_active(void) {
 // The early announcement may be cancelled before any driver's sleep callback.
 // Serialize with the governor, but never hold its lock while waking another worker.
 extern "C" void opd2515_optional_sleep_begin(void) {
+    opd_npu_platform_sleep(true);
     if (suspended()) return;
     const bool display = opd2515_dpu_stop_sleep(true);
     if (!display && !opd2515_power_options_active() && !opd2515_idle_gaps_active()) return;
@@ -1906,6 +1919,7 @@ extern "C" void opd2515_optional_sleep_begin(void) {
 }
 
 extern "C" void opd2515_optional_sleep_end(void) {
+    opd_npu_platform_sleep(false);
     if (!suspended() && !__atomic_load_n(&gResumeGaps, __ATOMIC_ACQUIRE)) return;
     if (gTickLock) IOLockLock(gTickLock);
     const bool power = suspended();
@@ -2933,6 +2947,7 @@ extern "C" int opd2515_power_mode_set(uint32_t mode) {
 
 extern "C" void opd2515_gpu_tune_max(uint32_t mhz);   // Opd2515GpuProbe.cpp
 extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
+extern "C" void opd2515_gpu_tune_npu(uint32_t mhz);
 extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
 static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1000u, __ATOMIC_RELEASE); }
 static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
@@ -2955,6 +2970,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.max0",   600u,  3801u,  nullptr,       tuneCpuMax0 },   // MHz, the six middle cores
     { "cpu.max1",   600u,  3801u,  nullptr,       tuneCpuMax1 },   // MHz, the two prime cores
     { "cpu.min",    600u,  2400u,  &gTuneCpuMin,  nullptr },       // MHz while the screen is on
+    { "cpu.npu",    1u,    2400u,  &gTuneCpuNpu,  nullptr },       // MHz while the NPU computes for a program (1700), 1 = no floor
     { "cpu.disk",   1u,    2400u,  &gTuneDisk,    nullptr },       // MHz while the storage works (1700, up to 1000 more when it lasts), 1 = no floor, deep idle too
     { "cpu.hold",   1500u, 3300u,  &gTuneHoldMhz, nullptr },       // MHz a lasting load keeps in the stock mode
     { "cpu.holdms", 100u,  600000u, &gTuneHoldMs, nullptr },       // ms at full speed before that
@@ -2969,6 +2985,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.dark",   1u,    1u,     &gTuneDark,    nullptr },       // 1 (default) = Android's screen-off clocks for work that goes on in the dark, 0 = 1.2 GHz for all
     { "gpu.max",    160u,  1225u,  nullptr,       opd2515_gpu_tune_max },   // MHz
     { "gpu.min",    160u,  1225u,  nullptr,       opd2515_gpu_tune_min },   // MHz while the GPU works
+    { "gpu.npu",    1u,    1225u,  nullptr,       opd2515_gpu_tune_npu },   // MHz while a program alternates between NPU and GPU (714), 1 = no such floor
     { "gpu.temp",   60u,   98u,    &gTuneGpuC,    tunePolicy },    // C
     { "gpu.mem",    1u,    2u,     nullptr,       opd2515_gpu_tune_mem },   // memory clock with the GPU: 1 less, 2 stock also in the saver mode
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on

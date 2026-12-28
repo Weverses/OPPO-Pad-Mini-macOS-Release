@@ -1340,6 +1340,67 @@ static void testGpuLeastClock() {
     assert(run(cool, 1225u, 500, 0u, pol.gpuShellCapMhz, kTop, 0ULL, 60u).st.curOpp == 1u);           // nothing to do
 }
 
+static void testClocksWithNpu() {
+    // When it counts: within 100 ms, in any order; a stamp of another core may be a moment ahead, but nothing far from now counts.
+    constexpr uint64_t kNow = 5000000000ULL, kMs = 1000000ULL;
+    assert(npuPaired(kNow, kNow - 1ULL, kNow - 99ULL * kMs) && npuPaired(kNow, kNow - 99ULL * kMs, kNow - 1ULL));
+    assert(npuPaired(kNow, kNow + 5ULL * kMs, kNow) && npuPaired(kNow, kNow, kNow + 5ULL * kMs));
+    assert(!npuPaired(kNow, kNow - 100ULL * kMs, kNow) && !npuPaired(kNow, kNow, kNow - 100ULL * kMs));
+    assert(!npuPaired(kNow, kNow + 100ULL * kMs, kNow) && !npuPaired(kNow, kNow, kNow + 249ULL * kMs));
+    assert(!npuPaired(kNow, 0ULL, kNow) && !npuPaired(kNow, kNow, 0ULL) && !npuPaired(kNow, 0ULL, 0ULL));
+    assert(!npuPaired(50ULL * kMs, 0ULL, 40ULL * kMs));   // right after the start "never" is not "recently"
+    assert(leastWithNpu(0u, kNpuCpuMhz, true) == 1700u && leastWithNpu(0u, kNpuCpuMhz, false) == 0u);
+    assert(leastWithNpu(2400u, kNpuCpuMhz, true) == 2400u && leastWithNpu(1000u, kNpuCpuMhz, false) == 1000u);   // the owner's higher one stays
+    assert(leastWithNpu(0u, 1u, true) == 0u && leastWithNpu(600u, 1u, true) == 600u);   // s6 tune gpu.npu 1, cpu.npu 1: no rule
+
+    // The GPU's loop as in gpuDcvsTick(). Each step is one thing after the other: GPU, NPU, GPU, processor, with the sizes of Geekbench's
+    // background blur: 12.6 ms of GPU work at 195 MHz in two halves, 8 ms for the NPU, 4.2 ms for the program. Nothing here models the
+    // GPU's wake-up between the parts, so the steps come out faster than on the tablet (15.7 against 18.1 ms).
+    static constexpr uint32_t kMhz[] = { 0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225 };
+    constexpr uint64_t kTickNs = 16000000ULL, kSliceNs = 50000ULL, kForever = ~0ULL;
+    struct Result { uint32_t mhz, highest; double stepMs; };
+    // npuEnd: from then on the same program computes nothing on the NPU, its GPU work goes on. end: the program itself.
+    const auto simulate = [&](bool rule, uint64_t npuEnd, uint64_t end, uint32_t capOpp, uint8_t pressure) {
+        GpuDcvsState st = {};
+        st.init(1u);
+        uint64_t now = 0ULL, lastNpu = 0ULL, lastGpu = 0ULL;
+        uint32_t phase = 0u, steps = 0u, highest = 0u;
+        double left = 1229.0;   // thousand cycles on the GPU, otherwise microseconds
+        for (uint32_t tick = 1u; tick <= 400u; ++tick) {
+            uint64_t busy = 0ULL;
+            bool submitted = false;
+            for (; now < tick * kTickNs; now += kSliceNs) {
+                if (now >= end) continue;
+                const bool gpu = phase == 0u || phase == 2u;
+                if (gpu) busy += kSliceNs;
+                left -= kSliceNs / 1000.0 * (gpu ? kMhz[st.curOpp] / 1000.0 : 1.0);
+                if (left > 0.0) continue;
+                if (phase == 1u && now < npuEnd) lastNpu = now;
+                phase = (phase + 1u) % 4u;
+                if (phase == 0u && tick > 200u) ++steps;
+                if (phase == 1u && now < npuEnd) lastNpu = now;
+                if (phase == 0u || phase == 2u) { lastGpu = now; submitted = true; }
+                left = phase == 1u ? 8000.0 : phase == 3u ? 4200.0 : 1229.0;
+            }
+            const uint32_t least = leastWithNpu(0u, kNpuGpuMhz, rule && npuPaired(now, lastNpu, lastGpu));
+            const uint32_t opp = gpuDcvsStep(kMhz, st, busy, kTickNs, submitted, false, kTsensInvalidDeciC, false, pressure, now / kMs, 85u,
+                                             1050, 1000, nullptr, capOpp, least);
+            if (tick > 200u && kMhz[opp] > highest) highest = kMhz[opp];
+        }
+        return Result{ kMhz[st.curOpp], highest, steps ? 200.0 * kTickNs / 1e6 / steps : 0.0 };
+    };
+    const Result before = simulate(false, kForever, kForever, 17u, 0u), after = simulate(true, kForever, kForever, 17u, 0u);
+    assert(before.mhz == 195u && before.stepMs > 24.0 && before.stepMs < 26.0);   // stuck at the lowest step, as measured
+    assert(after.mhz == 714u && after.stepMs > 15.0 && after.stepMs < 16.5);
+    assert(simulate(true, 3000000000ULL, kForever, 17u, 0u).highest == 195u);     // no NPU any more, the GPU goes on: the rule is gone
+    assert(simulate(true, 3000000000ULL, 3000000000ULL, 17u, 0u).highest == 195u);
+    assert(simulate(true, kForever, kForever, 3u, 0u).highest == 403u);           // gpu.max, the heat and the memory limit win
+    for (const uint8_t warm : { 1, 2, 3 }) {                                      // a warm case: exactly as without the rule
+        const Result with = simulate(true, kForever, kForever, 17u, warm), without = simulate(false, kForever, kForever, 17u, warm);
+        assert(with.highest == without.highest && with.stepMs == without.stepMs);
+    }
+}
+
 static void testBatteryTimeEstimate() {
     static constexpr int32_t kUnk = kBatteryTimeUnknown;
 
@@ -2191,6 +2252,7 @@ int main() {
     testConsoleWords();
     testTunes();
     testGpuLeastClock();
+    testClocksWithNpu();
     testHeatLimits();
     testBatteryAndFbPerf();
     testBatteryTimeEstimate();

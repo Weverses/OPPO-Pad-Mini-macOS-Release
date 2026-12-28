@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""The base ADT is untouched. Only a private RAM image reserves both PAS ranges."""
+import struct
+import sys
+import tomllib
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from npu_payload import reserve, route
+
+
+class CdspMemoryTest(unittest.TestCase):
+    def test_outside_kept(self):
+        payload = tomllib.loads((ROOT / "board/opd2515/board.toml").read_text())["payload"]
+        self.assertNotIn("opd-npu=1", payload["kernel_args"])
+        self.assertGreater(payload["adt"]["owned_memory_outside_ranges"], 0)
+        kept = [tuple(int(v, 0) for v in item.split(":"))
+                for item in payload["adt"]["owned_memory_outside_reserved"]]
+        extra = [(0x9D700000, 0x01900000), (0x9F000000, 0x80000)]
+        for base, size in extra:
+            self.assertFalse(any(a < base + size and a + b > base for a, b in kept))
+
+        def prop(ranges):
+            return struct.pack("<32sI", b"darwinboot-memory-outside-kept", len(ranges) * 16) + b"".join(
+                struct.pack("<QQ", *r) for r in ranges)
+
+        original = prop(kept)
+        opted = reserve(original + b"tail")
+        self.assertEqual(opted, prop(kept + extra) + b"tail")
+        for unsafe in [original[:-1], original * 2, opted, prop([(0x9D6FF000, 0x2000)])]:
+            with self.assertRaises(ValueError):
+                reserve(unsafe)
+
+    def test_boot_args(self):
+        config = '[[entry]]\npath="Payloads/kernel.macho"\nargs = "opd-dog=1 agx-nmv2=/"\n'
+        args = tomllib.loads(route(config))["entry"][0]["args"].split()
+        self.assertCountEqual(args, ["opd-dog=1", "agx-nmv2=/", "opd-npu=1"])
+        for bad in [config * 2, config.replace("opd-dog=1", "a" * 1016)]:
+            with self.assertRaises(ValueError):
+                route(bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -65,14 +65,21 @@ def pinned() -> str:
 
 # ---- the bundle ------------------------------------------------------------------------------------------------------
 
+def verify_build(bundle: Path, receipt: Path, expected: str | None = None) -> tuple[str, str]:
+    facts = dict(line.split("=", 1) for line in receipt.read_text(encoding="utf-8").splitlines() if "=" in line)
+    source = facts.get("source", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", source) or (expected is not None and source != expected):
+        raise RuntimeError(f"{receipt}: expected source {expected or 'commit'}, found {source!r}")
+    subprocess.run(["codesign", "--verify", "--strict", str(bundle)], check=True)
+    cdhash = _codesign_cdhash(bundle)
+    if cdhash != facts.get("cdhash"):
+        raise RuntimeError(f"{receipt}: CDHash does not match the signed bundle")
+    return source, cdhash
+
+
 def verified_bundle(out: Path, revision: str) -> Path:
     bundle = out / "NMAdrenoMetal.bundle"
-    facts = dict(line.split("=", 1) for line in (out / "build.txt").read_text(encoding="utf-8").splitlines() if "=" in line)
-    if facts.get("source") != revision:
-        raise RuntimeError(f"{out}/build.txt: expected source {revision}, found {facts.get('source')}")
-    subprocess.run(["codesign", "--verify", "--strict", str(bundle)], check=True)
-    if _codesign_cdhash(bundle) != facts.get("cdhash"):
-        raise RuntimeError(f"{out}/build.txt: CDHash does not match the signed bundle")
+    verify_build(bundle, out / "build.txt", revision)
     return bundle
 
 
@@ -275,16 +282,33 @@ def select(config: str, on: bool, entry: str = "macos-next") -> str:
     return patch_slot_toml(config, entry, checked_args(" ".join(words + (ON if on else []))))[0]
 
 
-def inject(payload: Path, checkout: Path | None = None) -> None:
+def inject(payload: Path, checkout: Path | None = None, *, local_bundle: Path | None = None) -> None:
     """Make the packer's private copy of the RAM payload boot on NativeMetal."""
     with tempfile.TemporaryDirectory(prefix="opd-nm-") as tmp:
         work = Path(tmp).resolve()
         for name in (GPU, TRUST, CONFIG):
             subprocess.run(["mcopy", "-i", payload, "::/EFI/UniXNU/" + name, work / Path(name).name], check=True)
         config, gpu, trust = work / CONFIG, work / Path(GPU).name, work / Path(TRUST).name
-        config.write_bytes(route(config.read_bytes().decode("utf-8")).encode("utf-8"))
-        bundle = build_bundle(checkout)
-        cdhash = _codesign_cdhash(bundle)
+        text = route(config.read_bytes().decode("utf-8"))
+        if local_bundle is None:
+            bundle = build_bundle(checkout)
+            cdhash = _codesign_cdhash(bundle)
+            label = f"NativeMetal CDHash={cdhash}"
+        else:
+            if checkout is not None or local_bundle.name != "NMAdrenoMetal.bundle":
+                raise ValueError("Expected a prebuilt NMAdrenoMetal.bundle, not a source checkout")
+            # Verify the exact snapshot that goes into the trial. Neither the
+            # pinned build cache nor the permanent runtime inputs are updated.
+            bundle = shutil.copytree(local_bundle, work / local_bundle.name, symlinks=True)
+            if any(p.is_symlink() for p in bundle.rglob("*")) or not (bundle / "Contents/MacOS/NMAdrenoMetal").is_file():
+                raise ValueError("Expected a self-contained NMAdrenoMetal.bundle")
+            receipt = local_bundle.with_name("plugin-build.txt")
+            if not receipt.is_file():
+                receipt = local_bundle.with_name("build.txt")
+            source, cdhash = verify_build(bundle, receipt)
+            label = f"NativeMetal TEST IMAGE source={source} CDHash={cdhash}"
+            text = f"# {label}\n{text}"
+        config.write_bytes(text.encode("utf-8"))
         put_beside(gpu, trust, bundle, cdhash)
 
         # Publish the route last, only after both binaries round-trip on FAT.
@@ -294,7 +318,7 @@ def inject(payload: Path, checkout: Path | None = None) -> None:
             rb = subprocess.check_output(["mcopy", "-i", payload, dst, "-"])
             if rb != src.read_bytes():
                 raise RuntimeError(f"NativeMetal readback mismatch: {name}")
-        print(f"NativeMetal CDHash={cdhash} (all processes)")
+        print(f"{label} (all processes)")
 
 
 def main() -> int:
