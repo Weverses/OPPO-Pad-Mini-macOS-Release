@@ -332,6 +332,15 @@ static void testCpuGovernorAndBoost() {
     st.curIdx = 5u;
     assert(cpuGovStep(lvls, 25u, cfg, st, 980u, 820, 20u, 20u, 0u, false, false) == 7u);
 
+    // The GPU fast vote and NPU floor share the same per-tick thermal limit.
+    for (int temp : {800, 820}) {
+        CpuGovDomainState hot{};
+        auto base = cpuGovStep(lvls, 25, cfg, hot, 980, temp, 20, 20, 0, false, false);
+        auto floor = scmiLevelAtMostKhz(lvls, 25, 1700000);
+        auto vote = gpuFastCpuIdx(base, floor, hot.lastLimIdx, true);
+        assert(floor == 7 && vote == (temp > 800 ? 2u : 7u));
+    }
+
     // 6. Responsive 145% headroom: 75% busy at UI floor ramps UP instead of trapping at floor
     cfg.headroomPct = 145u;
     cfg.uiFloorIdx  = scmiLevelAtLeastKhz(lvls, 25u, 2188000u); // idx 11 (2323.2 MHz)

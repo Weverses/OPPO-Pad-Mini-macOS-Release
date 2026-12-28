@@ -1023,9 +1023,11 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
         lim = (cfg.maxBoostIdx <= maxIdx) ? cfg.maxBoostIdx : maxIdx;
         inBoost = true;
     }
-    st.lastLimIdx = lim;
-
     const uint32_t curIdx = (st.curIdx <= maxIdx) ? st.curIdx : 0u;
+    // Publish one bound for the entire tick, including intervening fast votes.
+    if (domTempDeciC > kThermalRiseGuardDeciC && lim > curIdx + kThermalRiseMaxStep)
+        lim = curIdx + kThermalRiseMaxStep;
+    st.lastLimIdx = lim;
     const uint64_t curKhz = levels[curIdx].khz;
     const uint32_t effHeadroom =
         (smooth && cfg.nonTouchHeadroomPct >= 105u && cfg.nonTouchHeadroomPct <= 160u)
@@ -1062,11 +1064,6 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
     // Non-touch smooth upward slew cap (touch uiActive always bypasses this).
     if (smooth && cfg.nonTouchMaxUpStep > 0u && next > curIdx + cfg.nonTouchMaxUpStep) {
         next = curIdx + cfg.nonTouchMaxUpStep;
-    }
-
-    // Slew-rate guard above 80 C: never jump more than +2 levels in a single 12 ms tick
-    if (domTempDeciC > kThermalRiseGuardDeciC && next > curIdx + kThermalRiseMaxStep) {
-        next = curIdx + kThermalRiseMaxStep;
     }
 
     // Immediate drop if ceiling fell below current level; otherwise require 7 quiet ticks (84 ms >= 80 ms)

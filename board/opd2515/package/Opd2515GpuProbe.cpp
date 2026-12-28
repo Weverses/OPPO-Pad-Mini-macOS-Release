@@ -4779,22 +4779,22 @@ void runGpuProbe(void *arg, wait_result_t) {
                 gSpaceLock = IOLockAlloc();
                 gHfiLock = IOLockAlloc();
                 gSpaces = static_cast<GpuSpace *>(IOMallocZero(sizeof(GpuSpace) * kMaxSpaces));
-                gLatRows = static_cast<OpdGpuLat *>(IOMallocZero(sizeof(OpdGpuLat) * kLatRows));
-                gWakeRows = static_cast<opd2515_power::GpuWakeSlot *>(IOMallocZero(sizeof(*gWakeRows) * kLatRows));
-                if (gPairLock) gPairExpiry = thread_call_allocate(pairExpire, nullptr);
-                gHoldCall = thread_call_allocate(holdExpire, nullptr);
-                if (!gHoldCall) {
-                    __atomic_store_n(&gHoldUs, 0u, __ATOMIC_RELEASE);
-                    sm8845_usbcon_printf("\r\n[gpu] pair hold unavailable: timer allocation failed\r\n");
-                }
-                if (!gPairExpiry) {
-                    __atomic_fetch_and(&gPairFlags, ~opd2515_power::kPairLaunch, __ATOMIC_RELEASE);
-                    sm8845_usbcon_printf("\r\n[gpu] pair launch unavailable: timer allocation failed\r\n");
-                }
-                gJobs = static_cast<opd2515_gpu_jobs::Journal *>(IOMallocZero(sizeof(opd2515_gpu_jobs::Journal)));   // without it: as before
-                uint32_t restart = 0u;
-                if (PE_parse_boot_argn("opd-gpu-restart", &restart, sizeof(restart)) && restart == 1u) gHangMs = kHangMs;
                 if (gSubmitLock && gSpaceLock && gHfiLock && gSpaces) {
+                    gLatRows = static_cast<OpdGpuLat *>(IOMallocZero(sizeof(OpdGpuLat) * kLatRows));
+                    gWakeRows = static_cast<opd2515_power::GpuWakeSlot *>(IOMallocZero(sizeof(*gWakeRows) * kLatRows));
+                    if (gPairLock) gPairExpiry = thread_call_allocate(pairExpire, nullptr);
+                    gHoldCall = thread_call_allocate(holdExpire, nullptr);
+                    if (!gHoldCall) {
+                        __atomic_store_n(&gHoldUs, 0u, __ATOMIC_RELEASE);
+                        sm8845_usbcon_printf("\r\n[gpu] pair hold unavailable: timer allocation failed\r\n");
+                    }
+                    if (!gPairExpiry) {
+                        __atomic_fetch_and(&gPairFlags, ~opd2515_power::kPairLaunch, __ATOMIC_RELEASE);
+                        sm8845_usbcon_printf("\r\n[gpu] pair launch unavailable: timer allocation failed\r\n");
+                    }
+                    gJobs = static_cast<opd2515_gpu_jobs::Journal *>(IOMallocZero(sizeof(opd2515_gpu_jobs::Journal)));   // without it: as before
+                    uint32_t restart = 0u;
+                    if (PE_parse_boot_argn("opd-gpu-restart", &restart, sizeof(restart)) && restart == 1u) gHangMs = kHangMs;
                     gLastFence = gFenceView ? gFenceView[kFenceOff / 4u] : 32u;
                     gCurSpace = kSpaceKernel;
                     __atomic_store_n(&gApertureOk, true, __ATOMIC_RELEASE);
@@ -4898,6 +4898,13 @@ void runGpuProbe(void *arg, wait_result_t) {
                             stallTicks = 0;
                         }
                     }
+                } else {
+                    if (gSpaces) { IOFree(gSpaces, sizeof(GpuSpace) * kMaxSpaces); gSpaces = nullptr; }
+                    if (gHfiLock) { IOLockFree(gHfiLock); gHfiLock = nullptr; }
+                    if (gSpaceLock) { IOLockFree(gSpaceLock); gSpaceLock = nullptr; }
+                    if (gSubmitLock) { IOLockFree(gSubmitLock); gSubmitLock = nullptr; }
+                    ok = false;
+                    sm8845_usbcon_printf("[gpu] persistent service allocation failed\r\n");
                 }
             }
             if (ok && mode < 4) {

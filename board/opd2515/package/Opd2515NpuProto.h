@@ -13,6 +13,11 @@ using opd2515_rproc::rdLe32;
 using opd2515_rproc::wrLe32;
 
 enum Lane : unsigned { Foreground, Listener, Lifecycle, LaneCount };
+inline bool graphCall(Lane lane, uint32_t sc) {
+    const uint32_t method = (sc >> 24) & 0x1fu; // dsp/opd_npu_ops.h EXEC_GRAPH, dsp/graph_job.h GRAPH_JOB
+    return lane == Foreground && (method == 10u || method == 15u);
+}
+
 constexpr uint32_t kControlPage = 4096;
 constexpr uint32_t kShellAttr = 1u << 3; // FASTRPC_MODE_UNSIGNED_MODULE, not a privileged PD
 constexpr uint32_t kCreateSc = 0x07040000u;

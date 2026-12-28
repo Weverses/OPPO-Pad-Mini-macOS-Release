@@ -166,6 +166,8 @@ static void testElf() {
 }
 
 int main() {
+    assert(graphCall(Foreground, 10u << 24) && graphCall(Foreground, 15u << 24));
+    assert(!graphCall(Foreground, 1u << 24) && !graphCall(Listener, 10u << 24));
     testCreate();
     testInvoke();
     testListenerStartup();

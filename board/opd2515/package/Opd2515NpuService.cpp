@@ -34,6 +34,8 @@ bool opd_npu_boot_enabled() {
     return PE_parse_boot_argn("opd-npu", &npu, sizeof(npu)) && npu == 1;
 }
 
+// Updated only under bus.lock at actual transport events or sleep entry.
+volatile uint64_t opd2515_npu_work_abs = 0;
 namespace {
 struct Call {
     RpcMessage msg;
@@ -238,6 +240,8 @@ void opd_npu_pump(QcomGlink &link, QcomGlinkChannel *channel, bool connected) {
             }
             call->sendTime = now;
             call->sent = true;
+            if (call == bus.lanes[Foreground] && graphCall(Foreground, call->msg.sc))
+                __atomic_store_n(&opd2515_npu_work_abs, now, __ATOMIC_RELEASE);
             ++bus.submitted;
         }
     }
@@ -262,6 +266,8 @@ bool opd_npu_receive(const uint8_t *data, uint32_t len) {
         case Reply::Complete:
             c->irqTime = __atomic_load_n(&lastIrq, __ATOMIC_ACQUIRE);
             if (c->irqTime < c->sendTime) c->irqTime = 0; // no matching doorbell observed
+            if (graphCall(static_cast<Lane>(slot), c->msg.sc))
+                __atomic_store_n(&opd2515_npu_work_abs, mach_absolute_time(), __ATOMIC_RELEASE);
             ++bus.completed;
             finish(*c, kIOReturnSuccess);
             break;
@@ -422,15 +428,6 @@ IOReturn Opd2515NpuUserClient::createPd(uint32_t len, OpdNpuResult &out) {
     return rc;
 }
 
-// When a graph last went to the DSP or came back. The clocks' governors look at it (Opd2515PowerProto.h, kNpuPairNs). Opening the
-// module, session control and everything else the daemon does for itself is not work of a program.
-volatile uint64_t opd2515_npu_work_abs = 0;
-static bool graphCall(Lane lane, uint32_t sc) {
-    const uint32_t method = (sc >> 24) & 0x1fu; // dsp/opd_npu_ops.h EXEC_GRAPH, dsp/graph_job.h GRAPH_JOB
-    return lane == Foreground && (method == 10u || method == 15u);
-}
-static void noteGraph() { __atomic_store_n(&opd2515_npu_work_abs, mach_absolute_time(), __ATOMIC_RELEASE); }
-
 IOReturn Opd2515NpuUserClient::invoke(const OpdNpuInvokeIn &in, OpdNpuResult &out, const OpdNpuArg *tail) {
     const uint64_t entered = mach_absolute_time();
     if (!created_ || poisoned_ || !opd_npu_accepting()) return kIOReturnNotReady;
@@ -448,14 +445,11 @@ IOReturn Opd2515NpuUserClient::invoke(const OpdNpuInvokeIn &in, OpdNpuResult &ou
     IOReturn rc = enqueue(lane, call);
     if (rc) return rc;
     busy_ |= bit;
-    const bool graph = graphCall(lane, in.sc);
-    if (graph) noteGraph();
     IOLockUnlock(lock_);
     // Listener init is bounded. Only the next2 request is a permanent wait.
     const unsigned method = in.sc >> 24;
     const bool parked = (in.handle == 3 && method == 4) || (in.handle == 7 && method == 6);
     rc = awaitReply(lane, call, in.listener ? (parked ? 0 : 5000) : in.timeoutMs);
-    if (graph && !rc) noteGraph(); // not a cancelled or late one, which may belong to the time before a sleep
     IOLockLock(lock_);
     // Power management must not depend on a cancelled caller being
     // rescheduled. A late waiter on a retired UC never touches its old DMA.
