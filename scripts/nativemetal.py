@@ -264,12 +264,18 @@ def checked_args(args: str) -> str:
     return args
 
 
-def route(config: str) -> str:
+def route(config: str, *, pinned_driver: bool = False) -> str:
     # The RAM payload has one kernel entry. Never modify a dual-slot ESP config.
     kernels = [entry for entry in tomllib.loads(config).get("entry", []) if "args" in entry]
     if len(kernels) != 1 or kernels[0].get("path") != "Payloads/kernel.macho":
         raise ValueError("Expected one RAM kernel entry pointing to Payloads/kernel.macho")
-    updated = patch_toml_args(config, ON, [])
+    # Only the pinned RAM pair has been validated. Leave explicit choices
+    # alone: surface synchronization and compositor DCVS are independent.
+    defaults = []
+    if pinned_driver:
+        present = {word.partition("=")[0] for word in kernels[0]["args"].split()}
+        defaults = [f"{key}=1" for key in ("agx-surfsync", "agx-motion") if key not in present]
+    updated = patch_toml_args(config, defaults + ON, [])
     checked_args(next(entry["args"] for entry in tomllib.loads(updated)["entry"] if "args" in entry))
     return updated
 
@@ -292,7 +298,7 @@ def inject(payload: Path, checkout: Path | None = None, *, local_bundle: Path | 
         for name in (GPU, TRUST, CONFIG):
             subprocess.run(["mcopy", "-i", payload, "::/EFI/UniXNU/" + name, work / Path(name).name], check=True)
         config, gpu, trust = work / CONFIG, work / Path(GPU).name, work / Path(TRUST).name
-        text = route(config.read_bytes().decode("utf-8"))
+        text = route(config.read_bytes().decode("utf-8"), pinned_driver=checkout is None and local_bundle is None)
         if local_bundle is None:
             bundle = build_bundle(checkout)
             cdhash = _codesign_cdhash(bundle)

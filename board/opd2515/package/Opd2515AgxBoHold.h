@@ -33,6 +33,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Only for new pageable, owned allocations. Existing physical views must
+// keep both hold references even when the experiment is toggled.
+static inline bool agx_use_pageable_view(uint32_t mode, bool native, bool coherent, uint64_t bytes)
+{
+	if (!native || !coherent) return false;
+	switch (mode) {
+	case 1: return bytes >= (2u << 20);
+	case 2: return bytes >= (384u << 10);
+	default: return false;
+	}
+}
+
 struct AgxBoHoldNode {
 	void *          memory;     /* wired IOMemoryDescriptor * owned until refs == 0 */
 	uint64_t        bytes;

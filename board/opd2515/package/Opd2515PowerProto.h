@@ -1459,6 +1459,22 @@ inline bool gpuDcvsSyncProfileGen(GpuDcvsState &st, uint32_t &lastGen, uint32_t 
 // than the point where that cap lets go again, and only with a reading.
 inline bool gpuMayPause(int32_t gpuDeciC, int32_t gpuCoolDeciC) { return gpuDeciC > kTsensInvalidDeciC && gpuDeciC < gpuCoolDeciC; }
 
+// Window transitions and inertial scrolling keep the compositor busy after
+// the ordinary 200 ms input floor expires. Neither input alone nor continuous
+// painting alone renews this floor. The size is a workload hint, not a cost.
+inline bool motionJob(bool program, uint32_t words) {
+    return !program && words >= 32000u;
+}
+
+inline uint32_t motionFloorMhz(uint64_t nowNs, uint64_t inputNs, uint64_t jobNs,
+                               int32_t temp, int32_t cool, uint8_t pressure,
+                               bool ready, bool saver, bool screenOff) {
+    if (!ready || saver || screenOff || pressure || !sensorReading(temp) || temp >= cool) return 0u;
+    if (!inputNs || inputNs > nowNs || nowNs - inputNs >= 1000000000ULL) return 0u;
+    if (!jobNs || jobNs > nowNs || nowNs - jobNs >= 64000000ULL) return 0u;
+    return 975u;
+}
+
 // A program that hands its neural network to the NPU waits for one unit after the other: processor, GPU, NPU. The busy share of each then
 // stays below the governors' targets at any clock, so both leave their clocks at the lowest step and the whole program waits for them.
 // While graph jobs of the NPU keep coming, the processor gets a smallest clock (the one it has while the storage works), and the GPU too if

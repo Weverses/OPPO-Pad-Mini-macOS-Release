@@ -1201,6 +1201,47 @@ agx_bo_view_closed(void * ctx)
 	}
 }
 
+/* Experimental: map a coherent pageable BO through its existing VM object.
+ * Remaps and memory entries reference that object, not a second physical
+ * pager. Never use this path for WC, kernel-address or imported storage.
+ * A change of policy only affects construction, never outstanding views. */
+static uint32_t agx_vmview_mode;
+static uint32_t agx_vmview_maps;
+
+/* IOUserClient merges user-supplied cache bits even for a coherent BO.
+ * Preserve the view's copyback contract on both mapping entry paths. */
+static inline IOOptionBits
+agx_copyback_options(IOVirtualAddress atAddress, IOOptionBits options)
+{
+	if ((options & kIOMap64Bit) && atAddress != 0) {
+		IOMemoryMap * mapping = (IOMemoryMap *)atAddress;
+		mapping->fOptions = (mapping->fOptions & ~kIOMapCacheMask) | kIOMapCopybackCache;
+	}
+	return (options & ~kIOMapCacheMask) | kIOMapCopybackCache;
+}
+
+class AGXPageableBuffer : public IOBufferMemoryDescriptor
+{
+	OSDeclareDefaultStructors(AGXPageableBuffer);
+public:
+	virtual IOMemoryMap * makeMapping(IOMemoryDescriptor * owner, task_t intoTask, IOVirtualAddress atAddress,
+	    IOOptionBits options, IOByteCount offset, IOByteCount length) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AGXPageableBuffer, IOBufferMemoryDescriptor);
+
+IOMemoryMap *
+AGXPageableBuffer::makeMapping(IOMemoryDescriptor * owner, task_t intoTask, IOVirtualAddress atAddress,
+    IOOptionBits options, IOByteCount offset, IOByteCount length)
+{
+	IOMemoryMap * map = IOBufferMemoryDescriptor::makeMapping(owner, intoTask, atAddress,
+	    agx_copyback_options(atAddress, options), offset, length);
+	if (map && !(options & kIOMapReference)) {
+		__atomic_add_fetch(&agx_vmview_maps, 1u, __ATOMIC_RELAXED);
+	}
+	return map;
+}
+
 /* The CPU view of an owned buffer: its physical pages, write-combined by the view's own pager, whatever a mapping asks. */
 class AGXBoView : public IOGeneralMemoryDescriptor
 {
@@ -1286,12 +1327,7 @@ AGXBoView::makeMapping(IOMemoryDescriptor * owner, task_t intoTask, IOVirtualAdd
 
 	if (cached_) {
 		/* CHX (G2): an IO-coherent BO's pages are write-back: every mapping copyback, so no view aliases them otherwise */
-		options = (options & ~kIOMapCacheMask) | kIOMapCopybackCache;
-		if ((options & kIOMap64Bit) && atAddress != 0) {
-			IOMemoryMap * mapping = (IOMemoryMap *)atAddress;
-
-			mapping->fOptions = (mapping->fOptions & ~kIOMapCacheMask) | kIOMapCopybackCache;
-		}
+		options = agx_copyback_options(atAddress, options);
 		return IOGeneralMemoryDescriptor::makeMapping(owner, intoTask, atAddress, options, offset, length);
 	}
 	if (mode != kIOMapDefaultCache && mode != kIOMapWriteCombineCache) {
@@ -1521,6 +1557,16 @@ agx_surface_watch(void * accelerator, uint32_t id, task_t task, const opd2515_su
 
 /* `gpu cpulock [on|off]` */
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
+extern "C" void opd2515_agx_vmview(int mode);
+extern "C" void
+opd2515_agx_vmview(int mode)
+{
+	if (mode >= 0 && mode <= 2) __atomic_store_n(&agx_vmview_mode, (uint32_t)mode, __ATOMIC_RELEASE);
+	sm8845_usbcon_printf("\r\n[agx] vmview=%u maps=%u\r\n",
+	    __atomic_load_n(&agx_vmview_mode, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&agx_vmview_maps, __ATOMIC_RELAXED));
+}
+
 extern "C" void opd2515_agx_cpulock(int on);
 extern "C" void
 opd2515_agx_cpulock(int on)
@@ -2788,8 +2834,16 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		} else if (!agx_bo_use_kva()) {
 			const uint64_t span = round_page_64(a->bytes);
 
-			md = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut | kIOMemoryPageable |
-			    kIOMapDefaultCache, (vm_size_t)span, PAGE_SIZE);
+			const IOOptionBits options = kIODirectionInOut | kIOMemoryPageable | kIOMapDefaultCache;
+			if (agx_use_pageable_view(__atomic_load_n(&agx_vmview_mode, __ATOMIC_ACQUIRE),
+			    gpu_ == &agx_a840, cc, a->bytes)) {
+				md = new AGXPageableBuffer;
+				if (md != NULL && !md->initWithPhysicalMask(NULL, options, span, PAGE_SIZE, 0)) {
+					OSSafeReleaseNULL(md);
+				}
+			} else {
+				md = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, options, (vm_size_t)span, PAGE_SIZE);
+			}
 			if (md != NULL && md->prepare() != kIOReturnSuccess) {
 				OSSafeReleaseNULL(md);
 			}
@@ -3313,10 +3367,10 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		} else if (bo->leases == 0xffffffffu) {
 			r = kIOReturnNoResources;
 		} else {
-			if (bo->view == NULL && agx_wc_explicit()) {
+			if (bo->view == NULL && agx_wc_explicit() && !OSDynamicCast(AGXPageableBuffer, bo->memory)) {
 				bo->view = AGXBoView::make(bo->memory, round_page_64(bo->bytes), bo->cc, !bo->imported, &bo->hold);
 			} else if (bo->view == NULL) {
-				bo->memory->retain();   /* iceagx_wc=0: g6b-1's view, the buffer's own descriptor (a reference of its own) */
+				bo->memory->retain();   /* The BO and CPU lease each own a reference to this descriptor. */
 				bo->view = bo->memory;
 				bo->hold = NULL;
 			}

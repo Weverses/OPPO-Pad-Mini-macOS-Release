@@ -479,6 +479,28 @@ static void testNoHigherClocksWithoutTemp() {
     }
 }
 
+static void testGpuMotion() {
+    // OPD2515, Music: 560 ms after release we still saw a 46712-word
+    // WindowServer job and two 800-word jobs at OPP 2. Only the former renews.
+    constexpr uint64_t input = 14072824904000ULL, job = 14073385215250ULL;
+    assert(motionJob(false, 46712u) && !motionJob(false, 800u));
+    assert(!motionJob(true, 46712u));
+    const auto floor = [](uint64_t now, uint64_t lastInput, uint64_t lastJob) {
+        return motionFloorMhz(now, lastInput, lastJob, 490, 810, 0u, true, false, false);
+    };
+    assert(floor(job + 16000000, input, job) == 975u);
+    assert(floor(job + 64000000, input, job) == 0u); // no new work
+    assert(floor(input + 1000000000, input, input + 999000000) == 0u); // painting alone
+    assert(!floor(job, 0, job) && !floor(job, input, 0));
+    assert(!floor(job, job + 1, job) && !floor(job, input, job + 1));
+    for (int32_t t : {kTsensInvalidDeciC, -1, 0, 810, 1150})
+        assert(!motionFloorMhz(job, input, job, t, 810, 0, true, false, false));
+    assert(!motionFloorMhz(job, input, job, 490, 810, 1, true, false, false));
+    assert(!motionFloorMhz(job, input, job, 490, 810, 0, false, false, false));
+    assert(!motionFloorMhz(job, input, job, 490, 810, 0, true, true, false));
+    assert(!motionFloorMhz(job, input, job, 490, 810, 0, true, false, true));
+}
+
 static void testGpuDcvs() {
     // Adreno 829 17 OPPs (1-indexed: opp 1=195 MHz, opp 5=589 MHz, opp 17=1225 MHz)
     static constexpr uint32_t kOppMhz[18] = {
@@ -3223,6 +3245,7 @@ int main() {
     testCpuGovernorAndBoost();
     testNoHigherClocksWithoutTemp();
     testGov12msTickTimingContracts();
+    testGpuMotion();
     testGpuDcvs();
     testDdrBcmVoting();
     testChgSuspendGuardrails();

@@ -1725,6 +1725,7 @@ def gate_c_host_unit_test(
         ("test_npu_package", "tests/test_npu_package.py", [
             "scripts/build_native_npu.py", "scripts/device_lease.py", "tools/tablet/OPDNativeNPU/ane/service-profile.sh",
         ]),
+        ("test_desktop_cadence", "tests/test_desktop_cadence.py", ["scripts/desktop_cadence.py"]),
         ("test_nativemetal", "tests/test_nativemetal.py", [
             "scripts/nativemetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
             "scripts/prepare_runtime_inputs.py", "scripts/prepare_esp_upgrade.py", "scripts/build_and_audit.sh",

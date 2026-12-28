@@ -543,7 +543,28 @@ static void test_content_protection_contract() {
     assert(outOpts == 0x0ULL);
 }
 
+// NativeLegacyDisplay::note: event in bits 63:56, local tag in bits 23:0.
+// Two overlapping requests straddle the ring boundary; one tag is then reused.
+static void testSwapTimeline() {
+    uint64_t ring[8][2] = {};
+    ring[6][1] = 0x01000100000000aaULL;
+    ring[7][1] = 0x01000200000000bbULL;
+    ring[0][1] = 0x04010200010000aaULL;
+    ring[1][1] = 0x05010200000000aaULL;
+    ring[2][1] = 0x06000200000000aaULL;
+    ring[3][1] = 0x01000200000000aaULL;
+    ring[4][1] = 0x02000200000000bbULL;
+    ring[5][1] = 0x04010200000000aaULL;
+    assert(swapValidationDistance(ring, 8, 8, 2) == 2);
+    assert(swapValidationDistance(ring, 8, 10, 4) == 4);
+    assert(swapValidationDistance(ring, 8, 11, 5) == 0);
+    assert(swapValidationDistance(ring, 8, 12, 6) == 5);
+    assert(swapValidationDistance(ring, 8, 13, 7) == 2);
+    assert(swapValidationDistance(ring, 8, 12, 4) == -1);
+}
+
 int main() {
+    testSwapTimeline();
     testNativeBrightness();
     test_fps_modes_and_batches();
     test_ulps_helpers();

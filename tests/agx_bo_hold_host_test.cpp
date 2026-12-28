@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <thread>
 #include <vector>
 
@@ -22,6 +23,22 @@ static int count_list(AgxBoHoldNode * head)
 		n++;
 	}
 	return n;
+}
+
+static void test_pageable_view_eligibility()
+{
+    // Called only while creating an owned, non-KVA pageable allocation.
+    for (uint32_t mode : {1u, 2u}) {
+        const uint64_t min = mode == 1 ? (2u << 20) : (384u << 10);
+        for (unsigned mask = 0; mask < 4; ++mask) {
+            const bool native = mask & 1, coherent = mask & 2;
+            assert(!agx_use_pageable_view(mode, native, coherent, min - 1));
+            assert(agx_use_pageable_view(mode, native, coherent, min) == (mask == 3));
+            assert(agx_use_pageable_view(mode, native, coherent, 12 * min) == (mask == 3));
+        }
+    }
+    assert(!agx_use_pageable_view(0, true, true, 12u << 20));
+    assert(!agx_use_pageable_view(3, true, true, 12u << 20));
 }
 
 static void test_sync_fast_path()
@@ -211,12 +228,13 @@ static void test_concurrent_bo_vs_view_drop()
 
 int main()
 {
+	test_pageable_view_eligibility();
 	test_sync_fast_path();
 	test_deferred_corpse_alias_path();
 	test_churn_no_starvation_and_no_grace_bypass();
 	test_out_of_order_deadlines_earliest_rearm();
 	test_intentional_gpu_leak_stays_pinned();
 	test_concurrent_bo_vs_view_drop();
-	std::printf("PASS: agx_bo_hold_host_test (6/6 suites: sync-fast + corpse-alias + no-starvation/grace + earliest-rearm + gpu-leak-pin + 4096-thread-race ASan+UBSan 100%% OK)\n");
+	std::printf("PASS: agx_bo_hold_host_test (7/7 suites: pageable + sync-fast + corpse-alias + no-starvation/grace + earliest-rearm + gpu-leak-pin + 4096-thread-race ASan+UBSan 100%% OK)\n");
 	return 0;
 }

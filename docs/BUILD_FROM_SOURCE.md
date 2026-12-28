@@ -203,6 +203,15 @@ bash scripts/build_and_audit.sh           # 照常打包，之后的镜像两个
 
 确认方法：`ioreg -rc IOAccelerator -l | grep MetalPluginName` 应显示 `NMAdrenoMetal`。只想给个别程序用：把启动参数写成 `agx-nmv2=程序名,程序名`，其他程序仍用默认驱动。
 
+**桌面滚动与窗口动画。** 固定版本的 NativeMetal RAM 镜像默认启用两项独立优化。使用新驱动时先完整构建一次（去掉上表的 `--pack-and-audit-only`），再打包才会包含新的调频逻辑。本地测试插件和 ESP 选择器不自动添加这两个参数。
+
+| 启动参数 | 作用 | 串口回退 |
+|---|---|---|
+| `agx-surfsync=1` | 允许应用先交帧，CPU 读取已绑定的 IOSurface 时再等 GPU；不能绑定时仍走原同步路径。 | `gpu surfsync off` 后重新打开应用，只影响新连接。 |
+| `agx-motion=1` | 刚有输入且合成器仍在提交大任务时，短时提高 GPU 工作频率下限。 | `gpu motion off`，下一次调频决策生效。 |
+
+将 `off` 换成 `on` 可恢复，换成 `status` 可查询。打包时显式指定的 `=0` 分别优先。[真机对照与复测方法](DESKTOP_SCROLL.md)
+
 **3. 退回**
 
 - 从启动项去掉：`python3 scripts/nativemetal.py select <unixnu.toml> off --apply`。

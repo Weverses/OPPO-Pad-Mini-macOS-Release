@@ -16,6 +16,7 @@
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
 #include "Opd2515FbSnapProto.h"
+#include "Opd2515DisplayProto.h"
 #include "Opd2515PowerProto.h"
 
 extern "C" kmod_info_t g_kernel_kmod_info;
@@ -59,6 +60,9 @@ extern "C" uint32_t cs_text_fixup_parsed;
 extern "C" uint32_t cs_text_fixup_applied;
 extern "C" volatile uint32_t native_legacy_formats[10];
 extern "C" volatile uint32_t native_legacy_swapstat[16];
+extern "C" volatile uint64_t (*native_legacy_ring)[2];
+extern "C" volatile uint32_t native_legacy_ring_cap;
+extern "C" volatile uint32_t native_legacy_ring_count;
 extern "C" volatile uint32_t native_legacy_direct[14];
 extern "C" void native_legacy_direct_snapshot(void);
 extern "C" void sm8845_usbcon_register_fb_status(void (*fn)(void));
@@ -847,6 +851,40 @@ extern "C" void opd2515_fb_perf_on_latch(uint64_t latchUs, uint32_t fenceWaitUs,
     gFbPerf.lastLatchUs = latchUs;
 }
 
+// Page through the existing swap ring after a workload. No extra writes or
+// formatting in the display path. Leave headroom for live producer wraparound.
+__attribute__((noinline))
+static void fbEvents(const char *args) {
+    const uint32_t cap = native_legacy_ring_cap;
+    const auto ring = native_legacy_ring;
+    const uint32_t end = __atomic_load_n(&native_legacy_ring_count, __ATOMIC_ACQUIRE);
+    if (!*args) {
+        sm8845_usbcon_printf("\r\n[fb-events] next=%u cap=%u\r\n", end, cap);
+        return;
+    }
+    uint32_t page[2] = {};
+    if (parseUintArgs(args, page, 2) != 2 || !ring || cap < 1024u ||
+        !page[1] || page[1] > 512u || end - page[0] > cap - 256u || end - page[0] < page[1]) {
+        sm8845_usbcon_printf("\r\n[fb-events] ERROR invalid or expired page next=%u\r\n", end);
+        return;
+    }
+    uint32_t missing = 0;
+    for (uint32_t i = 0; i < page[1]; ++i) {
+        const uint32_t seq = page[0] + i;
+        const uint64_t us = ring[seq % cap][0], w = ring[seq % cap][1];
+        const int back = opd2515_disp::swapValidationDistance(ring, cap, seq, 64u);
+        if (back < 0) ++missing;
+        sm8845_usbcon_printf("\r\n[F] %u %llu %u %d %u %u\r\n", seq, (unsigned long long)us,
+                             (unsigned)(w >> 56), back, (unsigned)((w >> 40) & 255u),
+                             (unsigned)((w >> 24) & 255u));
+    }
+    if (__atomic_load_n(&native_legacy_ring_count, __ATOMIC_ACQUIRE) - page[0] > cap - 64u) {
+        sm8845_usbcon_printf("\r\n[fb-events] ERROR overwritten\r\n");
+        return;
+    }
+    sm8845_usbcon_printf("\r\n[fb-events] END count=%u unmatched=%u\r\n", page[1], missing);
+}
+
 static int opd2515FbUsbconCmd(const char *line) {
     if (strncmp(line, "fb ", 3) != 0) return 0;
     const char *arg = line + 3;
@@ -857,6 +895,7 @@ static int opd2515FbUsbconCmd(const char *line) {
             "\r\n[fb] commands:\r\n"
             "  fb               - print framebuffer, copy latency, GPU fence & anti-blank status\r\n"
             "  fb stats         - print detailed swapstat & format counters\r\n"
+            "  fb events [first count] - swap cursor or up to 512 events: seq us stage validation_back depth outstanding\r\n"
             "  fb direct <0|1>  - toggle DPU 13.0 zero-copy direct flips vs CPU copy (default 1)\r\n"
             "  fb fence <0|1>   - toggle GPU fence wait before CPU GOP copy (default 1)\r\n"
             "  fb noblank <0|1> - toggle suppressing macOS idle blank-to-black swaps (default 1)\r\n"
@@ -865,6 +904,10 @@ static int opd2515FbUsbconCmd(const char *line) {
             "  fb hash [x y w h]          - fast <2ms 64-bit visual fingerprint & luma of full screen or ROI\r\n"
             "  fb snap [scale] [x y w h]  - safe zero-dep RGB565+RLE16 snapshot over serial (default scale=4)\r\n"
             "  fb perf [reset|dump|stop]  - zero-overhead O(1) 120Hz frame histogram + distinct_fps + jank\r\n");
+        return 1;
+    }
+    if (!strncmp(arg, "events", 6) && (!arg[6] || arg[6] == ' ')) {
+        fbEvents(arg + 6);
         return 1;
     }
     if (strcmp(arg, "status") == 0) {

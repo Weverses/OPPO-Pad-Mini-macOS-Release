@@ -93,6 +93,7 @@ void     opd2515_agx_cpulock(int on);
 void     opd2515_agx_set_rt_nc(uint32_t on);
 uint32_t opd2515_agx_get_rt_nc(void);
 void     opd2515_agx_surfsync(int on);
+void     opd2515_agx_vmview(int mode);
 int      gpuAgxMapAttr(uint32_t id, uint64_t va, const uint64_t *pa, uint32_t pages, bool read_only, uint64_t pteAttr);
 
 // Weak hidden empty defaults overridden by SHA-pinned Opd2515GpuFirmware.o when inputs/gpu-firmware/ is present.
@@ -1872,6 +1873,21 @@ static volatile uint32_t gNpuPairMhz = opd2515_power::kNpuGpuMhz;   // s6 tune g
 static volatile uint64_t gProgramWorkAbs = 0ULL;   // the last submission of a program, not of the compositor
 static volatile uint32_t gNpuPairTicks = 0u;   // ticks in which the rule decided the clock
 
+static uint32_t gMotionOn = 0u;
+static uint64_t gMotionJobNs = 0ULL;
+static uint32_t gMotionTicks = 0u;   // requests that raised the floor, before caps
+
+static uint32_t gpuMotionMhz(uint64_t nowNs, int32_t coolDeci, uint8_t pressure) {
+    if (!__atomic_load_n(&gMotionOn, __ATOMIC_ACQUIRE)) return 0u;
+    const uint64_t touch = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
+    const uint64_t hid = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+    uint64_t inputNs = 0;
+    absolutetime_to_nanoseconds(touch > hid ? touch : hid, &inputNs);
+    return opd2515_power::motionFloorMhz(nowNs, inputNs, __atomic_load_n(&gMotionJobNs, __ATOMIC_ACQUIRE),
+        opd2515_thermal_get_gpu_deci(), coolDeci, pressure | opd2515_thermal_get_pressure(),
+        opd2515_power_gpu_ready() && !gParkWant, opd2515_power_saver_on(), opd2515_buttons_is_screen_off());
+}
+
 // The smallest clock now: the owner's, or the higher one while a program alternates between the NPU and the GPU. The rule needs a
 // temperature below the point where the heat limit lets go, it must not wait for the sixth tick that looks at the heat.
 static uint32_t gpuLeastMhz(int32_t coolDeci) {
@@ -2121,6 +2137,11 @@ void gpuDcvsTick() {
             least = ramp;
             __atomic_fetch_add(&gRampTicks, 1u, __ATOMIC_RELAXED);
         }
+    }
+    const uint32_t motion = gpuMotionMhz(nowNs, coolDeci, press);
+    if (motion > least) {
+        least = motion;
+        __atomic_fetch_add(&gMotionTicks, 1u, __ATOMIC_RELAXED);
     }
     gGpuPairTime.sample(nowNs, pair.gpuMhz ? pair.untilNs : 0);
     if (pair.gpuMhz) __atomic_fetch_add(&gPairTicks, 1u, __ATOMIC_RELAXED);
@@ -4807,6 +4828,9 @@ void runGpuProbe(void *arg, wait_result_t) {
                         sm8845_usbcon_printf("\r\n[gpu] pair launch unavailable: timer allocation failed\r\n");
                     }
                     gJobs = static_cast<opd2515_gpu_jobs::Journal *>(IOMallocZero(sizeof(opd2515_gpu_jobs::Journal)));   // without it: as before
+                    uint32_t motion = 0u;
+                    if (PE_parse_boot_argn("agx-motion", &motion, sizeof(motion)) && motion == 1u)
+                        __atomic_store_n(&gMotionOn, 1u, __ATOMIC_RELEASE);
                     uint32_t restart = 0u;
                     if (PE_parse_boot_argn("opd-gpu-restart", &restart, sizeof(restart)) && restart == 1u) gHangMs = kHangMs;
                     gLastFence = gFenceView ? gFenceView[kFenceOff / 4u] : 32u;
@@ -5445,6 +5469,8 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
         lat->flags |= __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE) << 16;
     }
     ringKick(lat);
+    if (opd2515_power::motionJob(program, words) && __atomic_load_n(&gMotionOn, __ATOMIC_RELAXED))
+        __atomic_store_n(&gMotionJobNs, opdLatNs(), __ATOMIC_RELEASE);
     if (lat) {
         lat->ack_ao = opd2515_gpu_agx_ticks();
         lat->fence = f;
@@ -6039,6 +6065,18 @@ static int opd2515GpuUsbconCmd(const char *line) {
         sm8845_usbcon_printf("\r\n[agx] rtnc=%u\r\n", opd2515_agx_get_rt_nc());
         return 1;
     }
+    if (strcmp(arg, "motion on") == 0 || strcmp(arg, "motion off") == 0 ||
+        strcmp(arg, "motion") == 0 || strcmp(arg, "motion status") == 0) {
+        if (strcmp(arg, "motion on") == 0) __atomic_store_n(&gMotionOn, 1u, __ATOMIC_RELEASE);
+        if (strcmp(arg, "motion off") == 0) __atomic_store_n(&gMotionOn, 0u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[gpu] motion=%u motion_ticks=%u\r\n",
+            __atomic_load_n(&gMotionOn, __ATOMIC_ACQUIRE), __atomic_load_n(&gMotionTicks, __ATOMIC_RELAXED));
+        return 1;
+    }
+    if (strcmp(arg, "vmview") == 0 || strcmp(arg, "vmview status") == 0) { opd2515_agx_vmview(-1); return 1; }
+    if (strcmp(arg, "vmview on") == 0)  { opd2515_agx_vmview(1); return 1; }
+    if (strcmp(arg, "vmview medium") == 0) { opd2515_agx_vmview(2); return 1; }
+    if (strcmp(arg, "vmview off") == 0) { opd2515_agx_vmview(0); return 1; }
     if (strcmp(arg, "surfsync") == 0 || strcmp(arg, "surfsync status") == 0) { opd2515_agx_surfsync(-1); return 1; }
     if (strcmp(arg, "surfsync on") == 0)  { opd2515_agx_surfsync(1);  return 1; }
     if (strcmp(arg, "surfsync off") == 0) { opd2515_agx_surfsync(0);  return 1; }
@@ -6226,7 +6264,7 @@ static int opd2515GpuUsbconCmd(const char *line) {
                              gJobs ? gJobs->missed : ~0u, gHangRefused);
         return 1;
     }
-    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq|pair <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90> | gpu hang [0|1|<ms>|test|replay 0|1]\r\n");
+    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq|pair|motion <on|off|status> | gpu vmview <off|on|medium|status> | gpu acd|actlr|llcc | gpu idle_util <50..90> | gpu hang [0|1|<ms>|test|replay 0|1]\r\n");
     return 1;
 }
 

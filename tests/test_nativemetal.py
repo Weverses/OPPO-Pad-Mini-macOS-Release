@@ -57,6 +57,47 @@ class NativeMetalTests(unittest.TestCase):
         cfg = nm.route(ENTRY + f'args = "{args}"\n')
         self.assertEqual(tomllib.loads(cfg)["entry"][0]["args"], args + " agx-nmone=0 agx-nmv2=/")
 
+    def test_packer_offers_desktop_defaults_only_for_its_pinned_bundle(self):
+        # Inspect the actual config published to the RAM payload, not the selector constants.
+        files = {nm.CONFIG: (ENTRY + 'args = "gpuprobe=1"\n').encode(), nm.GPU: b"", nm.TRUST: b""}
+
+        def copy(cmd, **kwargs):
+            src, dst = cmd[-2:]
+            if str(src).startswith("::"):
+                Path(dst).write_bytes(files[str(src).removeprefix("::/EFI/UniXNU/")])
+            else:
+                files[dst.removeprefix("::/EFI/UniXNU/")] = Path(src).read_bytes()
+
+        with mock.patch.object(nm.subprocess, "run", side_effect=copy), \
+                mock.patch.object(nm.subprocess, "check_output", side_effect=lambda cmd: files[cmd[-2].removeprefix("::/EFI/UniXNU/")]), \
+                mock.patch.object(nm, "build_bundle"), mock.patch.object(nm, "_codesign_cdhash", return_value=HASH), \
+                mock.patch.object(nm, "put_beside"):
+            nm.inject(Path("payload"), checkout=Path("local"))
+            self.assertNotIn(b"agx-surfsync", files[nm.CONFIG])
+            self.assertNotIn(b"agx-motion", files[nm.CONFIG])
+            nm.inject(Path("payload"))
+            self.assertIn(b"agx-surfsync=1", files[nm.CONFIG])
+            self.assertIn(b"agx-motion=1", files[nm.CONFIG])
+
+    def test_pinned_ram_desktop_defaults_preserve_individual_overrides(self):
+        for key, other in (("agx-motion", "agx-surfsync"), ("agx-surfsync", "agx-motion")):
+            for value in (0, 1):
+                cfg = ENTRY + f'args = "gpuprobe=1 {key}={value}"\n'
+                routed = nm.route(cfg, pinned_driver=True)
+                words = tomllib.loads(routed)["entry"][0]["args"].split()
+                self.assertEqual([w for w in words if w.startswith(key + "=")], [f"{key}={value}"])
+                self.assertEqual(words.count(other + "=1"), 1)
+                self.assertEqual(nm.route(routed, pinned_driver=True), routed)
+                self.assertNotIn(other, nm.route(cfg, pinned_driver=False))
+
+    def test_pinned_ram_budget_includes_desktop_defaults(self):
+        room = 1019 - len(" agx-nmone=0 agx-nmv2=/ agx-surfsync=1 agx-motion=1")
+        cfg = ENTRY + 'args = "' + "x" * room + '"'
+        args = tomllib.loads(nm.route(cfg, pinned_driver=True))["entry"][0]["args"]
+        self.assertEqual(len(args.encode()), 1019)
+        with self.assertRaisesRegex(ValueError, "too long"):
+            nm.route(cfg.replace("xx", "xé", 1), pinned_driver=True)
+
     def test_ram_only(self):
         with self.assertRaises(ValueError):
             nm.route(TEMPLATE)
