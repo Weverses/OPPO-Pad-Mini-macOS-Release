@@ -32,7 +32,10 @@ case "$*" in
     *BOOTENTRIES*) echo UniXNU.efi ;;
     *"ls -l /dev/block/by-name/unixnu "*) echo unixnu ;;
     *"blockdev --getsize64 /dev/block/by-name/unixnu "*) echo "$P16_BYTES" ;;
-    *"dd if=/dev/block/by-name/unixnu bs=8 count=1"*) echo SHNGROOT ;;
+    *"dd if=/dev/block/by-name/unixnu bs=8 count=1"*)
+        head -c 8 root | tr -cd 'A-Za-z0-9'; exit "$ROOT_RC" ;;
+    *"dd if=/dev/block/by-name/unixnu bs=4096 count=1"*)
+        cat root; exit "$ROOT_RC" ;;
     *"dd if=/dev/block/by-name/unixnu bs=4096 skip=5242880 count=1"*)
         case "$*" in
             *"head -c 8"*) head -c 8 header | tr -cd 'A-Za-z0-9' ;;
@@ -53,6 +56,7 @@ class DataProbeTests(unittest.TestCase):
             (self.root / name).mkdir()
         shutil.copyfile(SCRIPT, self.root / "scripts/check_prereqs.sh")
         shutil.copyfile(SCRIPT.with_name("patch_bootimg_args.py"), self.root / "scripts/patch_bootimg_args.py")
+        shutil.copyfile(SCRIPT.with_name("fastboot_guard.py"), self.root / "scripts/fastboot_guard.py")
         (self.root / "releases/SHA256SUMS.txt").touch()
         # Restrict PATH so no real Android tools can run, even on a developer machine.
         tools = self.root / "bin"
@@ -64,16 +68,31 @@ class DataProbeTests(unittest.TestCase):
             tool.write_text(ADB if name == "adb" else "#!/bin/sh\nexit 0\n")
             tool.chmod(0o755)
 
-    def fastboot_probe(self, script, product, *, devices="printf 'fixture\\tfastboot\\n'", unlocked="exit 1"):
+    def fastboot_probe(
+        self,
+        script,
+        product,
+        *,
+        devices="printf 'fixture\\tfastboot\\n'",
+        current_slot="echo \"getvar:current-slot FAILED (remote: 'GetVar Variable Not found')\" >&2; exit 1",
+        unlocked="echo \"getvar:unlocked FAILED (remote: 'GetVar Variable Not found')\" >&2; exit 1",
+        is_userspace="echo \"getvar:is-userspace FAILED (remote: 'GetVar Variable Not found')\" >&2; exit 1",
+        boot_cmd="exit 0",
+        extra_args=None,
+        extra_env=None,
+    ):
         tools = self.root / "bin"
-        for name in ("wc", "sleep"):
+        for name in ("wc", "sleep", "rm"):
             if not (tools / name).exists():
                 (tools / name).symlink_to(shutil.which(name))
         (tools / "adb").write_text("#!/bin/sh\nexit 0\n")
         (tools / "fastboot").write_text(
             '#!/bin/sh\necho "$*" >> calls\ncase "$*" in\n'
             f'  devices) {devices} ;;\n  "getvar product") {product} ;;\n'
-            f'  "getvar unlocked") {unlocked} ;;\n  *) exit 99 ;;\nesac\n'
+            f'  "getvar current-slot") {current_slot} ;;\n'
+            f'  "getvar unlocked") {unlocked} ;;\n'
+            f'  "getvar is-userspace") {is_userspace} ;;\n'
+            f'  boot\\ *) {boot_cmd} ;;\n  *) exit 99 ;;\nesac\n'
         )
         calls = self.root / "calls"
         calls.write_text("")
@@ -81,12 +100,21 @@ class DataProbeTests(unittest.TestCase):
         if script == "boot_macos.sh":
             shutil.copyfile(SCRIPT.with_name(script), self.root / "scripts" / script)
             (self.root / "fixture.img").write_bytes(b"fixture")
-            args = ["--image", "fixture.img", "--dry-run"]
+            args = ["--image", "fixture.img", "--dry-run"] if extra_args is None else list(extra_args)
+        env = {"PATH": str(tools)}
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run(
             [shutil.which("bash"), "scripts/" + script, *args], cwd=self.root,
-            env={"PATH": str(tools)}, text=True, encoding="utf-8", capture_output=True, timeout=12,
+            env=env, text=True, encoding="utf-8", capture_output=True, timeout=15,
         )
-        self.assertLessEqual(set(calls.read_text().splitlines()), {"devices", "getvar product", "getvar unlocked"})
+        allowed = {"devices", "getvar product", "getvar current-slot", "getvar unlocked", "getvar is-userspace"}
+        if extra_args is not None:
+            for ln in calls.read_text().splitlines():
+                if not ln.startswith("boot "):
+                    self.assertIn(ln, allowed)
+        else:
+            self.assertLessEqual(set(calls.read_text().splitlines()), allowed)
         return result
 
     def test_fastboot_requires_successful_readiness_probes(self):
@@ -112,13 +140,114 @@ class DataProbeTests(unittest.TestCase):
         self.assertIn("timed out", result.stderr)
 
     def test_fastboot_unlock_timeout_or_failed_value_is_not_a_pass(self):
-        for reply in ("exit 124", "echo 'unlocked: yes'; exit 1", "echo 'unlocked: no'; exit 1"):
+        for reply in (
+            "exit 124",
+            "echo 'unlocked: yes'; exit 1",
+            "echo 'unlocked: no'; exit 1",
+            "echo 'ERROR: usb_read failed with status e00002ed' >&2; exit 1",
+            "exit 1",
+        ):
             with self.subTest(reply=reply):
                 result = self.fastboot_probe("check_prereqs.sh", "echo 'product: canoe'", unlocked=reply)
                 self.assertNotIn("前置条件已满足", result.stdout)
                 self.assertNotEqual(result.returncode, 0)
 
-    def test_fastboot_custom_interface_and_optional_unlocked(self):
+    def test_check_prereqs_without_python3_does_not_crash_unbound_variable(self):
+        # Under `set -u`, missing python3 must report clean [FAIL] summary instead of unbound variable crash.
+        no_py = self.root / "no_py_bin"
+        no_py.mkdir()
+        for name in ("awk", "basename", "cat", "dirname", "grep", "head", "tr", "zstd", "shasum", "fastboot", "adb"):
+            src = self.root / "bin" / name
+            if src.exists():
+                shutil.copy2(src, no_py / name, follow_symlinks=False)
+        (no_py / "fastboot").write_text("#!/bin/sh\nexit 0\n")
+        (no_py / "fastboot").chmod(0o755)
+        (no_py / "adb").write_text("#!/bin/sh\nexit 0\n")
+        (no_py / "adb").chmod(0o755)
+        result = subprocess.run(
+            [shutil.which("bash"), "scripts/check_prereqs.sh"],
+            cwd=self.root,
+            env={"PATH": str(no_py)},
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("unbound variable", result.stderr)
+        self.assertIn("缺少必需工具 python3", result.stdout)
+        self.assertNotIn("Fastboot 探测失败", result.stdout)
+        self.assertIn("体检结果汇总", result.stdout)
+
+        # boot_macos.sh without python3 must exit 1 with a clean error message instead of rc=127.
+        shutil.copyfile(SCRIPT.with_name("boot_macos.sh"), self.root / "scripts/boot_macos.sh")
+        (self.root / "fixture.img").write_bytes(b"fixture")
+        for name in ("wc",):
+            if not (no_py / name).exists():
+                (no_py / name).symlink_to(shutil.which(name))
+        boot_res = subprocess.run(
+            [shutil.which("bash"), "scripts/boot_macos.sh", "--image", "fixture.img", "--dry-run"],
+            cwd=self.root,
+            env={"PATH": str(no_py)},
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(boot_res.returncode, 1)
+        self.assertIn("python3 not found", boot_res.stderr)
+
+    def test_fastboot_rejects_abl_canoe_false_positive_and_fastbootd(self):
+        # Exact Issue #118 signature: abl-original-signed.img returns product=canoe + current-slot + unlocked.
+        for script in ("check_prereqs.sh", "boot_macos.sh"):
+            with self.subTest(script=script, mode="abl_issue_118"):
+                result = self.fastboot_probe(
+                    script,
+                    "echo 'product: canoe' >&2",
+                    current_slot="echo 'current-slot: b' >&2",
+                    unlocked="echo 'unlocked: yes' >&2",
+                    is_userspace="echo 'is-userspace: no' >&2",
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("前置条件已满足", result.stdout)
+                self.assertNotIn("Dry-run OK", result.stdout)
+                combined = result.stdout + result.stderr
+                self.assertIn("current-slot=b", combined)
+                self.assertIn("ABL", combined)
+            with self.subTest(script=script, mode="fastbootd"):
+                result = self.fastboot_probe(
+                    script,
+                    "echo 'product: canoe' >&2",
+                    is_userspace="echo 'is-userspace: yes' >&2",
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("fastbootd", result.stdout + result.stderr)
+
+    def test_boot_macos_detects_device_stuck_in_fastboot_after_boot_okay(self):
+        # Real GBL disconnects USB immediately after `fastboot boot`; staying enumerated is an error.
+        stuck = self.fastboot_probe(
+            "boot_macos.sh",
+            "echo 'product: canoe' >&2",
+            extra_args=["--image", "fixture.img"],
+            extra_env={"OPD_POST_BOOT_CHECK_SEC": "0.1"},
+        )
+        self.assertNotEqual(stuck.returncode, 0)
+        self.assertIn("STILL enumerated in Fastboot", stuck.stderr)
+
+        # Simulate real GBL disconnecting after `fastboot boot` by deleting marker file on `boot`.
+        marker = self.root / "fb_online"
+        marker.write_text("1")
+        clean = self.fastboot_probe(
+            "boot_macos.sh",
+            "echo 'product: canoe' >&2",
+            devices=f"if [ -f '{marker}' ]; then printf 'fixture\\tfastboot\\n'; fi",
+            boot_cmd=f"rm -f '{marker}'; exit 0",
+            extra_args=["--image", "fixture.img"],
+            extra_env={"OPD_POST_BOOT_CHECK_SEC": "0.1"},
+        )
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+
+    def test_fastboot_custom_interface_and_absent_abl_vars_pass(self):
         for script, ready in (("check_prereqs.sh", "前置条件已满足"), ("boot_macos.sh", "Dry-run OK")):
             result = self.fastboot_probe(
                 script, "printf '(bootloader) product: canoe\\r\\nFinished.\\n' >&2",
@@ -130,11 +259,117 @@ class DataProbeTests(unittest.TestCase):
         self.assertNotEqual(locked.returncode, 0)
         self.assertNotIn("前置条件已满足", locked.stdout)
 
-    def run_check(self, header, *, status=0, p16=328, args=()):
+    def test_android_dual_slot_poison_pill_audit(self):
+        gbl_sha = "0210487cbc59bdcdb03bb2ee61d9d80fffad8f2ccf35bc7d28d7d9569ad59802"
+        other_sha = "9" * 64
+        vb_a = "a" * 64
+        vb_b = "b" * 64
+        adb_slot = ADB.replace(
+            "*ro.boot.flash.locked) echo 0 ;;",
+            '*ro.boot.flash.locked) echo 0 ;;\n'
+            '    *ro.boot.slot_suffix) echo "$MOCK_SLOT" ;;\n'
+            '    *"for p in abl_a abl_b vbmeta_a vbmeta_b"*) printf "%b" "$MOCK_SLOT_TABLE" ;;',
+        )
+        (self.root / "bin/adb").write_text(adb_slot)
+        (self.root / "bin/adb").chmod(0o755)
+        (self.root / "root").write_bytes(self.root_header())
+        (self.root / "header").write_bytes(bytes(4096))
+
+        def run_slot(slot: str, table: str):
+            return subprocess.run(
+                [shutil.which("bash"), "scripts/check_prereqs.sh"],
+                cwd=self.root,
+                env=dict(
+                    PATH=str(self.root / "bin"),
+                    P16_BYTES=str(328 << 30),
+                    ADB_STATUS="0",
+                    ROOT_RC="0",
+                    MOCK_SLOT=slot,
+                    MOCK_SLOT_TABLE=table,
+                ),
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                timeout=15,
+            )
+
+        # 1. Poison pill (active _b has GBL, inactive _a has old ColorOS 17 abl + mismatched vbmeta)
+        #    Must warn both when SHNGDATA is unknown AND when SHNGDATA is already present.
+        for hdr in (bytes(4096), PRESENT):
+            (self.root / "header").write_bytes(hdr)
+            poison = run_slot(
+                "_b",
+                f"abl_a 1048576 {other_sha}\\nabl_b 1048576 {gbl_sha}\\nvbmeta_a 65536 {vb_a}\\nvbmeta_b 65536 {vb_b}\\n",
+            )
+            self.assertEqual(poison.returncode, 0, poison.stderr)
+            self.assertIn("单槽毒丸", poison.stdout)
+            self.assertIn("安全提醒", poison.stdout)
+
+        # 2. Dual-slot armed -> PASS
+        armed = run_slot(
+            "_a",
+            f"abl_a 1048576 {gbl_sha}\\nabl_b 1048576 {gbl_sha}\\nvbmeta_a 65536 {vb_a}\\nvbmeta_b 65536 {vb_b}\\n",
+        )
+        self.assertEqual(armed.returncode, 0, armed.stderr)
+        self.assertRegex(armed.stdout, r"\[PASS\].*双槽 GBL 保底已就绪")
+
+        # 3. Active slot does not have GBL ABL -> FAIL
+        bad_act = run_slot(
+            "_a",
+            f"abl_a 1048576 {other_sha}\\nabl_b 1048576 {gbl_sha}\\nvbmeta_a 65536 {vb_a}\\nvbmeta_b 65536 {vb_b}\\n",
+        )
+        self.assertEqual(bad_act.returncode, 1)
+        self.assertRegex(bad_act.stdout, r"\[FAIL\].*abl_a")
+
+        # 4. Execute the ACTUAL remote Android slot-hash command in `/bin/sh` with NO `awk` on PATH
+        #    (Android toybox /system/bin does not ship awk — verify POSIX `${h%% *}` works standalone).
+        android_bin = self.root / "android_no_awk"
+        android_bin.mkdir()
+        (android_bin / "blockdev").write_text(
+            "#!/bin/sh\ncase \"$2\" in *abl_*) echo 1048576 ;; *vbmeta_*) echo 65536 ;; *) echo 0 ;; esac\n"
+        )
+        (android_bin / "blockdev").chmod(0o755)
+        (android_bin / "sha256sum").write_text(
+            f"#!/bin/sh\ncase \"$1\" in\n"
+            f"  *abl_a) echo '{gbl_sha}  /dev/block/by-name/abl_a' ;;\n"
+            f"  *abl_b) echo '{other_sha}  /dev/block/by-name/abl_b' ;;\n"
+            f"  *vbmeta_a) echo '{vb_a}  /dev/block/by-name/vbmeta_a' ;;\n"
+            f"  *vbmeta_b) echo '{vb_b}  /dev/block/by-name/vbmeta_b' ;;\n"
+            f"esac\n"
+        )
+        (android_bin / "sha256sum").chmod(0o755)
+        (android_bin / "su").write_text('#!/bin/sh\n[ "$1" = "-c" ] && shift\nexec /bin/sh -c "$1"\n')
+        (android_bin / "su").chmod(0o755)
+        # Execute the ACTUAL remote `su -c '...'` command from check_prereqs.sh with NO `awk` on PATH!
+        adb_exec = ADB.replace(
+            "*ro.boot.flash.locked) echo 0 ;;",
+            '*ro.boot.flash.locked) echo 0 ;;\n'
+            '    *ro.boot.slot_suffix) echo _a ;;\n'
+            '    *"for p in abl_a abl_b vbmeta_a vbmeta_b"*)\n'
+            f'        PATH="{android_bin}" /bin/sh -c "$3" ;;',
+        )
+        (self.root / "bin/adb").write_text(adb_exec)
+        (self.root / "bin/adb").chmod(0o755)
+        no_awk_res = run_slot("_a", "")
+        self.assertEqual(no_awk_res.returncode, 0, no_awk_res.stderr)
+        self.assertIn("单槽毒丸", no_awk_res.stdout)
+        self.assertNotIn("未能完整读取", no_awk_res.stdout)
+
+    @staticmethod
+    def root_header(version=2, count=6, magic=b"SHNGROOT"):
+        # Opd2515RootWindows.cpp checks the envelope before parsing entries.
+        block = bytearray(4096)
+        struct.pack_into("<8sII", block, 0, magic, version, count)
+        block[4064:] = hashlib.sha256(block[:4064]).digest()
+        return bytes(block)
+
+    def run_check(self, header, *, status=0, p16=328, args=(), root=None, root_rc=0):
+        (self.root / "root").write_bytes(self.root_header() if root is None else root)
         (self.root / "header").write_bytes(header)
         return subprocess.run(
             [shutil.which("bash"), "scripts/check_prereqs.sh", *args], cwd=self.root,
-            env=dict(PATH=str(self.root / "bin"), P16_BYTES=str(p16 << 30), ADB_STATUS=str(status)),
+            env=dict(PATH=str(self.root / "bin"), P16_BYTES=str(p16 << 30),
+                     ADB_STATUS=str(status), ROOT_RC=str(root_rc)),
             text=True, encoding="utf-8", capture_output=True, timeout=15,
         )
 
@@ -271,6 +506,32 @@ class DataProbeTests(unittest.TestCase):
         with mock.patch.object(seed_tools, "MAX_DBR_INPUT", len(seed)):
             plain = seed_tools.materialize_seed(path, self.root)
         self.assertEqual(plain.read_bytes(), seed)
+
+    def test_root_probe_accepts_kernel_header_versions_only_as_header(self):
+        for version, count in ((1, 1), (2, 6), (2, 8)):
+            with self.subTest(version=version, count=count):
+                result = self.check(PRESENT, root=self.root_header(version, count))
+                self.assertEqual(result.returncode, 0)
+                self.assertRegex(result.stdout, rf"\[PASS\].*SHNGROOT v{version}.*未校验完整镜像")
+                self.assertNotIn("镜像校验正常", result.stdout)
+
+    def test_root_probe_rejects_failed_transfer_or_bad_header(self):
+        good = self.root_header()
+        for name, data, rc in (
+            ("only magic", good[:8], 0), ("short", good[:-1], 0), ("extra", good + b"x", 0),
+            ("failed", good, 1), ("timeout", good, 124), ("empty", b"", 0),
+            ("other", self.root_header(magic=b"PRIVATE!"), 0), ("version", self.root_header(3), 0),
+            ("empty list", self.root_header(count=0), 0), ("too many", self.root_header(count=9), 0),
+            ("damaged entry", good[:24] + b"x" + good[25:], 0),
+            ("damaged digest", good[:-1] + bytes([good[-1] ^ 1]), 0),
+        ):
+            with self.subTest(case=name):
+                result = self.check(PRESENT, root=data, root_rc=rc)
+                self.assertEqual(result.returncode, 1)
+                self.assertRegex(result.stdout, r"\[FAIL\].*SHNGROOT")
+                self.assertNotRegex(result.stdout, r"\[PASS\].*SHNGROOT")
+                self.assertNotIn("PRIVATE", result.stdout)
+                self.assertNotIn("boot_macos.sh", result.stdout.split("结论：")[-1])
 
     def test_read_errors_do_not_suggest_initialization(self):
         for header, status in ((b"", 1), (b"", 124), (PRESENT, 1), (b"", 0),

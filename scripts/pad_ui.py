@@ -1889,16 +1889,23 @@ class PadUI:
         self._ssh_check(cmd, timeout=15.0, desc=f"open {t}")
         return {"ok": True, "target": t, "mode": "app" if use_app else "open"}
 
-    def frontmost(self) -> dict[str, Any]:
-        """Return frontmost application name, bundle id, pid, and front window title (if permitted)."""
-        script = (
-            'FRONT=$(/usr/bin/lsappinfo front 2>/dev/null || true); '
-            'INFO=$(/usr/bin/lsappinfo info "$FRONT" 2>/dev/null | head -n 8 || true); '
-            'printf "%s\\n---WIN---\\n" "$INFO"; '
-            '/usr/bin/osascript -e \'tell application "System Events" to try\' '
-            '-e \'name of front window of (first application process whose frontmost is true)\' '
-            '-e \'on error\' -e \'""\' -e \'end try\' 2>/dev/null || true'
-        )
+    def frontmost(self, include_window: bool = True) -> dict[str, Any]:
+        """Return frontmost application name, bundle id, pid, and optionally front window title."""
+        if include_window:
+            script = (
+                'FRONT=$(/usr/bin/lsappinfo front 2>/dev/null || true); '
+                'INFO=$(/usr/bin/lsappinfo info "$FRONT" 2>/dev/null | head -n 8 || true); '
+                'printf "%s\\n---WIN---\\n" "$INFO"; '
+                '/usr/bin/osascript -e \'tell application "System Events" to try\' '
+                '-e \'name of front window of (first application process whose frontmost is true)\' '
+                '-e \'on error\' -e \'""\' -e \'end try\' 2>/dev/null || true'
+            )
+        else:
+            script = (
+                'FRONT=$(/usr/bin/lsappinfo front 2>/dev/null || true); '
+                'INFO=$(/usr/bin/lsappinfo info "$FRONT" 2>/dev/null | head -n 8 || true); '
+                'printf "%s\\n---WIN---\\n" "$INFO"'
+            )
         out = self._ssh_check(script, timeout=10.0, desc="frontmost")
         info_part, _, win_part = out.partition("---WIN---")
         app = None
@@ -1918,7 +1925,7 @@ class PadUI:
         if m_pid:
             pid = int(m_pid.group(1))
         window = win_part.strip() or None
-        if not app:
+        if not app and include_window:
             # Fallback to osascript app name if lsappinfo returned nothing.
             rc, oa, _ = self.ssh_exec(
                 '/usr/bin/osascript -e \'tell application "System Events" to name of first application process whose frontmost is true\' 2>/dev/null || true',
@@ -1932,6 +1939,64 @@ class PadUI:
             "pid": pid,
             "window": window,
         }
+
+    def measure_app_switch(
+        self,
+        app: str,
+        bundle_id: str | None = None,
+        timeout_s: float = 6.0,
+    ) -> dict[str, Any]:
+        """Measure true on-device `open -a` -> `lsappinfo` frontmost confirmation latency (ms).
+
+        Runs inside a single on-device `/usr/bin/perl` invocation (avoiding Python 3.9's
+        `fork_exec` EBADF hazard on macOS 27.3 and eliminating host SSH + `osascript`
+        harness overhead) and distinguishes confirmed timeouts (`timed_out=True`) from
+        SSH/command failures (raises `PadUIError`).
+        """
+        perl = (
+            "use Time::HiRes qw(time sleep);\n"
+            "my ($app, $bid, $dl_s) = @ARGV;\n"
+            "my $t0 = time();\n"
+            "my $rc = system('/usr/bin/open', '-a', $app);\n"
+            "my $t1 = time();\n"
+            "if ($rc != 0) {\n"
+            "  printf('{\"ok\":false,\"timed_out\":false,\"error\":\"open_failed(rc=%d)\",\"switch_ms\":null,\"open_ms\":%.1f,\"confirm_ms\":null,\"app\":\"\",\"bundle_id\":\"\"}\n', $rc >> 8, ($t1-$t0)*1000.0);\n"
+            "  exit 0;\n"
+            "}\n"
+            "my ($matched, $saw_front, $got_app, $got_bid) = (0, 0, '', '');\n"
+            "my $dl = $t0 + $dl_s;\n"
+            "while (time() < $dl) {\n"
+            "  my $front = `/usr/bin/lsappinfo front 2>/dev/null`; chomp($front);\n"
+            "  $front = '' if $front =~ /\\bNULL\\b/i;\n"
+            "  $saw_front = 1 if $front ne '';\n"
+            "  my $info = $front ne '' ? `/usr/bin/lsappinfo info \"$front\" 2>/dev/null` : '';\n"
+            "  $got_bid = ($info =~ /(?:\"CFBundleIdentifier\"|bundleID)\\s*=\\s*\"([^\"]*)\"/) ? $1 : '';\n"
+            "  $got_app = ($info =~ /\"LSDisplayName\"\\s*=\\s*\"([^\"]*)\"/ || $info =~ /^\\s*\"([^\"]+)\"\\s+ASN:/m) ? $1 : '';\n"
+            "  if (($bid ne '' && $got_bid ne '' && lc($got_bid) eq lc($bid)) || ($got_app ne '' && index(lc($got_app), lc($app)) >= 0)) {\n"
+            "    $matched = 1; last;\n"
+            "  }\n"
+            "  sleep(0.01);\n"
+            "}\n"
+            "my $t2 = time();\n"
+            "for ($got_app, $got_bid) { s/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/[\\r\\n]/ /g; }\n"
+            "if (!$matched && !$saw_front) {\n"
+            "  printf('{\"ok\":false,\"timed_out\":false,\"error\":\"lsappinfo_empty\",\"switch_ms\":null,\"open_ms\":%.1f,\"confirm_ms\":null,\"app\":\"\",\"bundle_id\":\"\"}\n', ($t1-$t0)*1000.0);\n"
+            "  exit 0;\n"
+            "}\n"
+            "printf('{\"ok\":%s,\"timed_out\":%s,\"switch_ms\":%.1f,\"open_ms\":%.1f,\"confirm_ms\":%.1f,\"app\":\"%s\",\"bundle_id\":\"%s\"}\n',\n"
+            "  $matched ? 'true' : 'false', $matched ? 'false' : 'true',\n"
+            "  ($t2-$t0)*1000.0, ($t1-$t0)*1000.0, ($t2-$t1)*1000.0, $got_app, $got_bid);\n"
+        )
+        cmd = (
+            f"/usr/bin/perl -e {shlex.quote(perl)} -- "
+            f"{shlex.quote(app)} {shlex.quote(bundle_id or '')} {timeout_s:.2f}"
+        )
+        out = self._ssh_check(cmd, timeout=timeout_s + 5.0, desc=f"measure_app_switch:{app}")
+        for line in reversed(out.splitlines()):
+            s = line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                return json.loads(s)
+        raise PadUIError(f"measure_app_switch:{app} returned unparseable output: {out.strip()[:120]}")
 
     def agent_snap(self) -> dict[str, Any]:
         """Run `opd-agent snap` (or lightweight inline fallback) for daemon PIDs & .ips count."""

@@ -204,11 +204,32 @@ class UfsDriverSimTests(unittest.TestCase):
         self.run_sim("booster")
         self.run_sim("plain", "opd-ufs-wb=0")
 
+    def test_every_transfer_raises_the_memory_bandwidth(self) -> None:
+        quiet = ("opd-ufs-coh=0", "opd-ufs-wb=0")   # start-up sends requests of its own for these, at any time
+        self.run_sim("boost", *quiet)
+        self.run_sim("boost", *quiet, "opd_ufs_coherent=1")
+
     def test_transfers_from_a_list_of_pages(self) -> None:
         for controller in ((), ("plain-controller",)):
             for scenario in ("pages", "errors_pages", "resets_pages"):
                 self.run_sim(scenario, *controller)
         self.run_sim("silent_pages", "opd_ufs_recover=0")
+
+
+class EspBlockDeviceTests(unittest.TestCase):
+    def test_disk_arbitration_does_not_mount_the_esp_by_itself(self) -> None:
+        # DiskArbitration reads autodiskmount from the IOMedia and its parents when the IOMedia appears, which happens when
+        # IOBlockStorageDriver matches the registered device; a value set after registerService() can come too late.
+        text = (PKG / "Opd2515UfsBlockStorage.cpp").read_text(encoding="utf-8")
+        start = re.search(r"^bool Opd2515EspBlockDevice::start\(IOService \*provider\)\n\{\n(.*?)^\}\n", text, re.S | re.M)
+        self.assertIsNotNone(start)
+        body = start.group(1)
+        prop = body.find('setProperty("autodiskmount", kOSBooleanFalse);')
+        self.assertGreaterEqual(prop, 0)
+        self.assertEqual(body.count("registerService()"), 1)
+        self.assertLess(prop, body.find("registerService()"))
+        # IOBlockStorageDriver makes the IOMedia with its own empty Content Hint, so one on the device never reaches it.
+        self.assertNotIn('"Content Hint"', body)
 
 
 if __name__ == "__main__":

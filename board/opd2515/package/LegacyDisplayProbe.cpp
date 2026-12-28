@@ -659,12 +659,16 @@ struct FbPerfState {
     uint64_t winStartUs;
     uint64_t lastLatchUs;
     uint64_t lastHash;
+    uint64_t activeWinUs;
     uint32_t hasLastHash;
     uint32_t flips;
     uint32_t distinct;
+    uint32_t activeFlips;
     uint32_t idleGaps;
     uint32_t jank12ms;
     uint32_t jank16ms;
+    uint32_t jank33ms;
+    uint32_t dtMaxUs;
     uint32_t pendingTimeouts;
     uint32_t fenceMaxUs;
     uint32_t latchMaxUs;
@@ -725,24 +729,38 @@ static void fbPerfDump() {
     const uint32_t scanOvl   = native_legacy_scan_return[2] - gFbPerf.baseScanOvl;
     const uint32_t lagLate   = fbReadLagLate() - gFbPerf.baseLagLate;
     const uint32_t dropCnt   = (native_legacy_swap_timeouts + native_legacy_swap_rejected_count) - gFbPerf.baseDrop + gFbPerf.pendingTimeouts;
-    const uint32_t p50Us     = opd2515_power::fbHistPercentileUs(gFbPerf.dtHist, opd2515_power::kFbDtBins, opd2515_power::kFbDtBucketUs, 50u);
-    const uint32_t p95Us     = opd2515_power::fbHistPercentileUs(gFbPerf.dtHist, opd2515_power::kFbDtBins, opd2515_power::kFbDtBucketUs, 95u);
-    const uint32_t p99Us     = opd2515_power::fbHistPercentileUs(gFbPerf.dtHist, opd2515_power::kFbDtBins, opd2515_power::kFbDtBucketUs, 99u);
+    const uint32_t p50Us     = opd2515_power::fbDtHistPercentileUs(gFbPerf.dtHist, 50u);
+    const uint32_t p95Us     = opd2515_power::fbDtHistPercentileUs(gFbPerf.dtHist, 95u);
+    const uint32_t p99Us     = opd2515_power::fbDtHistPercentileUs(gFbPerf.dtHist, 99u);
+    const uint32_t in2p50Us  = opd2515_power::fbHistPercentileUs(gFbPerf.in2pHist, opd2515_power::kFbIn2pBins, 1000u, 50u);
     const uint32_t in2p95Us  = opd2515_power::fbHistPercentileUs(gFbPerf.in2pHist, opd2515_power::kFbIn2pBins, 1000u, 95u);
     const uint32_t fps10     = opd2515_power::fbFpsTenths(gFbPerf.flips, winMs);
     const uint32_t dfps10    = opd2515_power::fbFpsTenths(gFbPerf.distinct, winMs);
+    const uint64_t actWinMs  = gFbPerf.activeWinUs / 1000ULL;
+    const uint32_t afps10    = opd2515_power::fbFpsTenths(gFbPerf.activeFlips, actWinMs);
+    const uint32_t dtMaxUs   = gFbPerf.dtMaxUs;
+    // Split into two <250B prints (sm8845_usbcon_printf stack line buffer is 384B)
+    // while keeping a single wire line so all `[fb] perf:` parsers stay 100% compatible.
     sm8845_usbcon_printf(
         "\r\n[fb] perf: active=%u win=%llums flips=%u distinct=%u distinct_fps=%u.%u intf=%u fps=%u.%u "
-        "frame_p50_ms=%u.%02u frame_p95_ms=%u.%02u fps_p99_ms=%u.%02u idle_gaps=%u jank12ms=%u jank16ms=%u "
-        "lag_late=%u fence_max_us=%u latch_max_us=%u in2photon_p95_ms=%u.%02u scan_ovl=%u drop=%u cb3_fsr=0x%x\r\n",
+        "active_fps=%u.%u active_ms=%llu frame_p50_ms=%u.%02u frame_p95_ms=%u.%02u fps_p99_ms=%u.%02u "
+        "dt_max_ms=%u.%02u idle_gaps=%u ",
         __atomic_load_n(&opd2515_fb_perf_active, __ATOMIC_RELAXED),
         (unsigned long long)winMs, gFbPerf.flips, gFbPerf.distinct, dfps10 / 10u, dfps10 % 10u,
         intfDelta, fps10 / 10u, fps10 % 10u,
+        afps10 / 10u, afps10 % 10u, (unsigned long long)actWinMs,
         p50Us / 1000u, (p50Us % 1000u) / 10u,
         p95Us / 1000u, (p95Us % 1000u) / 10u,
         p99Us / 1000u, (p99Us % 1000u) / 10u,
-        gFbPerf.idleGaps, gFbPerf.jank12ms, gFbPerf.jank16ms,
+        dtMaxUs / 1000u, (dtMaxUs % 1000u) / 10u,
+        gFbPerf.idleGaps);
+    sm8845_usbcon_printf(
+        "jank12ms=%u jank16ms=%u jank33ms=%u "
+        "lag_late=%u fence_max_us=%u latch_max_us=%u in2photon_p50_ms=%u.%02u in2photon_p95_ms=%u.%02u "
+        "scan_ovl=%u drop=%u cb3_fsr=0x%x\r\n",
+        gFbPerf.jank12ms, gFbPerf.jank16ms, gFbPerf.jank33ms,
         lagLate, gFbPerf.fenceMaxUs, gFbPerf.latchMaxUs,
+        in2p50Us / 1000u, (in2p50Us % 1000u) / 10u,
         in2p95Us / 1000u, (in2p95Us % 1000u) / 10u,
         scanOvl, dropCnt, dt.cb3Fsr);
 }
@@ -762,8 +780,8 @@ uint32_t opd2515_fb_perf_get_snapshot(uint16_t *outFpsX10,
                                ? ((now - gFbPerf.winStartUs) / 1000ULL)
                                : 0ULL;
     const uint32_t scanOvl  = native_legacy_scan_return[2] - gFbPerf.baseScanOvl;
-    const uint32_t p50Us    = opd2515_power::fbHistPercentileUs(gFbPerf.dtHist, opd2515_power::kFbDtBins, opd2515_power::kFbDtBucketUs, 50u);
-    const uint32_t p99Us    = opd2515_power::fbHistPercentileUs(gFbPerf.dtHist, opd2515_power::kFbDtBins, opd2515_power::kFbDtBucketUs, 99u);
+    const uint32_t p50Us    = opd2515_power::fbDtHistPercentileUs(gFbPerf.dtHist, 50u);
+    const uint32_t p99Us    = opd2515_power::fbDtHistPercentileUs(gFbPerf.dtHist, 99u);
     const uint32_t in2p95Us = opd2515_power::fbHistPercentileUs(gFbPerf.in2pHist, opd2515_power::kFbIn2pBins, 1000u, 95u);
     uint32_t fps10  = opd2515_power::fbFpsTenths(gFbPerf.flips, winMs);
     uint32_t dfps10 = opd2515_power::fbFpsTenths(gFbPerf.distinct, winMs);
@@ -802,9 +820,9 @@ extern "C" void opd2515_fb_perf_on_latch(uint64_t latchUs, uint32_t fenceWaitUs,
         gFbPerf.distinct++;
         gFbPerf.lastHash = contentHash;
         gFbPerf.hasLastHash = 1u;
-        // Record Input-to-Photon latency if a HID event was injected recently (< 64 ms)
+        // Record Input-to-Photon (touch-to-first-flip) latency if a HID event was injected recently (< 256 ms)
         uint64_t injUs = __atomic_load_n(&opd2515_last_hid_inject_us, __ATOMIC_ACQUIRE);
-        if (injUs != 0ULL && latchUs > injUs && (latchUs - injUs) < 64000ULL) {
+        if (injUs != 0ULL && latchUs > injUs && (latchUs - injUs) < opd2515_power::kFbIn2pMaxUs) {
             if (__atomic_compare_exchange_n(&opd2515_last_hid_inject_us, &injUs, 0ULL, false,
                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                 gFbPerf.in2pHist[opd2515_power::fbIn2pToBin(static_cast<uint32_t>(latchUs - injUs))]++;
@@ -817,9 +835,13 @@ extern "C" void opd2515_fb_perf_on_latch(uint64_t latchUs, uint32_t fenceWaitUs,
             gFbPerf.idleGaps++;
         } else {
             uint32_t dt32 = static_cast<uint32_t>(dt);
+            gFbPerf.activeFlips++;
+            gFbPerf.activeWinUs += dt32;
+            if (dt32 > gFbPerf.dtMaxUs) gFbPerf.dtMaxUs = dt32;
             gFbPerf.dtHist[opd2515_power::fbDtToBin(dt32)]++;
             if (dt32 > 12000u) gFbPerf.jank12ms++;
             if (dt32 > 16667u) gFbPerf.jank16ms++;
+            if (dt32 > 33333u) gFbPerf.jank33ms++;
         }
     }
     gFbPerf.lastLatchUs = latchUs;

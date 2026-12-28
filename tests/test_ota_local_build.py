@@ -328,6 +328,76 @@ class OtaDefconfigCacheTests(unittest.TestCase):
         self.assertEqual(locales, {"defconfig": "C", "kernel": "C", "payload": "C"})
 
 
+class BuilderImportTests(unittest.TestCase):
+    def init(self, ws: Path, source: Path, kind: str) -> dict:
+        with patch.object(olb, "ensure_workspace_root_policies", return_value=None), \
+             patch.object(olb, "discover_llvm_bin", return_value=None), \
+             patch.dict(os.environ, OPD_OTA_BUILDER_MOCK_CMD=""):
+            return olb.init_builder(workspace=ws, repo_dir=None, fw_dir=source / "fw",
+                                    esp_dir=source if kind == "esp" else None,
+                                    runtime_dir=source if kind == "runtime" else None,
+                                    ipsw_url="", kc_pin="", skip_clone=True, skip_kernelcache=True)
+
+    def fixtures(self, root: Path) -> tuple[Path, Path]:
+        ws, source = root / "builder", root / "source"
+        # Supply every input locally so init never needs the host firmware directory.
+        (source / "fw").mkdir(parents=True)
+        for name in ("gen80900_gmu.bin", "gen80900_sqe.fw", "gen80900_zap.mbn", "bdwlan.elf", "regdb.bin"):
+            (source / "fw" / name).write_bytes(b"fixture")
+        return ws, source
+
+    def test_interrupted_copy_is_retried_without_reusing_partial_input(self) -> None:
+        runtime = Path("work/UniXNU") / olb.RUNTIME_REL
+        for kind, src_rel, dst_rel in (
+            ("firmware", "fw/gen80900_gmu.bin", Path("inputs/gpu-firmware/gen80900_gmu.bin")),
+            ("runtime", "data-128g.dbr", runtime / "data-128g.dbr"),
+            ("esp", "EFI/UniXNU/Payloads/scratch-data.img", runtime / "data-306g.dbr"),
+        ):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
+                ws, source = self.fixtures(Path(td))
+                src, dst = source / src_rel, ws / dst_rel
+                src.parent.mkdir(parents=True, exist_ok=True)
+                src.write_bytes(b"complete fixture")
+                copy = olb.shutil.copy2
+
+                def interrupt(path, target):
+                    if path != src:
+                        return copy(path, target)
+                    Path(target).write_bytes(b"partial")
+                    raise OSError("interrupted copy")
+
+                with patch.object(olb.shutil, "copy2", side_effect=interrupt):
+                    with self.assertRaisesRegex(OSError, "interrupted copy"):
+                        self.init(ws, source, kind)
+                self.assertEqual(list(dst.parent.iterdir()), [])
+                key = "imported_firmware" if kind == "firmware" else "imported_runtime"
+                self.assertIn(dst.name, self.init(ws, source, kind)[key])
+                self.assertEqual(dst.read_bytes(), b"complete fixture")
+                src.write_bytes(b"different")
+                self.assertNotIn(dst.name, self.init(ws, source, kind)[key])
+                self.assertEqual(dst.read_bytes(), b"complete fixture")
+
+    def test_publication_does_not_replace_a_concurrent_import(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws, source = self.fixtures(Path(td))
+            src = source / "data-96g.dbr"
+            dst = ws / "work/UniXNU" / olb.RUNTIME_REL / src.name
+            src.write_bytes(b"this import")
+            copy = olb.shutil.copy2
+
+            def competing_copy(path, target):
+                result = copy(path, target)
+                if path == src:
+                    dst.write_bytes(b"other import")
+                return result
+
+            with patch.object(olb.shutil, "copy2", side_effect=competing_copy):
+                with self.assertRaises(FileExistsError):
+                    self.init(ws, source, "runtime")
+            self.assertEqual(list(dst.parent.iterdir()), [dst])
+            self.assertEqual(dst.read_bytes(), b"other import")
+
+
 class RuntimeDataSeedTests(unittest.TestCase):
     def init(self, ws: Path, source: Path | None) -> dict:
         # Keep init from copying any firmware from the host's default directory.
@@ -492,6 +562,157 @@ class KernelcacheSelectionTests(unittest.TestCase):
             with self.subTest(pin_mode=pin_mode):
                 self.fetch(include_target=True, pin_mode=pin_mode,
                            target_entry="Firmware/kernelcache.release.mac17j")
+
+
+class SafeExtractTarballTests(unittest.TestCase):
+    def _make_tar(self, path: Path, files: dict[str, bytes]) -> None:
+        with tarfile.open(path, "w:gz") as tf:
+            for name, data in files.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+
+    def test_github_archive_wrapper_clean_extracts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tar = root / "gh-main.tar.gz"
+            prefix = "OPPO-Pad-Mini-macOS-Release-14d30f5a2b3c4d5e6f708192a3b4c5d6e7f80910"
+            self._make_tar(tar, {
+                f"{prefix}/LICENSE": b"BSD\n",
+                f"{prefix}/board/opd2515/board.toml": b"[board]\nname = \"opd2515\"\n",
+                f"{prefix}/scripts/setup_build.sh": b"#!/usr/bin/env bash\n",
+            })
+            dest = root / "out"
+            olb.safe_extract_tarball(tar, dest)
+            self.assertTrue((dest / prefix / "board/opd2515/board.toml").is_file())
+
+    def test_github_archive_wrapper_rejects_nested_forbidden_dirs(self) -> None:
+        for forbidden in ("inputs/gpu-firmware/gen80900_sqe.fw", "work/UniXNU/x", "out/boot.img", "capture/dump.bin", ".git/HEAD"):
+            with self.subTest(forbidden=forbidden), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tar = root / "bad-gh.tar.gz"
+                prefix = "OPPO-Pad-Mini-macOS-Release-14d30f5a"
+                self._make_tar(tar, {
+                    f"{prefix}/LICENSE": b"BSD\n",
+                    f"{prefix}/{forbidden}": b"nope",
+                })
+                with self.assertRaisesRegex(ValueError, "Forbidden directory"):
+                    olb.safe_extract_tarball(tar, root / "out")
+
+    def test_top_level_dotfile_decoy_cannot_bypass_nested_forbidden_dirs(self) -> None:
+        for forbidden in (".git/HEAD", "capture/dump.bin", "inputs/gpu-firmware/gen80900_sqe.fw"):
+            with self.subTest(forbidden=forbidden), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tar = root / "decoy-gh.tar.gz"
+                prefix = "OPPO-Pad-Mini-macOS-Release-14d30f5a"
+                self._make_tar(tar, {
+                    ".decoy": b"x",
+                    f"{prefix}/LICENSE": b"BSD\n",
+                    f"{prefix}/board/opd2515/board.toml": b"[board]\n",
+                    f"{prefix}/{forbidden}": b"nope",
+                })
+                with self.assertRaisesRegex(ValueError, "Forbidden directory"):
+                    olb.safe_extract_tarball(tar, root / "out")
+
+    def test_hardlink_decoy_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tar = root / "hardlink-decoy.tar.gz"
+            prefix = "OPPO-Pad-Mini-macOS-Release-14d30f5a"
+            with tarfile.open(tar, "w:gz") as tf:
+                lic = tarfile.TarInfo(f"{prefix}/LICENSE")
+                lic.size = 4
+                tf.addfile(lic, io.BytesIO(b"BSD\n"))
+                lnk = tarfile.TarInfo("decoy")
+                lnk.type = tarfile.LNKTYPE
+                lnk.linkname = f"{prefix}/LICENSE"
+                tf.addfile(lnk)
+                bad = tarfile.TarInfo(f"{prefix}/.git/HEAD")
+                bad.size = 4
+                tf.addfile(bad, io.BytesIO(b"ref\n"))
+            with self.assertRaisesRegex(ValueError, "Unsupported tar entry type"):
+                olb.safe_extract_tarball(tar, root / "out")
+
+    def test_symlink_chain_and_forbidden_bypass_are_rejected(self) -> None:
+        cases = (
+            ("chain-escape", [("wrapper/s1", ".."), ("wrapper/s1/s2", "..")]),
+            ("forbidden-bypass", [("wrapper/sub", "."), ("wrapper/sub/inputs/evil", None)]),
+        )
+        for label, entries in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tar = root / f"{label}.tar.gz"
+                with tarfile.open(tar, "w:gz") as tf:
+                    for name, linktarget in entries:
+                        ti = tarfile.TarInfo(name)
+                        if linktarget is not None:
+                            ti.type = tarfile.SYMTYPE
+                            ti.linkname = linktarget
+                            tf.addfile(ti)
+                        else:
+                            ti.size = 4
+                            tf.addfile(ti, io.BytesIO(b"evil"))
+                with self.assertRaisesRegex(ValueError, "Unsupported tar entry type"):
+                    olb.safe_extract_tarball(tar, root / "out")
+
+    def test_case_variant_forbidden_dirs_and_raw_dotdot_or_backslash_are_rejected(self) -> None:
+        for forbidden in (".GIT/HEAD", ".Git/config", "Inputs/gpu-firmware/gen80900_sqe.fw", "Capture/dump.bin"):
+            with self.subTest(forbidden=forbidden), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tar = root / "case-bad.tar.gz"
+                prefix = "OPPO-Pad-Mini-macOS-Release-14d30f5a"
+                self._make_tar(tar, {
+                    f"{prefix}/LICENSE": b"BSD\n",
+                    f"{prefix}/{forbidden}": b"nope",
+                })
+                with self.assertRaisesRegex(ValueError, "Forbidden directory"):
+                    olb.safe_extract_tarball(tar, root / "out")
+
+        for traversal in ("wrapper/foo/../bar", "wrapper\\evil.txt"):
+            with self.subTest(traversal=traversal), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tar = root / "raw-bad.tar.gz"
+                self._make_tar(tar, {traversal: b"nope"})
+                with self.assertRaisesRegex(ValueError, "Tar-slip path traversal"):
+                    olb.safe_extract_tarball(tar, root / "out")
+
+        for variant_prefix, forbidden in (
+            ("repo-14d30f5a", ".git/config"),
+            ("REPO-14D30F5A", "inputs/gpu-firmware/gen80900_sqe.fw"),
+            ("repo-14d30f5a", "capture/dump.bin"),
+        ):
+            with self.subTest(variant_prefix=variant_prefix, forbidden=forbidden), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tar = root / "case-wrapper-bad.tar.gz"
+                self._make_tar(tar, {
+                    "Repo-14d30f5a/LICENSE": b"BSD\n",
+                    "Repo-14d30f5a/board/opd2515/board.toml": b"[board]\n",
+                    f"{variant_prefix}/{forbidden}": b"nope",
+                })
+                with self.assertRaisesRegex(ValueError, "Forbidden directory"):
+                    olb.safe_extract_tarball(tar, root / "out")
+
+    def test_ota_gpu_tar_env_handles_empty_builder_root_and_custom_unixnu(self) -> None:
+        import prepare_runtime_inputs as pri
+
+        with tempfile.TemporaryDirectory() as td:
+            custom_ws = Path(td) / "custom-builder"
+            unixnu_dir = custom_ws / "work" / "UniXNU"
+            unixnu_dir.mkdir(parents=True)
+            for raw_path in ("", ".:./bin::/usr/bin", "/usr/bin:/bin"):
+                with self.subTest(raw_path=raw_path):
+                    env = pri._ota_gpu_tar_env(
+                        Path("OPDCamera-kit.tar.zst"),
+                        unixnu_dir,
+                        base_env={"PATH": raw_path, "OPD_OTA_BUILDER_ROOT": ""},
+                    )
+                    parts = env["PATH"].split(":")
+                    for p in parts:
+                        self.assertTrue(os.path.isabs(p), f"PATH must not contain relative entry: {p!r}")
+                    self.assertIn(str(custom_ws.resolve() / "toolchain/bin"), parts)
+                    self.assertIn("/Library/Application Support/OPDUpdater/builder/toolchain/bin", parts)
+                    self.assertIn("/opt/homebrew/bin", parts)
+                    self.assertIn("/usr/bin", parts)
 
 
 if __name__ == "__main__":

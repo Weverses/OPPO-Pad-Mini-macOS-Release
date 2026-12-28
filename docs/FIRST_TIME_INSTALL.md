@@ -73,13 +73,15 @@ cd OPPO-Pad-Mini-macOS-Release
 > **完整实机验证教程**：如果你的 OPPO Pad Mini 还在高版本 ColorOS 17（如 `17.0.1.201` / `17.0.0.104`）且未解锁 BL、未 Root，请先查阅现状说明并按手册完成：  
 > **[docs/UNLOCK_AND_ROOT_GUIDE.md · 降级至 16.0.8.310 → GBL 部署 → 解锁 BL → KernelSU 3.3.0 LKM 永久 Root](UNLOCK_AND_ROOT_GUIDE.md)**
 
-进入第 2 步前，必须同时通过以下 3 项验收：
+进入第 2 步前，必须同时通过以下 4 项验收：
 1. `adb shell getprop ro.product.model` 含 `OPD2515`；
 2. `adb shell getprop ro.boot.flash.locked` 返回 `0` 且 `adb shell su -c id` 返回 `uid=0(root)`；
-3. 关机后按住「音量上键（Vol+）」+「电源键」→ 看到 **`Entering Boot Menu`** 立即松手等 3 秒 → 选 **`Enter Fastboot`** 按电源键 → 显示 **`FASTBOOT MODE`**，电脑端确认：
+3. **强烈推荐已完成双槽 GBL 保底**（[docs/UNLOCK_AND_ROOT_GUIDE.md](UNLOCK_AND_ROOT_GUIDE.md) 阶段 5.4）：运行 `bash scripts/check_prereqs.sh` 确认 `abl_a` 与 `abl_b` 均已同步 `abl-original-signed.img`（消除降级后单槽毒丸，避免意外切槽掉入 `05C6:900E` 死砖）；
+4. 关机后按住「音量上键（Vol+）」+「电源键」→ 看到 **`Entering Boot Menu`** 立即松手等 3 秒 → 选 **`Enter Fastboot`** 按电源键 → 显示 **`FASTBOOT MODE`**，电脑端确认处于**真正的 GBL SuperFb Fastboot**（**严禁使用 `adb reboot bootloader`**——`abl-original-signed.img` 的原厂 ABL Fastboot 也会返回 `product=canoe`，必须用脚本排除 `current-slot`/`unlocked`/`is-userspace` 假阳性！）：
    ```bash
-   fastboot devices
-   fastboot getvar product    # 必须返回 canoe！（严禁使用原厂 Android ABL Fastboot）
+   python3 scripts/fastboot_guard.py probe
+   # 必须输出 Confirmed GBL SuperFb Fastboot (product=canoe, no Android ABL/fastbootd markers)
+   # 若返回 current-slot / unlocked，说明误进了 Android ABL Fastboot，严禁执行 fastboot boot！
    ```
 验证通过后正常重启回原厂 Android，继续第 2 步。
 
@@ -286,9 +288,16 @@ adb shell su -c 'ls -l /dev/block/by-name/unixnu && blockdev --getsize64 /dev/bl
 # 2. 流式写入 unixnu 分区（offset 0，USB 3.x 约 1–3 分钟，不占 Android 空间）
 adb exec-in "su -c 'dd of=/dev/block/by-name/unixnu bs=4194304 conv=fsync'" < ./shngroot-opd2515-26C5035r.img
 
-# 3. 回读前 4096 字节 manifest，核对与 shngroot-opd2515-26C5035r.json 中 manifest_sha256 完全一致
+# 3. 回读前 4096 字节 manifest，核对与 shngroot-opd2515-26C5035r.json 中 manifest_sha256 完全一致（确认写的是对的镜像）
 adb exec-out "su -c 'dd if=/dev/block/by-name/unixnu bs=4096 count=1 2>/dev/null'" | shasum -a 256
+
+# 4. 整盘回读校验（约 16.4 GiB，需几分钟）：两行 SHA-256 必须完全一致（确认写全了）
+MIB=$(( $(wc -c < ./shngroot-opd2515-26C5035r.img) / 1048576 ))   # 镜像按 1 MiB 对齐
+shasum -a 256 ./shngroot-opd2515-26C5035r.img
+adb shell "su -c 'dd if=/dev/block/by-name/unixnu bs=1048576 count=$MIB 2>/dev/null | sha256sum'"
 ```
+
+> 只核对开头 4096 字节不够：后面写坏或没写全时，开头仍然正确，启动会停在 `[gpu] dcvs ON` 附近，`launchd` 不启动，也没有 panic。这时看串口日志：有 `[root] … refused:` 或 `[root] no system disk:`，就是系统盘没有被接受，原因写在后面，按本步重新写入即可。启动时只检查校验表，不检查全部数据，所以 `[boot-ms] vroot_done … windows=3` 只说明表是好的；数据有没有写坏，以第 4 步为准。
 
 （若旧版 `adb` 不支持 `exec-in`，可先 `adb push` 到 `/data/local/tmp/` 再 `dd` 写入并删除临时文件。）
 
@@ -350,7 +359,7 @@ bash scripts/check_prereqs.sh --data-gib 128
 
 预期看到：
 - `[PASS]` 机型 `OPD2515`、Bootloader 已解锁、GBL `BOOTENTRIES` 就绪；
-- `[PASS]` `unixnu` 容量达标、前端 `SHNGROOT` 魔数命中；
+- `[PASS]` `unixnu` 容量达标、前端 `SHNGROOT` 头部魔数、版本、条目数范围和摘要通过（未校验完整镜像）；
 - `[WARN]` 全新机器可能没有 `SHNGDATA` 标记。缺少标记不能证明 Data 卷为空。
 
 若读取头块失败（`[FAIL]`），请先检查 ADB、Root 权限和存储状态。若已检测到 `SHNGDATA`、曾安装过 macOS 或不确定是否有旧数据，请停止并核实备份，**不要执行第 6.2 节的初始化命令**。
@@ -359,12 +368,12 @@ bash scripts/check_prereqs.sh --data-gib 128
 
 > **非常关键**：日常启动默认不带 `data-reset=1` 以防误清数据；**全新机器第一次启动必须加 `--init-data` 引导一次**，将 Data 种子写入 `p16 unixnu` 中段持久化存储。
 
-1. 进入 **GBL Fastboot**（`fastboot getvar product` 返回 `canoe`）。
+1. 进入 **GBL SuperFb Fastboot**（**绝不要用 `adb reboot bootloader` 或「电源键 + 音量下键」**；必须关机后按住「音量上键 + 电源键」→ 看到 `Entering Boot Menu` 松手等 3 秒 → 选 `Enter Fastboot`，并确认 `python3 scripts/fastboot_guard.py probe` 通过——仅看 `product=canoe` 会误把 ABL Fastboot 当成 GBL Fastboot，见 #118！）。
 2. 执行首次初始化启动命令：
    ```bash
    bash scripts/boot_macos.sh --init-data
    ```
-   按提示输入 `INIT-DATA` 确认。脚本会基于本地构建的 `out/opd2515-stage6b.img` 在临时目录生成带 `data-reset=1` 的一次性镜像并执行 `fastboot boot`（绝不修改原镜像）。
+   按提示输入 `INIT-DATA` 确认。脚本会先通过 `fastboot_guard.py` 拦截误进的 ABL Fastboot / `fastbootd`，再基于本地构建的 `out/opd2515-stage6b.img` 在临时目录生成带 `data-reset=1` 的一次性镜像并执行 `fastboot boot`（绝不修改原镜像）；发送完成后会自动复检设备是否真正离开 Fastboot——**若设备仍停留在 Fastboot，必须立即停止，严禁重复执行 `--init-data` 或反复强制重启！**
 3. 约 20–30 秒后，平板自动亮屏进入 **原生 macOS 27.3 桌面**（初始账户与密码均为 **`macos`**），同时 `p16 unixnu` 中段持久化 `SHNGDATA` APFS Data 卷已建盘落盘！
 
 > **从第二次启动开始，绝对不要再加 `--init-data`！** 以后每次联机启动只需执行普通的 `bash scripts/boot_macos.sh`，你的所有 macOS 文件、App 和设置都会跨重启永久保留。

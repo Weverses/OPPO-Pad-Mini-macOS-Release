@@ -599,6 +599,10 @@ def parse_vm_stat(text: str) -> dict[str, int]:
         "Swapouts": "swapouts",
     }
     for line in text.splitlines():
+        mp = re.search(r"page size of\s+(\d+)\s+bytes", line)
+        if mp:
+            out["page_size"] = int(mp.group(1))
+            continue
         for label, key in mapping.items():
             if line.strip().startswith(label):
                 m = re.search(r":\s*(\d+)", line)
@@ -693,6 +697,36 @@ def parse_tick_block(
     if mm:
         memp_free = int(mm.group(1))
 
+    # Backfill wired/compressor/used/free memory metrics from `vm_stat` when lightweight
+    # mode skips `top` and `memory_pressure` (keeps soak leak & SLO gates 100% functional).
+    if vm:
+        psize = int(vm.get("page_size") or 16384)
+        mb_scale = psize / (1024.0 * 1024.0)
+        th = top["header"]
+        if "mem_wired_mb" not in th and "wired" in vm:
+            th["mem_wired_mb"] = round(vm["wired"] * mb_scale, 1)
+        if "mem_compressor_mb" not in th and "occupied_by_compressor" in vm:
+            th["mem_compressor_mb"] = round(vm["occupied_by_compressor"] * mb_scale, 1)
+        if "mem_used_mb" not in th and all(k in vm for k in ("active", "wired")):
+            used_pg = (
+                vm.get("active", 0)
+                + vm.get("inactive", 0)
+                + vm.get("wired", 0)
+                + vm.get("occupied_by_compressor", 0)
+            )
+            th["mem_used_mb"] = round(used_pg * mb_scale, 1)
+        if memp_free is None and "free" in vm and "wired" in vm:
+            tot_pg = (
+                vm.get("free", 0)
+                + vm.get("active", 0)
+                + vm.get("inactive", 0)
+                + vm.get("wired", 0)
+                + vm.get("occupied_by_compressor", 0)
+            )
+            if tot_pg > 0:
+                avail_pg = vm.get("free", 0) + vm.get("inactive", 0)
+                memp_free = max(0, min(100, int(round((avail_pg / tot_pg) * 100.0))))
+
     cpu = hw.get("cpu") or {}
     therm = hw.get("thermal") or {}
     gpu = hw.get("gpu") or {}
@@ -741,6 +775,12 @@ def parse_tick_block(
             deltas["compressions_per_s"] = round(max(0, vm["compressions"] - prev_vm["compressions"]) / dt, 1)
         if "decompressions" in vm and "decompressions" in prev_vm:
             deltas["decompressions_per_s"] = round(max(0, vm["decompressions"] - prev_vm["decompressions"]) / dt, 1)
+        if "swapins" in vm and "swapins" in prev_vm:
+            deltas["swapins_per_s"] = round(max(0, vm["swapins"] - prev_vm["swapins"]) / dt, 1)
+        if "swapouts" in vm and "swapouts" in prev_vm:
+            deltas["swapouts_per_s"] = round(max(0, vm["swapouts"] - prev_vm["swapouts"]) / dt, 1)
+        if "pageins" in vm and "pageins" in prev_vm:
+            deltas["pageins_per_s"] = round(max(0, vm["pageins"] - prev_vm["pageins"]) / dt, 1)
         prev_net = prev_tick.get("net_en0") or {}
         if "ibytes" in net and "ibytes" in prev_net:
             deltas["en0_rx_kbps"] = round(max(0, net["ibytes"] - prev_net["ibytes"]) / dt / 1024.0, 1)
@@ -855,13 +895,361 @@ def _linear_slope_per_min(ts: list[float], vals: list[float]) -> float | None:
     return round(slope_per_s * 60.0, 2)
 
 
+def summarize_fb_perf(fb: dict[str, Any] | None) -> dict[str, Any]:
+    """Derive 120 Hz / 60 Hz fluency, active scroll FPS, and tail-latency statistics from `[fb] perf:`."""
+    if not fb:
+        return {}
+    flips = int(fb.get("flips") or 0)
+    distinct = int(fb.get("distinct") or 0)
+    j12 = int(fb.get("jank12ms") or 0)
+    j16 = int(fb.get("jank16ms") or 0)
+    j33 = int(fb.get("jank33ms") or 0)
+    drop = int(fb.get("drop") or 0)
+    p99 = fb.get("fps_p99_ms")
+    p99_f = float(p99) if p99 is not None else None
+    p99_equiv_fps = round(1000.0 / p99_f, 1) if (p99_f is not None and p99_f > 0.0) else None
+    act_fps = float(fb["active_fps"]) if fb.get("active_fps") is not None else None
+    in2p50 = float(fb["in2photon_p50_ms"]) if fb.get("in2photon_p50_ms") is not None else None
+    in2p95 = float(fb["in2photon_p95_ms"]) if fb.get("in2photon_p95_ms") is not None else None
+    dt_max = float(fb["dt_max_ms"]) if fb.get("dt_max_ms") is not None else None
+    return {
+        "fps": float(fb["fps"]) if fb.get("fps") is not None else None,
+        "active_fps": act_fps,
+        "active_scroll_fps": act_fps,
+        "active_ms": int(fb["active_ms"]) if fb.get("active_ms") is not None else None,
+        "distinct_fps": float(fb["distinct_fps"]) if fb.get("distinct_fps") is not None else None,
+        "flips": flips,
+        "distinct": distinct,
+        "frame_p50_ms": float(fb["frame_p50_ms"]) if fb.get("frame_p50_ms") is not None else None,
+        "frame_p95_ms": float(fb["frame_p95_ms"]) if fb.get("frame_p95_ms") is not None else None,
+        "fps_p99_ms": p99_f,
+        "dt_max_ms": dt_max,
+        "p99_equiv_fps": p99_equiv_fps,
+        "in2photon_p50_ms": in2p50,
+        "in2photon_p95_ms": in2p95,
+        "touch_to_first_flip_p50_ms": in2p50,
+        "touch_to_first_flip_p95_ms": in2p95,
+        "touch_to_first_flip_ms": in2p95 if in2p95 is not None else in2p50,
+        "jank12ms": j12,
+        "jank16ms": j16,
+        "jank33ms": j33,
+        "jank12_pct": round((j12 / flips) * 100.0, 2) if flips > 0 else 0.0,
+        "jank16_pct": round((j16 / flips) * 100.0, 2) if flips > 0 else 0.0,
+        "jank33_pct": round((j33 / flips) * 100.0, 2) if flips > 0 else 0.0,
+        "lag_late": int(fb.get("lag_late") or 0),
+        "fence_max_us": int(fb.get("fence_max_us") or 0),
+        "latch_max_us": int(fb.get("latch_max_us") or 0),
+        "scan_ovl": int(fb.get("scan_ovl") or 0),
+        "drop": drop,
+        "hitch_count": j16 + drop,
+    }
+
+
+def aggregate_fb_perf_slices(fb_list: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate multiple sequential `[fb] perf:` slice dumps so no early slice jank/drop/scan_ovl is lost."""
+    valid = [fb for fb in fb_list if fb]
+    if not valid:
+        return {}
+    if len(valid) == 1:
+        return dict(valid[0])
+    total_win = sum(int(fb.get("win") or 0) for fb in valid)
+    total_act_ms = sum(int(fb.get("active_ms") or 0) for fb in valid)
+    total_flips = sum(int(fb.get("flips") or 0) for fb in valid)
+    total_distinct = sum(int(fb.get("distinct") or 0) for fb in valid)
+    total_intf = sum(int(fb.get("intf") or 0) for fb in valid)
+    total_j12 = sum(int(fb.get("jank12ms") or 0) for fb in valid)
+    total_j16 = sum(int(fb.get("jank16ms") or 0) for fb in valid)
+    total_j33 = sum(int(fb.get("jank33ms") or 0) for fb in valid)
+    total_lag = sum(int(fb.get("lag_late") or 0) for fb in valid)
+    total_ovl = sum(int(fb.get("scan_ovl") or 0) for fb in valid)
+    total_drop = sum(int(fb.get("drop") or 0) for fb in valid)
+
+    def _max_f(key: str) -> float | None:
+        vals = [float(fb[key]) for fb in valid if fb.get(key) is not None]
+        return max(vals) if vals else None
+
+    def _max_i(key: str) -> int:
+        vals = [int(fb[key]) for fb in valid if fb.get(key) is not None]
+        return max(vals) if vals else 0
+
+    if total_win > 0:
+        fps = round((total_flips * 1000.0) / total_win, 1)
+        dfps = round((total_distinct * 1000.0) / total_win, 1)
+    else:
+        fps_vals = [float(fb["fps"]) for fb in valid if fb.get("fps") is not None]
+        dfps_vals = [float(fb["distinct_fps"]) for fb in valid if fb.get("distinct_fps") is not None]
+        fps = round(statistics.mean(fps_vals), 1) if fps_vals else None
+        dfps = round(statistics.mean(dfps_vals), 1) if dfps_vals else None
+
+    afps_vals = [float(fb["active_fps"]) for fb in valid if fb.get("active_fps") is not None]
+    if total_act_ms > 0 and all(fb.get("active_fps") is not None and fb.get("active_ms") is not None for fb in valid):
+        w_sum = sum(float(fb["active_fps"]) * int(fb["active_ms"]) for fb in valid)
+        afps: float | None = round(w_sum / total_act_ms, 1)
+    elif afps_vals:
+        afps = round(statistics.mean(afps_vals), 1)
+    else:
+        afps = None
+
+    out: dict[str, Any] = {
+        "active": 1,
+        "win": total_win,
+        "flips": total_flips,
+        "distinct": total_distinct,
+        "intf": total_intf,
+        "fps": fps,
+        "distinct_fps": dfps,
+        "jank12ms": total_j12,
+        "jank16ms": total_j16,
+        "jank33ms": total_j33,
+        "lag_late": total_lag,
+        "fence_max_us": _max_i("fence_max_us"),
+        "latch_max_us": _max_i("latch_max_us"),
+        "scan_ovl": total_ovl,
+        "drop": total_drop,
+        "slices_merged": len(valid),
+    }
+    if total_act_ms > 0:
+        out["active_ms"] = total_act_ms
+    if afps is not None:
+        out["active_fps"] = afps
+    for k in ("frame_p50_ms", "frame_p95_ms", "fps_p99_ms", "dt_max_ms", "in2photon_p50_ms", "in2photon_p95_ms"):
+        v = _max_f(k)
+        if v is not None:
+            out[k] = round(v, 2)
+    return out
+
+
+def summarize_sys_trace(rows: list[dict[str, Any]], interval_ms: int = 200) -> dict[str, Any]:
+    """Summarize high-frequency (100–200 ms) kernel `sys trace` rows without observer overhead."""
+    if not rows:
+        return {}
+    iv_s = max(0.05, float(interval_ms) / 1000.0)
+    perfs = [int(r["cpu_perf_mhz"]) for r in rows if r.get("cpu_perf_mhz") is not None]
+    primes = [int(r["cpu_prime_mhz"]) for r in rows if r.get("cpu_prime_mhz") is not None]
+    gpus = [int(r["gpu_mhz"]) for r in rows if r.get("gpu_mhz") is not None]
+    gbusys = [int(r["gpu_busy_pct"]) for r in rows if r.get("gpu_busy_pct") is not None]
+    ddrs = [int(r["ddr_mb_s"]) for r in rows if r.get("ddr_mb_s") is not None]
+    temps = [float(r["tsens_max_c"]) for r in rows if r.get("tsens_max_c") is not None]
+    active_fps = sorted(
+        round(int(r["flips_delta"]) / iv_s, 1)
+        for r in rows
+        if r.get("flips_delta") is not None and int(r["flips_delta"]) > 0
+    )
+    p05_fps = None
+    if active_fps:
+        idx = min(len(active_fps) - 1, max(0, int(math.floor(0.05 * (len(active_fps) - 1)))))
+        p05_fps = active_fps[idx]
+    low_perf_cnt = sum(1 for v in perfs if v < 1600)
+    return {
+        "samples": len(rows),
+        "interval_ms": int(interval_ms),
+        "cpu_perf_mhz": _num_stats(perfs),
+        "cpu_prime_mhz": _num_stats(primes),
+        "gpu_mhz": _num_stats(gpus),
+        "gpu_busy_pct": _num_stats(gbusys),
+        "ddr_mb_s": _num_stats(ddrs),
+        "tsens_max_c": _num_stats(temps),
+        "active_flips_fps": _num_stats(active_fps),
+        "active_flips_fps_p05": p05_fps,
+        "low_perf_clock_pct": round((low_perf_cnt / len(perfs)) * 100.0, 1) if perfs else 0.0,
+    }
+
+
+def _tick_windowserver_rss_mb(tick: dict[str, Any]) -> float | None:
+    for g in tick.get("app_trees") or []:
+        if g.get("app") == "WindowServer":
+            rss = g.get("rss_mb")
+            return float(rss) if rss is not None else None
+    return None
+
+
+def compute_soak_trend(
+    ticks: list[dict[str, Any]],
+    *,
+    slice_s: float = 180.0,
+    min_slices: int = 2,
+) -> dict[str, Any]:
+    """Slice a long run into consecutive windows and compute thermal/clock/memory leak slopes."""
+    if len(ticks) < 4:
+        return {}
+    t0 = float(ticks[0]["host_ts"])
+    t1 = float(ticks[-1]["host_ts"])
+    span = max(0.0, t1 - t0)
+    if span < 30.0:
+        return {}
+    eff_slice = max(15.0, float(slice_s))
+    if span / eff_slice < min_slices:
+        eff_slice = max(15.0, span / float(min_slices))
+
+    buckets: dict[int, list[dict[str, Any]]] = {}
+    for tk in ticks:
+        idx = int(max(0.0, float(tk["host_ts"]) - t0) // eff_slice)
+        buckets.setdefault(idx, []).append(tk)
+
+    # Merge tiny trailing bucket (e.g. final boundary tick on exact multiples like 900s/180s)
+    # into the preceding bucket so degradation_pct never compares a 3-min mean to 1 noisy tick.
+    ordered_keys = sorted(buckets.keys())
+    if len(ordered_keys) > min_slices:
+        last_k = ordered_keys[-1]
+        prev_k = ordered_keys[-2]
+        last_bt = buckets[last_k]
+        last_span = float(last_bt[-1]["host_ts"]) - float(last_bt[0]["host_ts"])
+        if len(last_bt) < 3 or last_span < (eff_slice * 0.2):
+            buckets[prev_k].extend(last_bt)
+            del buckets[last_k]
+
+    slices: list[dict[str, Any]] = []
+    for idx in sorted(buckets.keys()):
+        bt = buckets[idx]
+        if not bt:
+            continue
+        slices.append(
+            {
+                "slice": idx + 1,
+                "start_rel_s": round(float(bt[0]["host_ts"]) - t0, 1),
+                "end_rel_s": round(float(bt[-1]["host_ts"]) - t0, 1),
+                "samples": len(bt),
+                "tsens_mean_c": _num_stats([(x.get("thermal") or {}).get("max_c") for x in bt])["mean"],
+                "tsens_max_c": _num_stats([(x.get("thermal") or {}).get("max_c") for x in bt])["max"],
+                "cpu_perf_mhz_mean": _num_stats([(x.get("cpu") or {}).get("perf_mhz") for x in bt])["mean"],
+                "cpu_prime_mhz_mean": _num_stats([(x.get("cpu") or {}).get("prime_mhz") for x in bt])["mean"],
+                "gpu_mhz_mean": _num_stats([(x.get("gpu") or {}).get("mhz") for x in bt])["mean"],
+                "est_total_mw_mean": _num_stats([(x.get("power") or {}).get("est_total_mw") for x in bt])["mean"],
+                "mem_wired_mb_mean": _num_stats([(x.get("top_header") or {}).get("mem_wired_mb") for x in bt])["mean"],
+                "windowserver_rss_mb_mean": _num_stats([_tick_windowserver_rss_mb(x) for x in bt])["mean"],
+                "mem_free_pct_min": _num_stats([x.get("mem_free_pct") for x in bt])["min"],
+                "swapins_per_s_max": _num_stats([(x.get("deltas") or {}).get("swapins_per_s") for x in bt])["max"],
+            }
+        )
+
+    def _slope(extractor) -> float | None:
+        xs: list[float] = []
+        ys: list[float] = []
+        for tk in ticks:
+            v = extractor(tk)
+            if v is not None:
+                xs.append(float(tk["host_ts"]))
+                ys.append(float(v))
+        return _linear_slope_per_min(xs, ys)
+
+    perf_deg_pct = None
+    if len(slices) >= 2:
+        p_first = slices[0].get("cpu_perf_mhz_mean")
+        p_last = slices[-1].get("cpu_perf_mhz_mean")
+        if p_first and p_last is not None and p_first > 0:
+            perf_deg_pct = round(((p_first - p_last) / p_first) * 100.0, 2)
+
+    return {
+        "duration_s": round(span, 1),
+        "slice_s": round(eff_slice, 1),
+        "slice_count": len(slices),
+        "slices": slices,
+        "tsens_slope_c_per_min": _slope(lambda x: (x.get("thermal") or {}).get("max_c")),
+        "perf_mhz_slope_per_min": _slope(lambda x: (x.get("cpu") or {}).get("perf_mhz")),
+        "prime_mhz_slope_per_min": _slope(lambda x: (x.get("cpu") or {}).get("prime_mhz")),
+        "wired_mb_slope_per_min": _slope(lambda x: (x.get("top_header") or {}).get("mem_wired_mb")),
+        "windowserver_rss_slope_per_min": _slope(_tick_windowserver_rss_mb),
+        "mem_free_slope_pct_per_min": _slope(lambda x: x.get("mem_free_pct")),
+        "perf_mhz_degradation_pct": perf_deg_pct,
+    }
+
+
+NOISY_BG_DAEMONS = (
+    "mediaanalysisd",
+    "photoanalysisd",
+    "mds_stores",
+    "mds",
+    "backupd",
+    "cloudd",
+    "bird",
+    "Spotlight",
+    "softwareupdated",
+    "ImageConversionService",
+    "triald",
+    "duetexpertd",
+)
+
+
+def audit_background_noise_from_ps(
+    ps_procs: list[dict[str, Any]],
+    *,
+    threshold_cpu: float = 10.0,
+) -> dict[str, Any]:
+    """Identify noisy macOS background daemons (indexers/analyzers) polluting perf A/B tests."""
+    offenders: list[dict[str, Any]] = []
+    total_cpu = 0.0
+    for p in ps_procs:
+        args = str(p.get("args") or "")
+        cpu = float(p.get("cpu_pct") or 0.0)
+        if cpu < threshold_cpu:
+            continue
+        matched = None
+        for nm in NOISY_BG_DAEMONS:
+            if nm.lower() in args.lower():
+                matched = nm
+                break
+        if matched is not None:
+            total_cpu += cpu
+            offenders.append(
+                {
+                    "pid": int(p.get("pid") or 0),
+                    "name": matched,
+                    "cpu_pct": round(cpu, 1),
+                    "rss_mb": round(float(p.get("rss_mb") or 0.0), 1),
+                }
+            )
+    offenders.sort(key=lambda x: x["cpu_pct"], reverse=True)
+    return {
+        "clean": len(offenders) == 0,
+        "threshold_cpu": float(threshold_cpu),
+        "total_noise_cpu_pct": round(total_cpu, 1),
+        "offenders": offenders,
+    }
+
+
+def parse_bootargs_flags(bootargs: str) -> dict[str, int]:
+    """Parse OPD2515 integer boot-args flags (opd-dispidle, opd-quiet, etc.)."""
+    out: dict[str, int] = {}
+    for key, out_key in (
+        ("opd-dispidle", "opd_dispidle"),
+        ("opd-quiet", "opd_quiet"),
+        ("platform-sleep", "platform_sleep"),
+        ("opd-gpu-restart", "opd_gpu_restart"),
+    ):
+        m = re.search(rf"(?:^|\s){re.escape(key)}=(\d+)(?:\s|$)", bootargs or "")
+        if m:
+            out[out_key] = int(m.group(1))
+    return out
+
+
 def summarize_phase(
     name: str,
     ticks: list[dict[str, Any]],
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    ex = extra or {}
+    fluency = summarize_fb_perf(ex.get("fb_perf")) if ex.get("fb_perf") else {}
+    trace_sum = ex.get("sys_trace_summary") or {}
+    # Fallback active_scroll_fps from high-frequency sys_trace active flip windows if kernel lacks active_fps
+    if fluency and fluency.get("active_fps") is None:
+        tr_afps = (trace_sum.get("active_flips_fps") or {}).get("mean")
+        if tr_afps is not None:
+            fluency["active_fps"] = float(tr_afps)
+            fluency["active_scroll_fps"] = float(tr_afps)
+    target_hz = int(ex.get("target_hz") or 120)
     if not ticks:
-        return {"name": name, "samples": 0, "duration_s": 0.0, "extra": extra or {}}
+        out_empty: dict[str, Any] = {"name": name, "samples": 0, "duration_s": 0.0, "target_hz": target_hz, "extra": ex}
+        if fluency:
+            out_empty["fluency"] = fluency
+        if trace_sum:
+            out_empty["sys_trace_summary"] = trace_sum
+        if ex.get("jank_bench"):
+            out_empty["jank_bench"] = ex["jank_bench"]
+        if ex.get("switch_latency_ms"):
+            out_empty["switch_latency_ms"] = ex["switch_latency_ms"]
+        if "ui_hangs" in ex and ex["ui_hangs"] is not None:
+            out_empty["ui_hangs"] = int(ex["ui_hangs"])
+        return out_empty
     t0 = ticks[0]["host_ts"]
     t1 = ticks[-1]["host_ts"]
     ts_list: list[float] = []
@@ -877,10 +1265,8 @@ def summarize_phase(
     # Aggregate app-tree mean/peak CPU and RSS across ticks
     app_acc: dict[str, dict[str, Any]] = {}
     for tk in ticks:
-        seen = set()
         for g in tk.get("app_trees") or []:
             app = g["app"]
-            seen.add(app)
             a = app_acc.setdefault(app, {"cpus": [], "rss": [], "procs": [], "roles": {}})
             a["cpus"].append(g["cpu_pct"])
             a["rss"].append(g["rss_mb"])
@@ -925,9 +1311,10 @@ def summarize_phase(
         if clean:
             zones_max[zk] = round(max(clean), 1)
 
-    return {
+    res: dict[str, Any] = {
         "name": name,
         "samples": len(ticks),
+        "target_hz": target_hz,
         "start_ts": t0,
         "end_ts": t1,
         "duration_s": round(max(0.0, t1 - t0), 1),
@@ -950,13 +1337,49 @@ def summarize_phase(
         "kernel_task_idlew": _num_stats(kt_idlew),
         "kernel_task_time_delta_s": kt_time_delta,
         "mem_free_pct": _num_stats([tk.get("mem_free_pct") for tk in ticks]),
+        "mem_wired_mb": _num_stats([(tk.get("top_header") or {}).get("mem_wired_mb") for tk in ticks]),
         "mem_compressor_mb": _num_stats([(tk.get("top_header") or {}).get("mem_compressor_mb") for tk in ticks]),
+        "windowserver_rss_mb": _num_stats([_tick_windowserver_rss_mb(tk) for tk in ticks]),
         "decompressions_per_s": _num_stats([(tk.get("deltas") or {}).get("decompressions_per_s") for tk in ticks]),
+        "swapins_per_s": _num_stats([(tk.get("deltas") or {}).get("swapins_per_s") for tk in ticks]),
+        "swapouts_per_s": _num_stats([(tk.get("deltas") or {}).get("swapouts_per_s") for tk in ticks]),
+        "pageins_per_s": _num_stats([(tk.get("deltas") or {}).get("pageins_per_s") for tk in ticks]),
         "en0_pkts_per_s": _num_stats([(tk.get("deltas") or {}).get("en0_pkts_per_s") for tk in ticks]),
         "smmu_err_max": max([int(tk.get("smmu_err") or 0) for tk in ticks]),
         "top_apps": top_apps[:8],
-        "extra": extra or {},
+        "extra": ex,
     }
+    if fluency:
+        res["fluency"] = fluency
+    if trace_sum:
+        res["sys_trace_summary"] = trace_sum
+        if trace_sum.get("ddr_mb_s"):
+            res["ddr_mb_s"] = trace_sum["ddr_mb_s"]
+    if ex.get("jank_bench"):
+        res["jank_bench"] = ex["jank_bench"]
+    if "ui_hangs" in ex and ex["ui_hangs"] is not None:
+        res["ui_hangs"] = int(ex["ui_hangs"])
+    if ex.get("switch_latency_ms"):
+        res["switch_latency_ms"] = ex["switch_latency_ms"]
+    return res
+
+
+ACTIVE_BENCH_PHASE_TYPES = frozenset(
+    {"interactive_loop", "soak_loop", "sustain", "ui_actions", "shell_task", "jank_bench", "media_play", "pm_sleep_resume"}
+)
+SETUP_OR_IDLE_PHASE_TYPES = frozenset({"idle", "cooldown", "open_fixture", "launch_app", "quit_app"})
+
+
+def _is_active_bench_phase(phase: dict[str, Any]) -> bool:
+    ex = phase.get("extra") or {}
+    ptype = str(ex.get("type") or "").strip().lower()
+    if ptype in ACTIVE_BENCH_PHASE_TYPES:
+        return True
+    if ptype in SETUP_OR_IDLE_PHASE_TYPES:
+        return False
+    # Fallback for phases without explicit type (e.g. legacy reports): exclude obvious idle/setup names
+    nm = str(phase.get("name") or "").lower()
+    return not any(tok in nm for tok in ("idle", "cool", "setup", "open_", "warm_"))
 
 
 def diagnose_run(
@@ -964,10 +1387,13 @@ def diagnose_run(
     phases: list[dict[str, Any]],
     meta: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Run automated root-cause attribution rules and return findings sorted by severity."""
+    """Run profile-aware automated root-cause attribution rules and return findings sorted by severity."""
     findings: list[dict[str, Any]] = []
     if not ticks:
         return findings
+
+    profile = str(meta.get("profile") or "idle_power")
+    is_stress_profile = profile in ("interactive_perf", "soak_stability", "micro_bench")
 
     def add(severity: str, code: str, title: str, evidence: str, suggestion: str, phase: str = "overall") -> None:
         findings.append(
@@ -1000,6 +1426,18 @@ def diagnose_run(
             "检查 `/Library/Logs/DiagnosticReports/*.ips` 与 `spikes/` 现场，排查崩溃重试风暴是否叠加发热。",
         )
 
+    # 1a. Environment noise / hot start checks
+    bg_noise = meta.get("bg_noise_audit") or {}
+    if bg_noise and not bg_noise.get("clean", True):
+        offs = ", ".join(f"{o['name']}({o['cpu_pct']}%)" for o in (bg_noise.get("offenders") or [])[:4])
+        add(
+            "P1" if is_stress_profile else "INFO",
+            "ENV_BACKGROUND_NOISE",
+            "测试开始前存在高噪系统后台进程干扰",
+            f"total_noise_cpu={bg_noise.get('total_noise_cpu_pct')}% offenders=[{offs}]",
+            "压测/A-B 对比前建议加 `--wait-quiet-bg 60` 等待 Spotlight/Photos 后台索引静默，避免污染热底噪与大核调度。",
+        )
+
     # 1b. Pure-battery isolation / batt suspend expiry check
     batt_iso = meta.get("battery_isolation") or evaluate_battery_isolation(ticks)
     batt_susp_meta = meta.get("batt_suspend") or {}
@@ -1018,37 +1456,39 @@ def diagnose_run(
                 "确认电池电量 >=20% 且已开启每轮前 `batt suspend 120` 续期与 >=12s PMIC settle；此轮功耗不可用于 E3 归因。",
             )
 
-    # 2. Overall / PM idle C4 suppression (`ui_skip`)
-    pm_delta = inv.get("pm_idle_delta") or {}
-    ui_skip_pct = pm_delta.get("ui_skip_of_wfi_pct")
-    if ui_skip_pct is not None and ui_skip_pct >= 35.0:
-        sev = "P0" if ui_skip_pct >= 65.0 else "P1"
-        add(
-            sev,
-            "C4_SUPPRESSION_UI_SKIP",
-            "PSCI C4 深度休眠被 `ui_skip` 显著屏蔽",
-            f"ui_skip/wfi={ui_skip_pct:.1f}% (ui_skip={pm_delta.get('ui_skip')}, wfi={pm_delta.get('wfi')}, c4={pm_delta.get('c4')})",
-            "核对 `Opd2515ThermalPower.cpp` / `LegacyDisplayProbe.cpp` 的 `uiActive` 与 `opd2515_psci_idle_set_ui_until` 续期条件。",
-        )
+    # 2. Overall / PM idle C4 suppression (`ui_skip`) — skip false positive in active stress profiles
+    if not is_stress_profile:
+        pm_delta = inv.get("pm_idle_delta") or {}
+        ui_skip_pct = pm_delta.get("ui_skip_of_wfi_pct")
+        if ui_skip_pct is not None and ui_skip_pct >= 35.0:
+            sev = "P0" if ui_skip_pct >= 65.0 else "P1"
+            add(
+                sev,
+                "C4_SUPPRESSION_UI_SKIP",
+                "PSCI C4 深度休眠被 `ui_skip` 显著屏蔽",
+                f"ui_skip/wfi={ui_skip_pct:.1f}% (ui_skip={pm_delta.get('ui_skip')}, wfi={pm_delta.get('wfi')}, c4={pm_delta.get('c4')})",
+                "核对 `Opd2515ThermalPower.cpp` / `LegacyDisplayProbe.cpp` 的 `uiActive` 与 `opd2515_psci_idle_set_ui_until` 续期条件。",
+            )
 
-    # 3. High CPU clock while GPU & swap are nearly idle (clock floor pinning)
-    pinned_ticks = [
-        tk
-        for tk in ticks
-        if ((tk.get("cpu") or {}).get("perf_mhz") or 0) >= 2000
-        and ((tk.get("gpu") or {}).get("busy_pct") or 0) <= 10
-        and ((tk.get("deltas") or {}).get("swaps_per_s") or 0) <= 10
-        and ((tk.get("top_header") or {}).get("cpu_user_pct") or 0) <= 20
-    ]
-    if len(ticks) >= 5 and (len(pinned_ticks) / len(ticks)) >= 0.35:
-        ratio = round(len(pinned_ticks) / len(ticks) * 100.0, 1)
-        add(
-            "P1",
-            "CPU_CLOCK_FLOOR_PINNED",
-            "轻载/低刷帧下 CPU 频率持续维持高位（≥2000 MHz）",
-            f"{len(pinned_ticks)}/{len(ticks)} 采样点 ({ratio}%) 满足 perf>=2000MHz 且 gpu_busy<=10%、user_cpu<=20%",
-            "检查 `Opd2515ThermalPower.cpp` 的 `uiFloorIdx` 触发/衰减窗口，以及是否有低频动画持续触发 `swap`。",
-        )
+    # 3. High CPU clock while GPU & swap are nearly idle (idle_power profile only)
+    if not is_stress_profile:
+        pinned_ticks = [
+            tk
+            for tk in ticks
+            if ((tk.get("cpu") or {}).get("perf_mhz") or 0) >= 2000
+            and ((tk.get("gpu") or {}).get("busy_pct") or 0) <= 10
+            and ((tk.get("deltas") or {}).get("swaps_per_s") or 0) <= 10
+            and ((tk.get("top_header") or {}).get("cpu_user_pct") or 0) <= 20
+        ]
+        if len(ticks) >= 5 and (len(pinned_ticks) / len(ticks)) >= 0.35:
+            ratio = round(len(pinned_ticks) / len(ticks) * 100.0, 1)
+            add(
+                "P1",
+                "CPU_CLOCK_FLOOR_PINNED",
+                "轻载/低刷帧下 CPU 频率持续维持高位（≥2000 MHz）",
+                f"{len(pinned_ticks)}/{len(ticks)} 采样点 ({ratio}%) 满足 perf>=2000MHz 且 gpu_busy<=10%、user_cpu<=20%",
+                "检查 `Opd2515ThermalPower.cpp` 的 `uiFloorIdx` 触发/衰减窗口，以及是否有低频动画持续触发 `swap`。",
+            )
 
     # 4. Per-phase checks
     for ph in phases:
@@ -1067,10 +1507,37 @@ def diagnose_run(
         pwr_max = (ph.get("est_total_mw") or {}).get("max")
         mem_free_min = (ph.get("mem_free_pct") or {}).get("min")
         decomp_max = (ph.get("decompressions_per_s") or {}).get("max")
+        swapin_mean = (ph.get("swapins_per_s") or {}).get("mean")
+        swapin_max = (ph.get("swapins_per_s") or {}).get("max")
         bat_max = (ph.get("bat_c") or {}).get("max")
+        perf_mean = (ph.get("cpu_perf_mhz") or {}).get("mean")
+        ui_hangs = int(ph.get("ui_hangs") or (ph.get("extra") or {}).get("ui_hangs") or 0)
 
-        if tmax is not None and tmax >= 78.0:
-            sev = "P0" if tmax >= 88.0 else "P1"
+        if ui_hangs > 0:
+            add(
+                "P0",
+                "UI_HANG_DETECTED",
+                f"阶段 `{pname}` 检测到前端界面冻结 / 无响应（{ui_hangs} 次）",
+                f"ui_hangs={ui_hangs}, perf_mhz={ph.get('cpu_perf_mhz')}, mem_free_min={mem_free_min}%, swapins_max={swapin_max}/s",
+                "检查该阶段前台 App 主线程阻塞、`WindowServer` 合成阻塞或内存 Swapin 尖刺。",
+                phase=pname,
+            )
+
+        if (swapin_max is not None and swapin_max >= 50.0) or (swapin_mean is not None and swapin_mean >= 15.0):
+            sev = "P0" if (swapin_max or 0) >= 150.0 or (swapin_mean or 0) >= 40.0 else "P1"
+            add(
+                sev,
+                "MEMORY_SWAPIN_STORM",
+                f"阶段 `{pname}` 发生明显内存换入抖动（Swapin 风暴）",
+                f"swapins/s mean={swapin_mean}, max={swapin_max}, mem_free_min={mem_free_min}%, compressor_mb={ph.get('mem_compressor_mb')}",
+                "高并发多应用在 12 GiB 上触发磁盘 Swapin 会直接造成 50–300ms 卡顿，需核查内存大户 RSS 与压缩器压力。",
+                phase=pname,
+            )
+
+        die_warn = 92.0 if is_stress_profile else 78.0
+        die_p0 = 98.0 if is_stress_profile else 88.0
+        if tmax is not None and tmax >= die_warn:
+            sev = "P0" if tmax >= die_p0 else "P1"
             add(
                 sev,
                 "THERMAL_HIGH_DIE",
@@ -1079,7 +1546,7 @@ def diagnose_run(
                 "结合该阶段 `top_apps`、`kernel_task`、`gpu_busy` 及 `spikes/` 中 `sample` 栈定位主热源。",
                 phase=pname,
             )
-            if press_max <= 1 and tmax >= 85.0:
+            if not is_stress_profile and press_max <= 1 and tmax >= 85.0:
                 add(
                     "P1",
                     "THERMAL_PRESSURE_LAG",
@@ -1088,7 +1555,7 @@ def diagnose_run(
                     "检查 `Opd2515PowerProto.h` `diePressureStep` 门槛与 `shellGear`（`bat_c + 2°C`）滞后是否过慢。",
                     phase=pname,
                 )
-        elif slope is not None and slope >= 18.0 and ph.get("duration_s", 0) >= 12.0:
+        elif not is_stress_profile and slope is not None and slope >= 18.0 and ph.get("duration_s", 0) >= 12.0:
             add(
                 "P1",
                 "THERMAL_FAST_RAMP",
@@ -1098,8 +1565,8 @@ def diagnose_run(
                 phase=pname,
             )
 
-        if kt_mean is not None and kt_mean >= 35.0:
-            sev = "P0" if kt_mean >= 70.0 else "P1"
+        if kt_mean is not None and kt_mean >= (60.0 if is_stress_profile else 35.0):
+            sev = "P0" if kt_mean >= (100.0 if is_stress_profile else 70.0) else "P1"
             add(
                 sev,
                 "KERNEL_TASK_HIGH_CPU",
@@ -1109,7 +1576,7 @@ def diagnose_run(
                 phase=pname,
             )
 
-        if gbusy_mean is not None and (gbusy_mean >= 35.0 or (gbusy_max is not None and gbusy_max >= 75.0)):
+        if not is_stress_profile and gbusy_mean is not None and (gbusy_mean >= 35.0 or (gbusy_max is not None and gbusy_max >= 75.0)):
             sev = "P0" if gbusy_mean >= 60.0 else "P1"
             add(
                 sev,
@@ -1130,7 +1597,7 @@ def diagnose_run(
                 phase=pname,
             )
 
-        if mem_free_min is not None and mem_free_min <= 18.0:
+        if mem_free_min is not None and mem_free_min <= (12.0 if is_stress_profile else 18.0):
             add(
                 "P1",
                 "MEMORY_PRESSURE_LOW_FREE",
@@ -1140,24 +1607,82 @@ def diagnose_run(
                 phase=pname,
             )
 
-        # App CPU runaway
-        for app in ph.get("top_apps") or []:
-            if app["mean_cpu_pct"] >= 60.0 or app["max_cpu_pct"] >= 150.0:
-                sev = "P0" if app["mean_cpu_pct"] >= 140.0 else "P1"
-                add(
-                    sev,
-                    "APP_TREE_HIGH_CPU",
-                    f"阶段 `{pname}` 应用进程树 `{app['app']}` 消耗大量 CPU",
-                    f"mean={app['mean_cpu_pct']:.1f}%, max={app['max_cpu_pct']:.1f}%, rss={app['mean_rss_mb']} MB, procs={app['max_procs']}, hot_roles={app['hot_roles']}",
-                    f"重点查看 `{app['app']}` 热点子进程在 `spikes/` 中的 `sample` 调用栈与 I/O/渲染行为。",
-                    phase=pname,
-                )
+        # Severe CPU frequency collapse during active stress/interactive phases (exclude setup/idle phases)
+        if is_stress_profile and perf_mean is not None and perf_mean < 1600.0 and _is_active_bench_phase(ph):
+            add(
+                "P1",
+                "CPU_SEVERE_THROTTLE",
+                f"阶段 `{pname}` 高负载下 Perf 簇均值频率严重塌陷（{perf_mean:.0f} MHz）",
+                f"cpu_perf_mhz={ph.get('cpu_perf_mhz')}, cpu_prime_mhz={ph.get('cpu_prime_mhz')}, tsens_max={tmax}°C, pressure_max={press_max}",
+                "检查 `thermal_gov_end` 的 `ceil_d0/d1`、`shell_gear` 与 `ThermalDomainCap` 棘轮限频或 `cpufreq_bouncing`。",
+                phase=pname,
+            )
 
-        # Display perf anomalies
+        # App CPU runaway (idle_power profile only; stress profiles intentionally drive apps)
+        if not is_stress_profile:
+            for app in ph.get("top_apps") or []:
+                if app["mean_cpu_pct"] >= 60.0 or app["max_cpu_pct"] >= 150.0:
+                    sev = "P0" if app["mean_cpu_pct"] >= 140.0 else "P1"
+                    add(
+                        sev,
+                        "APP_TREE_HIGH_CPU",
+                        f"阶段 `{pname}` 应用进程树 `{app['app']}` 消耗大量 CPU",
+                        f"mean={app['mean_cpu_pct']:.1f}%, max={app['max_cpu_pct']:.1f}%, rss={app['mean_rss_mb']} MB, procs={app['max_procs']}, hot_roles={app['hot_roles']}",
+                        f"重点查看 `{app['app']}` 热点子进程在 `spikes/` 中的 `sample` 调用栈与 I/O/渲染行为。",
+                        phase=pname,
+                    )
+
+        # Display perf anomalies (dual-track: 60Hz Safari rAF vs 120Hz native AppKit/Metal)
         fb = (ph.get("extra") or {}).get("fb_perf") or {}
+        fl = ph.get("fluency") or (summarize_fb_perf(fb) if fb else {})
+        target_hz = int(ph.get("target_hz") or (ph.get("extra") or {}).get("target_hz") or 120)
         if fb:
             if fb.get("scan_ovl", 0) > 0:
                 add("P0", "DISPLAY_SCAN_OVERLAP", f"阶段 `{pname}` 出现 DPU scan_ovl", str(fb), "检查 DPU13 latch/flip 同步。", phase=pname)
+            elif is_stress_profile and target_hz <= 60 and (fl.get("active_fps") or fl.get("fps") or 0) >= 15.0:
+                p99 = fl.get("fps_p99_ms") or 0.0
+                j33_pct = fl.get("jank33_pct") or 0.0
+                in2p = fl.get("in2photon_p95_ms") or 0.0
+                act_fps = fl.get("active_fps") or fl.get("fps") or 0.0
+                if p99 > 22.0 or j33_pct > 2.0 or act_fps < 50.0:
+                    sev = "P0" if (p99 > 40.0 or j33_pct > 6.0 or act_fps < 35.0) else "P1"
+                    add(
+                        sev,
+                        "DISPLAY_JANK_60HZ",
+                        f"阶段 `{pname}` 60 Hz 轨流畅度不达标（active_fps={act_fps}, P99={p99}ms）",
+                        (
+                            f"fps={fl.get('fps')}, active_fps={act_fps}, distinct_fps={fl.get('distinct_fps')}, "
+                            f"p50={fl.get('frame_p50_ms')}ms, p95={fl.get('frame_p95_ms')}ms, p99={p99}ms, "
+                            f"dt_max={fl.get('dt_max_ms')}ms, jank33={fl.get('jank33ms')}({j33_pct}%), "
+                            f"in2p50/95={fl.get('in2photon_p50_ms')}/{in2p}ms, "
+                            f"fence_max={fl.get('fence_max_us')}us, latch_max={fl.get('latch_max_us')}us, drop={fl.get('drop')}"
+                        ),
+                        "60 Hz Web/Safari 轨优先排查 GPU 毛玻璃耗时 (`fence_max_us`)、主线程 JS/排版与内存换入。",
+                        phase=pname,
+                    )
+            elif is_stress_profile and (fl.get("active_fps") or fl.get("fps") or 0) >= 15.0:
+                p99 = fl.get("fps_p99_ms") or 0.0
+                j16_pct = fl.get("jank16_pct") or 0.0
+                in2p = fl.get("in2photon_p95_ms") or 0.0
+                act_fps = fl.get("active_fps") or fl.get("fps") or 0.0
+                if p99 > 12.5 or j16_pct > 2.0 or in2p > 25.0:
+                    sev = "P0" if (p99 > 25.0 or j16_pct > 8.0 or act_fps < 60.0) else "P1"
+                    add(
+                        sev,
+                        "DISPLAY_JANK_120HZ",
+                        f"阶段 `{pname}` 120 Hz 流畅度不达标（fps={fl.get('fps')}, active={act_fps}, P99={p99}ms）",
+                        (
+                            f"fps={fl.get('fps')}, active_fps={act_fps}, distinct_fps={fl.get('distinct_fps')}, "
+                            f"p50={fl.get('frame_p50_ms')}ms, p95={fl.get('frame_p95_ms')}ms, p99={p99}ms "
+                            f"(equiv={fl.get('p99_equiv_fps')}fps), dt_max={fl.get('dt_max_ms')}ms, "
+                            f"jank12={fl.get('jank12ms')}({fl.get('jank12_pct')}%), "
+                            f"jank16={fl.get('jank16ms')}({j16_pct}%), jank33={fl.get('jank33ms')}({fl.get('jank33_pct')}%), "
+                            f"in2p50/95={fl.get('in2photon_p50_ms')}/{in2p}ms, "
+                            f"fence_max={fl.get('fence_max_us')}us, latch_max={fl.get('latch_max_us')}us, drop={fl.get('drop')}"
+                        ),
+                        "fence_max_us>8000 归因 GPU/DDR；latch_max_us>2000 归因 DPU；否则优先检查 CPU 调频限频 (`ceil_d0/d1`) 与 `0060` 大核争抢。",
+                        phase=pname,
+                    )
             elif (fb.get("fps") or 0) >= 10.0 and ((fb.get("jank16ms") or 0) > 3 or (fb.get("fps_p99_ms") or 0) > 16.0):
                 add(
                     "P2",
@@ -1167,6 +1692,37 @@ def diagnose_run(
                     "fence_max_us>8000 归因 GPU；latch_max_us>2000 归因 DPU；否则归因 CPU 调度/WindowServer。",
                     phase=pname,
                 )
+
+    # 4b. Soak trend leak & degradation rules (for runs >= 5 min)
+    soak = meta.get("soak_trend") or {}
+    if soak and float(soak.get("duration_s") or 0.0) >= 300.0:
+        w_slope = soak.get("wired_mb_slope_per_min")
+        if w_slope is not None and w_slope >= 8.0:
+            add(
+                "P1",
+                "WIRED_MEMORY_LEAK_TREND",
+                f"长稳窗口内核 Wired 内存呈持续增长趋势（+{w_slope:.1f} MB/min）",
+                f"duration={soak.get('duration_s')}s, wired_slope={w_slope} MB/min",
+                "排查驱动 IOBufferMemoryDescriptor / AGX 纹理或 DMA 映射释放泄漏。",
+            )
+        ws_slope = soak.get("windowserver_rss_slope_per_min")
+        if ws_slope is not None and ws_slope >= 5.0:
+            add(
+                "P1",
+                "WINDOWSERVER_RSS_LEAK_TREND",
+                f"长稳窗口 WindowServer RSS 持续爬升（+{ws_slope:.1f} MB/min）",
+                f"duration={soak.get('duration_s')}s, windowserver_rss_slope={ws_slope} MB/min",
+                "排查 IOSurface / CAMetalLayer 合成缓存或虚拟显示图层句柄泄漏。",
+            )
+        p_deg = soak.get("perf_mhz_degradation_pct")
+        if p_deg is not None and p_deg >= 25.0:
+            add(
+                "P1",
+                "SOAK_PERF_DEGRADATION",
+                f"长稳末段相对首段 Perf 主频退化 {p_deg:.1f}%",
+                f"slice1={soak['slices'][0].get('cpu_perf_mhz_mean')} MHz -> sliceN={soak['slices'][-1].get('cpu_perf_mhz_mean')} MHz",
+                "核对 `ThermalDomainCap` 棘轮限频、`shell_gear` 退避滞回与散热平衡点。",
+            )
 
     # 5. Wi-Fi dbglog / scan storm
     wifi_delta = inv.get("wifi_delta") or {}
@@ -1212,6 +1768,320 @@ def diagnose_run(
     return findings
 
 
+def evaluate_slo_gates(report: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate hard Pass/Fail SLO gates for perf/soak/micro-bench scenarios.
+
+    Backward compatible: legacy scenarios with no `slo` config remain `enabled=False, passed=True`
+    unless a hard P0 UI hang or DPU scan_ovl occurs.
+    """
+    meta = report.get("meta") or {}
+    inv = meta.get("invariants") or {}
+    phases = report.get("phases") or []
+    slo = meta.get("slo") or {}
+    soak = meta.get("soak_trend") or {}
+
+    checks: list[dict[str, Any]] = []
+
+    def check(name: str, phase: str, actual: Any, threshold: str, passed: bool, severity: str = "P0") -> None:
+        checks.append(
+            {
+                "name": name,
+                "phase": phase,
+                "actual": actual,
+                "threshold": threshold,
+                "passed": bool(passed),
+                "severity": severity,
+            }
+        )
+
+    has_slo = bool(slo) or any(bool((p.get("extra") or {}).get("slo")) for p in phases)
+
+    # Hard UI hang & scan_ovl checks always apply when observed
+    total_hangs = sum(int(p.get("ui_hangs") or (p.get("extra") or {}).get("ui_hangs") or 0) for p in phases)
+    if total_hangs > 0 or "max_ui_hangs" in slo:
+        max_h = int(slo.get("max_ui_hangs", 0))
+        check("ui_hangs", "overall", total_hangs, f"<= {max_h}", total_hangs <= max_h, "P0")
+
+    for p in phases:
+        fl = p.get("fluency") or summarize_fb_perf((p.get("extra") or {}).get("fb_perf"))
+        if fl and fl.get("scan_ovl", 0) > 0:
+            check("scan_ovl", p["name"], fl["scan_ovl"], "== 0", False, "P0")
+
+    if has_slo:
+        # Stability invariants as part of SLO
+        check("smmu_err_delta", "overall", inv.get("smmu_err_delta", 0), "== 0", int(inv.get("smmu_err_delta", 0)) == 0, "P0")
+        check("new_ips", "overall", inv.get("new_ips", 0), "== 0", int(inv.get("new_ips", 0)) == 0, "P0")
+        check("pid_drift", "overall", inv.get("pid_drift") or {}, "== {}", not bool(inv.get("pid_drift")), "P0")
+
+        if slo.get("fail_on_phase_error", True):
+            err_phases: list[str] = []
+            for p in phases:
+                ex = p.get("extra") or {}
+                if ex.get("error"):
+                    err_phases.append(p["name"])
+                    continue
+                failed_sub = False
+                for sub_k in ("media", "pm_sleep"):
+                    sub = ex.get(sub_k)
+                    if isinstance(sub, dict) and sub.get("ok") is False:
+                        failed_sub = True
+                        break
+                if not failed_sub:
+                    for sub_k in ("jank_bench", "fixture", "shell"):
+                        sub = ex.get(sub_k)
+                        if isinstance(sub, dict) and sub.get("rc") is not None and int(sub["rc"]) != 0:
+                            failed_sub = True
+                            break
+                if not failed_sub:
+                    la = ex.get("launch")
+                    if isinstance(la, dict) and la.get("frontmost_ms") is None:
+                        failed_sub = True
+                if not failed_sub:
+                    ui = ex.get("ui")
+                    if isinstance(ui, dict) and isinstance(ui.get("result"), dict) and ui["result"].get("ok") is False:
+                        failed_sub = True
+                if failed_sub:
+                    err_phases.append(p["name"])
+            check("phase_errors", "overall", err_phases, "== []", len(err_phases) == 0, "P0")
+
+        if meta.get("collector_error"):
+            check("collector_ok", "overall", str(meta["collector_error"]), "== None", False, "P0")
+
+        tg_meta = meta.get("thermal_gate") or {}
+        if tg_meta.get("enabled") and not tg_meta.get("passed", False):
+            check("thermal_cooldown_gate", "overall", tg_meta.get("reason") or "failed", "== passed", False, "P0")
+
+        if slo.get("require_clean_env"):
+            bg = meta.get("bg_noise_audit") or {}
+            clean = bool(bg.get("clean", False))
+            check("bg_noise_clean", "overall", clean, "== True", clean, "P1")
+
+        # Per-phase / scenario-level metric gates (apply scenario active SLOs only to benchmark phases;
+        # per-phase `slo` overrides scenario `slo` and setting a key to `null` disables it on that phase).
+        seen_metrics: set[str] = set()
+        phase_metric_keys = (
+            "min_fps",
+            "min_active_fps",
+            "min_native_fps",
+            "max_native_p99_ms",
+            "min_distinct_fps",
+            "max_p95_ms",
+            "max_p99_ms",
+            "max_dt_max_ms",
+            "max_jank12_pct",
+            "max_jank16_pct",
+            "max_jank33_pct",
+            "max_in2photon_p95_ms",
+            "max_touch_to_first_flip_ms",
+            "max_drop",
+            "min_perf_mhz_mean",
+            "min_prime_mhz_mean",
+            "max_switch_p50_ms",
+            "max_switch_p95_ms",
+            "max_switch_p99_ms",
+        )
+        fb_metric_keys = {
+            "min_fps", "min_active_fps", "min_distinct_fps",
+            "max_p95_ms", "max_p99_ms", "max_dt_max_ms",
+            "max_jank12_pct", "max_jank16_pct", "max_jank33_pct",
+            "max_in2photon_p95_ms", "max_touch_to_first_flip_ms", "max_drop",
+        }
+        jb_metric_keys = {"min_native_fps", "max_native_p99_ms"}
+        for p in phases:
+            pname = p["name"]
+            ex = p.get("extra") or {}
+            ptype = str(ex.get("type") or p.get("type") or "")
+            ph_slo = ex.get("slo") or {}
+            p_slo: dict[str, Any] = dict(slo)
+            for k, v in ph_slo.items():
+                if v is None:
+                    p_slo.pop(k, None)
+                else:
+                    p_slo[k] = v
+            is_active = _is_active_bench_phase(p) or bool(ph_slo)
+            fl = p.get("fluency") or summarize_fb_perf(ex.get("fb_perf"))
+            jb = p.get("jank_bench") or ex.get("jank_bench") or {}
+            phase_seen: set[str] = set()
+
+            if is_active and fl:
+                if "min_fps" in p_slo and fl.get("fps") is not None:
+                    seen_metrics.add("min_fps"); phase_seen.add("min_fps")
+                    thr = float(p_slo["min_fps"])
+                    check("min_fps", pname, fl["fps"], f">= {thr}", fl["fps"] >= thr, "P0")
+                if "min_active_fps" in p_slo and fl.get("active_fps") is not None:
+                    seen_metrics.add("min_active_fps"); phase_seen.add("min_active_fps")
+                    thr = float(p_slo["min_active_fps"])
+                    check("min_active_fps", pname, fl["active_fps"], f">= {thr}", fl["active_fps"] >= thr, "P0")
+                if "min_distinct_fps" in p_slo and fl.get("distinct_fps") is not None:
+                    seen_metrics.add("min_distinct_fps"); phase_seen.add("min_distinct_fps")
+                    thr = float(p_slo["min_distinct_fps"])
+                    check("min_distinct_fps", pname, fl["distinct_fps"], f">= {thr}", fl["distinct_fps"] >= thr, "P1")
+                if "max_p95_ms" in p_slo and fl.get("frame_p95_ms") is not None:
+                    seen_metrics.add("max_p95_ms"); phase_seen.add("max_p95_ms")
+                    thr = float(p_slo["max_p95_ms"])
+                    check("max_p95_ms", pname, fl["frame_p95_ms"], f"<= {thr}", fl["frame_p95_ms"] <= thr, "P1")
+                if "max_p99_ms" in p_slo and fl.get("fps_p99_ms") is not None:
+                    seen_metrics.add("max_p99_ms"); phase_seen.add("max_p99_ms")
+                    thr = float(p_slo["max_p99_ms"])
+                    check("max_p99_ms", pname, fl["fps_p99_ms"], f"<= {thr}", fl["fps_p99_ms"] <= thr, "P0")
+                if "max_dt_max_ms" in p_slo and fl.get("dt_max_ms") is not None:
+                    seen_metrics.add("max_dt_max_ms"); phase_seen.add("max_dt_max_ms")
+                    thr = float(p_slo["max_dt_max_ms"])
+                    check("max_dt_max_ms", pname, fl["dt_max_ms"], f"<= {thr}", fl["dt_max_ms"] <= thr, "P1")
+                if "max_jank12_pct" in p_slo and fl.get("jank12_pct") is not None:
+                    seen_metrics.add("max_jank12_pct"); phase_seen.add("max_jank12_pct")
+                    thr = float(p_slo["max_jank12_pct"])
+                    check("max_jank12_pct", pname, fl["jank12_pct"], f"<= {thr}%", fl["jank12_pct"] <= thr, "P1")
+                if "max_jank16_pct" in p_slo and fl.get("jank16_pct") is not None:
+                    seen_metrics.add("max_jank16_pct"); phase_seen.add("max_jank16_pct")
+                    thr = float(p_slo["max_jank16_pct"])
+                    check("max_jank16_pct", pname, fl["jank16_pct"], f"<= {thr}%", fl["jank16_pct"] <= thr, "P0")
+                if "max_jank33_pct" in p_slo and fl.get("jank33_pct") is not None:
+                    seen_metrics.add("max_jank33_pct"); phase_seen.add("max_jank33_pct")
+                    thr = float(p_slo["max_jank33_pct"])
+                    check("max_jank33_pct", pname, fl["jank33_pct"], f"<= {thr}%", fl["jank33_pct"] <= thr, "P0")
+                if "max_in2photon_p95_ms" in p_slo and fl.get("in2photon_p95_ms") is not None:
+                    seen_metrics.add("max_in2photon_p95_ms"); phase_seen.add("max_in2photon_p95_ms")
+                    thr = float(p_slo["max_in2photon_p95_ms"])
+                    check("max_in2photon_p95_ms", pname, fl["in2photon_p95_ms"], f"<= {thr}", fl["in2photon_p95_ms"] <= thr, "P1")
+                if "max_touch_to_first_flip_ms" in p_slo and fl.get("touch_to_first_flip_ms") is not None:
+                    seen_metrics.add("max_touch_to_first_flip_ms"); phase_seen.add("max_touch_to_first_flip_ms")
+                    thr = float(p_slo["max_touch_to_first_flip_ms"])
+                    check("max_touch_to_first_flip_ms", pname, fl["touch_to_first_flip_ms"], f"<= {thr}", fl["touch_to_first_flip_ms"] <= thr, "P1")
+                if "max_drop" in p_slo and fl.get("drop") is not None:
+                    seen_metrics.add("max_drop"); phase_seen.add("max_drop")
+                    thr = int(p_slo["max_drop"])
+                    check("max_drop", pname, fl["drop"], f"<= {thr}", int(fl["drop"]) <= thr, "P0")
+
+            if is_active and jb:
+                if "min_native_fps" in p_slo and jb.get("avg_fps") is not None:
+                    seen_metrics.add("min_native_fps"); phase_seen.add("min_native_fps")
+                    thr = float(p_slo["min_native_fps"])
+                    check("min_native_fps", pname, float(jb["avg_fps"]), f">= {thr}", float(jb["avg_fps"]) >= thr, "P0")
+                if "max_native_p99_ms" in p_slo and jb.get("p99_ms") is not None:
+                    seen_metrics.add("max_native_p99_ms"); phase_seen.add("max_native_p99_ms")
+                    thr = float(p_slo["max_native_p99_ms"])
+                    check("max_native_p99_ms", pname, float(jb["p99_ms"]), f"<= {thr}", float(jb["p99_ms"]) <= thr, "P0")
+
+            if is_active:
+                perf_m = (p.get("cpu_perf_mhz") or {}).get("mean")
+                if "min_perf_mhz_mean" in p_slo and perf_m is not None:
+                    seen_metrics.add("min_perf_mhz_mean"); phase_seen.add("min_perf_mhz_mean")
+                    thr = float(p_slo["min_perf_mhz_mean"])
+                    check("min_perf_mhz_mean", pname, perf_m, f">= {thr}", perf_m >= thr, "P1")
+                prime_m = (p.get("cpu_prime_mhz") or {}).get("mean")
+                if "min_prime_mhz_mean" in p_slo and prime_m is not None:
+                    seen_metrics.add("min_prime_mhz_mean"); phase_seen.add("min_prime_mhz_mean")
+                    thr = float(p_slo["min_prime_mhz_mean"])
+                    check("min_prime_mhz_mean", pname, prime_m, f">= {thr}", prime_m >= thr, "P1")
+                sw_lat = p.get("switch_latency_ms") or {}
+                if "max_switch_p50_ms" in p_slo and sw_lat.get("p50") is not None:
+                    seen_metrics.add("max_switch_p50_ms"); phase_seen.add("max_switch_p50_ms")
+                    thr = float(p_slo["max_switch_p50_ms"])
+                    check("max_switch_p50_ms", pname, sw_lat["p50"], f"<= {thr}", float(sw_lat["p50"]) <= thr, "P1")
+                if "max_switch_p95_ms" in p_slo and sw_lat.get("p95") is not None:
+                    seen_metrics.add("max_switch_p95_ms"); phase_seen.add("max_switch_p95_ms")
+                    thr = float(p_slo["max_switch_p95_ms"])
+                    check("max_switch_p95_ms", pname, sw_lat["p95"], f"<= {thr}", float(sw_lat["p95"]) <= thr, "P1")
+                if "max_switch_p99_ms" in p_slo and sw_lat.get("p99") is not None:
+                    seen_metrics.add("max_switch_p99_ms"); phase_seen.add("max_switch_p99_ms")
+                    thr = float(p_slo["max_switch_p99_ms"])
+                    check("max_switch_p99_ms", pname, sw_lat["p99"], f"<= {thr}", float(sw_lat["p99"]) <= thr, "P1")
+
+                # Per-phase fail-closed: any phase-level required metric (or expected fb_perf/jank_bench/
+                # telemetry metric on this active phase) that was missing fails on this phase!
+                expects_fb = bool(ex.get("fb_perf_expected")) or (ptype in ("interactive_loop", "soak_loop", "jank_bench", "media_play"))
+                expects_jb = (ptype == "jank_bench")
+                tick_metric_keys = {"min_perf_mhz_mean", "min_prime_mhz_mean"}
+                for req_k in phase_metric_keys:
+                    if req_k in phase_seen:
+                        continue
+                    if ph_slo.get(req_k) is not None:
+                        check(req_k, pname, "MISSING", f"required ({ph_slo[req_k]})", False, "P0")
+                    elif p_slo.get(req_k) is not None:
+                        if (
+                            (req_k in fb_metric_keys and expects_fb)
+                            or (req_k in jb_metric_keys and expects_jb)
+                            or (req_k in tick_metric_keys and (expects_fb or expects_jb))
+                        ):
+                            check(req_k, pname, "MISSING", f"required ({p_slo[req_k]})", False, "P0")
+
+            tmax = (p.get("tsens_max_c") or {}).get("max")
+            if "max_tsens_c" in p_slo and tmax is not None:
+                seen_metrics.add("max_tsens_c")
+                thr = float(p_slo["max_tsens_c"])
+                check("max_tsens_c", pname, tmax, f"<= {thr}", tmax <= thr, "P1")
+            sw_max = (p.get("swapins_per_s") or {}).get("max")
+            if "max_swapins_per_s" in p_slo and sw_max is not None:
+                seen_metrics.add("max_swapins_per_s")
+                thr = float(p_slo["max_swapins_per_s"])
+                check("max_swapins_per_s", pname, sw_max, f"<= {thr}", sw_max <= thr, "P1")
+            mf_min = (p.get("mem_free_pct") or {}).get("min")
+            if "min_mem_free_pct" in p_slo and mf_min is not None:
+                seen_metrics.add("min_mem_free_pct")
+                thr = float(p_slo["min_mem_free_pct"])
+                check("min_mem_free_pct", pname, mf_min, f">= {thr}%", mf_min >= thr, "P1")
+
+        # Soak trend gates
+        if soak:
+            if "max_wired_slope_mb_per_min" in slo and soak.get("wired_mb_slope_per_min") is not None:
+                seen_metrics.add("max_wired_slope_mb_per_min")
+                thr = float(slo["max_wired_slope_mb_per_min"])
+                val = float(soak["wired_mb_slope_per_min"])
+                check("wired_mb_slope_per_min", "soak", val, f"<= {thr}", val <= thr, "P1")
+            if "max_windowserver_slope_mb_per_min" in slo and soak.get("windowserver_rss_slope_per_min") is not None:
+                seen_metrics.add("max_windowserver_slope_mb_per_min")
+                thr = float(slo["max_windowserver_slope_mb_per_min"])
+                val = float(soak["windowserver_rss_slope_per_min"])
+                check("windowserver_rss_slope_per_min", "soak", val, f"<= {thr}", val <= thr, "P1")
+            if "max_perf_degradation_pct" in slo and soak.get("perf_mhz_degradation_pct") is not None:
+                seen_metrics.add("max_perf_degradation_pct")
+                thr = float(slo["max_perf_degradation_pct"])
+                val = float(soak["perf_mhz_degradation_pct"])
+                check("perf_mhz_degradation_pct", "soak", val, f"<= {thr}%", val <= thr, "P1")
+
+        # Fail closed: any declared scenario-level metric gate that had zero observations fails!
+        required_metric_keys = (
+            "min_fps",
+            "min_active_fps",
+            "min_native_fps",
+            "max_native_p99_ms",
+            "min_distinct_fps",
+            "max_p95_ms",
+            "max_p99_ms",
+            "max_dt_max_ms",
+            "max_jank12_pct",
+            "max_jank16_pct",
+            "max_jank33_pct",
+            "max_in2photon_p95_ms",
+            "max_touch_to_first_flip_ms",
+            "max_drop",
+            "min_perf_mhz_mean",
+            "min_prime_mhz_mean",
+            "max_switch_p50_ms",
+            "max_switch_p95_ms",
+            "max_switch_p99_ms",
+            "max_tsens_c",
+            "max_swapins_per_s",
+            "min_mem_free_pct",
+            "max_wired_slope_mb_per_min",
+            "max_windowserver_slope_mb_per_min",
+            "max_perf_degradation_pct",
+        )
+        for req_k in required_metric_keys:
+            if slo.get(req_k) is not None and req_k not in seen_metrics:
+                check(req_k, "overall", "MISSING", f"required ({slo[req_k]})", False, "P0")
+
+    failed = [c for c in checks if not c["passed"]]
+    return {
+        "enabled": has_slo or bool(checks),
+        "passed": len(failed) == 0,
+        "failed_count": len(failed),
+        "total_checks": len(checks),
+        "checks": checks,
+    }
+
+
 def extract_preconditions(report: dict[str, Any]) -> dict[str, Any]:
     """Return normalized precondition snapshot (with backward-compatible fallback)."""
     meta = report.get("meta") or {}
@@ -1236,6 +2106,8 @@ def extract_preconditions(report: dict[str, Any]) -> dict[str, Any]:
         pre["colorspace"] = str(meta["colorspace"])
     if "thermal_gov" not in pre and "gov" in tg_s:
         pre["thermal_gov"] = int(tg_s["gov"])
+    if "start_shell_c" not in pre and tg_s.get("shell_c") is not None:
+        pre["start_shell_c"] = float(tg_s["shell_c"])
     if "sample_on_spike" not in pre and "sample_on_spike" in meta:
         pre["sample_on_spike"] = bool(meta["sample_on_spike"])
     if "interval_s" not in pre and "interval_s" in meta:
@@ -1245,12 +2117,18 @@ def extract_preconditions(report: dict[str, Any]) -> dict[str, Any]:
     return pre
 
 
-def diff_runs(base: dict[str, Any], curr: dict[str, Any]) -> dict[str, Any]:
+def diff_runs(
+    base: dict[str, Any],
+    curr: dict[str, Any],
+    *,
+    allow_diff_keys: set[str] | None = None,
+) -> dict[str, Any]:
     """Compare two `report.json` dicts phase-by-phase with precondition contamination checks."""
     base_meta = base.get("meta") or {}
     curr_meta = curr.get("meta") or {}
     base_pre = extract_preconditions(base)
     curr_pre = extract_preconditions(curr)
+    allowed = allow_diff_keys or set()
 
     warnings: list[dict[str, str]] = []
     critical_keys = (
@@ -1263,13 +2141,23 @@ def diff_runs(base: dict[str, Any], curr: dict[str, Any]) -> dict[str, Any]:
         "colorspace",
         "freq_gov",
         "thermal_gov",
+        "power_mode",
+        "thermal_profile",
+        "amp_busy",
+        "opd_dispidle",
+        "opd_quiet",
+        "opd_tuned_active",
         "ddr_auto",
         "ddr_kbps",
         "idle_mode",
+        "power_source",
+        "lightweight",
         "sample_on_spike",
         "chg_susp",
     )
     for k in critical_keys:
+        if k in allowed:
+            continue
         if k in base_pre and k in curr_pre and base_pre[k] is not None and curr_pre[k] is not None:
             if base_pre[k] != curr_pre[k]:
                 warnings.append(
@@ -1280,6 +2168,45 @@ def diff_runs(base: dict[str, Any], curr: dict[str, Any]) -> dict[str, Any]:
                         "message": f"关键前置状态 `{k}` 不一致: Baseline={base_pre[k]} vs Current={curr_pre[k]}（不可直接归因对比）",
                     }
                 )
+    # Thermal start & background noise parity checks
+    if "start_shell_c" not in allowed and base_pre.get("start_shell_c") is not None and curr_pre.get("start_shell_c") is not None:
+        shell_diff = abs(float(base_pre["start_shell_c"]) - float(curr_pre["start_shell_c"]))
+        if shell_diff >= 4.0:
+            warnings.append(
+                {
+                    "code": "THERMAL_START_SKEW",
+                    "severity": "ERROR",
+                    "key": "start_shell_c",
+                    "message": (
+                        f"起始壳温差异过大 ({shell_diff:.1f}°C ≥ 4.0°C): "
+                        f"Baseline={base_pre['start_shell_c']}°C vs Current={curr_pre['start_shell_c']}°C（热余温污染，请加 `--wait-cool`）"
+                    ),
+                }
+            )
+        elif shell_diff >= 2.0:
+            warnings.append(
+                {
+                    "code": "THERMAL_START_SKEW",
+                    "severity": "WARN",
+                    "key": "start_shell_c",
+                    "message": (
+                        f"起始壳温存在偏移 ({shell_diff:.1f}°C): "
+                        f"Baseline={base_pre['start_shell_c']}°C vs Current={curr_pre['start_shell_c']}°C"
+                    ),
+                }
+            )
+    if "bg_noise_detected" not in allowed and base_pre.get("bg_noise_detected") is not None and curr_pre.get("bg_noise_detected") is not None:
+        if bool(base_pre["bg_noise_detected"]) != bool(curr_pre["bg_noise_detected"]):
+            warnings.append(
+                {
+                    "code": "BG_NOISE_MISMATCH",
+                    "severity": "ERROR",
+                    "key": "bg_noise_detected",
+                    "message": (
+                        f"系统后台噪声状态不一致: Baseline={base_pre['bg_noise_detected']} vs Current={curr_pre['bg_noise_detected']}（单侧存在索引/分析后台干扰）"
+                    ),
+                }
+            )
     for label, s_meta, s_pre in (("Baseline", base_meta, base_pre), ("Current", curr_meta, curr_pre)):
         b_iso = s_meta.get("battery_isolation") or {}
         b_susp = s_meta.get("batt_suspend") or {}
@@ -1364,7 +2291,35 @@ def diff_runs(base: dict[str, Any], curr: dict[str, Any]) -> dict[str, Any]:
                         "message": f"阶段 `{name}` 时长差异过大: {bdur:.1f}s vs {cdur:.1f}s ({ratio:.1f}×)，均值可能受空载尾期稀释",
                     }
                 )
+        b_fl = bp.get("fluency") or summarize_fb_perf((bp.get("extra") or {}).get("fb_perf"))
+        c_fl = cp.get("fluency") or summarize_fb_perf((cp.get("extra") or {}).get("fb_perf"))
         metrics = {
+            "fb_fps": (_g(b_fl, ("fps",)), _g(c_fl, ("fps",))),
+            "fb_active_fps": (_g(b_fl, ("active_fps",)), _g(c_fl, ("active_fps",))),
+            "fb_distinct_fps": (_g(b_fl, ("distinct_fps",)), _g(c_fl, ("distinct_fps",))),
+            "fb_p50_ms": (_g(b_fl, ("frame_p50_ms",)), _g(c_fl, ("frame_p50_ms",))),
+            "fb_p95_ms": (_g(b_fl, ("frame_p95_ms",)), _g(c_fl, ("frame_p95_ms",))),
+            "fb_p99_ms": (_g(b_fl, ("fps_p99_ms",)), _g(c_fl, ("fps_p99_ms",))),
+            "fb_dt_max_ms": (_g(b_fl, ("dt_max_ms",)), _g(c_fl, ("dt_max_ms",))),
+            "fb_p99_equiv_fps": (_g(b_fl, ("p99_equiv_fps",)), _g(c_fl, ("p99_equiv_fps",))),
+            "fb_jank12_pct": (_g(b_fl, ("jank12_pct",)), _g(c_fl, ("jank12_pct",))),
+            "fb_jank16_pct": (_g(b_fl, ("jank16_pct",)), _g(c_fl, ("jank16_pct",))),
+            "fb_jank33_pct": (_g(b_fl, ("jank33_pct",)), _g(c_fl, ("jank33_pct",))),
+            "fb_in2p50_ms": (_g(b_fl, ("in2photon_p50_ms",)), _g(c_fl, ("in2photon_p50_ms",))),
+            "fb_in2p95_ms": (_g(b_fl, ("in2photon_p95_ms",)), _g(c_fl, ("in2photon_p95_ms",))),
+            "fb_fence_max_us": (_g(b_fl, ("fence_max_us",)), _g(c_fl, ("fence_max_us",))),
+            "fb_latch_max_us": (_g(b_fl, ("latch_max_us",)), _g(c_fl, ("latch_max_us",))),
+            "fb_drop": (_g(b_fl, ("drop",)), _g(c_fl, ("drop",))),
+            "native_avg_fps": (_g(bp, ("jank_bench", "avg_fps")), _g(cp, ("jank_bench", "avg_fps"))),
+            "native_p99_ms": (_g(bp, ("jank_bench", "p99_ms")), _g(cp, ("jank_bench", "p99_ms"))),
+            "switch_p50_ms": (_g(bp, ("switch_latency_ms", "p50")), _g(cp, ("switch_latency_ms", "p50"))),
+            "switch_p95_ms": (_g(bp, ("switch_latency_ms", "p95")), _g(cp, ("switch_latency_ms", "p95"))),
+            "switch_p99_ms": (_g(bp, ("switch_latency_ms", "p99")), _g(cp, ("switch_latency_ms", "p99"))),
+            "ui_hangs": (_g(bp, ("ui_hangs",)), _g(cp, ("ui_hangs",))),
+            "cpu_perf_mhz_mean": (_g(bp, ("cpu_perf_mhz", "mean")), _g(cp, ("cpu_perf_mhz", "mean"))),
+            "cpu_prime_mhz_mean": (_g(bp, ("cpu_prime_mhz", "mean")), _g(cp, ("cpu_prime_mhz", "mean"))),
+            "gpu_mhz_mean": (_g(bp, ("gpu_mhz", "mean")), _g(cp, ("gpu_mhz", "mean"))),
+            "ddr_mb_s_mean": (_g(bp, ("ddr_mb_s", "mean")), _g(cp, ("ddr_mb_s", "mean"))),
             "tsens_max_c": (_g(bp, ("tsens_max_c", "max")), _g(cp, ("tsens_max_c", "max"))),
             "tsens_mean_c": (_g(bp, ("tsens_max_c", "mean")), _g(cp, ("tsens_max_c", "mean"))),
             "slope_c_per_min": (_g(bp, ("tsens_slope_c_per_min",)), _g(cp, ("tsens_slope_c_per_min",))),
@@ -1373,6 +2328,9 @@ def diff_runs(base: dict[str, Any], curr: dict[str, Any]) -> dict[str, Any]:
             "gpu_busy_mean": (_g(bp, ("gpu_busy_pct", "mean")), _g(cp, ("gpu_busy_pct", "mean"))),
             "c4_pct_mean": (_g(bp, ("c4_pct", "mean")), _g(cp, ("c4_pct", "mean"))),
             "mem_free_pct_min": (_g(bp, ("mem_free_pct", "min")), _g(cp, ("mem_free_pct", "min"))),
+            "mem_wired_mb_max": (_g(bp, ("mem_wired_mb", "max")), _g(cp, ("mem_wired_mb", "max"))),
+            "swapins_per_s_max": (_g(bp, ("swapins_per_s", "max")), _g(cp, ("swapins_per_s", "max"))),
+            "pageins_per_s_max": (_g(bp, ("pageins_per_s", "max")), _g(cp, ("pageins_per_s", "max"))),
             "launch_first_frame_ms": (_g(bp, ("extra", "launch", "first_frame_ms")), _g(cp, ("extra", "launch", "first_frame_ms"))),
             "launch_settle_ms": (_g(bp, ("extra", "launch", "settle_ms")), _g(cp, ("extra", "launch", "settle_ms"))),
         }
@@ -1582,10 +2540,31 @@ def load_scenario(path: Path, variables: dict[str, str] | None = None) -> dict[s
     if variables:
         merged.update(variables)
 
+    def _coerce_scalar(raw: str) -> Any:
+        s = raw.strip()
+        if s.lower() == "true":
+            return True
+        if s.lower() == "false":
+            return False
+        if re.fullmatch(r"-?\d+", s):
+            return int(s)
+        if re.fullmatch(r"-?\d+\.\d+", s):
+            return float(s)
+        return raw
+
     def _subst(obj: Any) -> Any:
         if isinstance(obj, str):
+            exact = re.fullmatch(r"\{\{([a-zA-Z0-9_]+)\}\}", obj)
+            if exact:
+                key = exact.group(1)
+                if key not in merged:
+                    raise ValueError(f"Unresolved template variable '{{{{{key}}}}}' in {path}")
+                return _coerce_scalar(merged[key])
             for k, v in merged.items():
                 obj = obj.replace(f"{{{{{k}}}}}", v)
+            rem = re.findall(r"\{\{[^}]+\}\}", obj)
+            if rem:
+                raise ValueError(f"Unresolved template variable(s) {rem} in {path}")
             return obj
         if isinstance(obj, list):
             return [_subst(x) for x in obj]
@@ -1700,3 +2679,301 @@ class SpikeDetector:
             self.last_trigger_ts = ts
             return "; ".join(reasons)
         return None
+
+
+# ---------------------------------------------------------------------------
+# ABBA interleaved statistical aggregation & watch-to-scenario distillation
+# ---------------------------------------------------------------------------
+
+_ABBA_METRIC_PATHS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("fb_fps", ("fluency", "fps")),
+    ("fb_active_fps", ("fluency", "active_fps")),
+    ("fb_distinct_fps", ("fluency", "distinct_fps")),
+    ("fb_p95_ms", ("fluency", "frame_p95_ms")),
+    ("fb_p99_ms", ("fluency", "fps_p99_ms")),
+    ("fb_dt_max_ms", ("fluency", "dt_max_ms")),
+    ("fb_p99_equiv_fps", ("fluency", "p99_equiv_fps")),
+    ("fb_jank12_pct", ("fluency", "jank12_pct")),
+    ("fb_jank16_pct", ("fluency", "jank16_pct")),
+    ("fb_jank33_pct", ("fluency", "jank33_pct")),
+    ("fb_in2p50_ms", ("fluency", "in2photon_p50_ms")),
+    ("fb_in2p95_ms", ("fluency", "in2photon_p95_ms")),
+    ("fb_drop", ("fluency", "drop")),
+    ("native_avg_fps", ("jank_bench", "avg_fps")),
+    ("native_p99_ms", ("jank_bench", "p99_ms")),
+    ("switch_p50_ms", ("switch_latency_ms", "p50")),
+    ("switch_p95_ms", ("switch_latency_ms", "p95")),
+    ("switch_p99_ms", ("switch_latency_ms", "p99")),
+    ("ui_hangs", ("ui_hangs",)),
+    ("cpu_perf_mhz_mean", ("cpu_perf_mhz", "mean")),
+    ("cpu_prime_mhz_mean", ("cpu_prime_mhz", "mean")),
+    ("gpu_mhz_mean", ("gpu_mhz", "mean")),
+    ("ddr_mb_s_mean", ("ddr_mb_s", "mean")),
+    ("tsens_max_c", ("tsens_max_c", "max")),
+    ("est_total_mw_mean", ("est_total_mw", "mean")),
+    ("swapins_per_s_max", ("swapins_per_s", "max")),
+    ("mem_free_pct_min", ("mem_free_pct", "min")),
+)
+
+
+def _extract_phase_metric(phase: dict[str, Any], path: tuple[str, ...]) -> float | None:
+    if path[0] == "fluency" and "fluency" not in phase:
+        fb = (phase.get("extra") or {}).get("fb_perf")
+        if fb:
+            phase = dict(phase)
+            phase["fluency"] = summarize_fb_perf(fb)
+    cur: Any = phase
+    for k in path:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(k)
+    return float(cur) if cur is not None else None
+
+
+def aggregate_abba_runs(
+    runs: list[dict[str, Any]],
+    *,
+    a_name: str = "A",
+    b_name: str = "B",
+    allow_diff_keys: set[str] | None = None,
+) -> dict[str, Any]:
+    """Aggregate interleaved ABBA runs (`A1, B1, B2, A2, ...`) into median/spread deltas.
+
+    Each item in `runs` must have `{"variant": "A"|"B", "tag": str, "report": dict}`.
+    Uses `diff_runs(..., allow_diff_keys=...)` against the first run to detect accidental
+    precondition contamination or thermal drift between the first and second halves.
+    """
+    a_runs = [r for r in runs if r.get("variant") == "A"]
+    b_runs = [r for r in runs if r.get("variant") == "B"]
+    allowed = set(allow_diff_keys or ())
+
+    warnings: list[dict[str, Any]] = []
+    if len(a_runs) < 1 or len(b_runs) < 1:
+        warnings.append(
+            {
+                "severity": "ERROR",
+                "code": "ABBA_INCOMPLETE",
+                "message": f"需要至少各 1 轮 A/B 样本（当前 A={len(a_runs)}, B={len(b_runs)}）",
+            }
+        )
+
+    # Check cross-run precondition parity across all pairs (allowing intentional diff keys)
+    if len(runs) >= 2:
+        seen_err: set[tuple[str, str, str]] = set()
+        for i in range(len(runs)):
+            for j in range(i + 1, len(runs)):
+                d = diff_runs(runs[i]["report"], runs[j]["report"], allow_diff_keys=allowed)
+                for w in d.get("warnings") or []:
+                    if w["severity"] == "ERROR":
+                        sig = (str(w.get("code")), str(w.get("key")), str(runs[j].get("tag")))
+                        if sig in seen_err:
+                            continue
+                        seen_err.add(sig)
+                        warnings.append(
+                            {
+                                "severity": "ERROR",
+                                "code": w["code"],
+                                "run": f"#{j + 1}:{runs[j].get('tag')}",
+                                "key": w.get("key"),
+                                "message": f"Run #{i + 1} vs #{j + 1} ({runs[j].get('tag')}): {w['message']}",
+                            }
+                        )
+    # Also verify within-variant parity WITH allow_diff_keys=empty (e.g. B1 vs B2 must keep same varied knob!)
+    for v_lbl, v_group in (("A", a_runs), ("B", b_runs)):
+        for j in range(1, len(v_group)):
+            d_in = diff_runs(v_group[0]["report"], v_group[j]["report"], allow_diff_keys=set())
+            for w in d_in.get("warnings") or []:
+                if w["severity"] == "ERROR":
+                    warnings.append(
+                        {
+                            "severity": "ERROR",
+                            "code": "ABBA_WITHIN_VARIANT_MISMATCH",
+                            "run": f"{v_lbl}:{v_group[j].get('tag')}",
+                            "key": w.get("key"),
+                            "message": f"组内一致性失败 ({v_lbl}: {v_group[0].get('tag')} vs {v_group[j].get('tag')}): {w['message']}",
+                        }
+                    )
+
+    # Thermal drift check: compare average start_shell_c of first half vs second half
+    shells = [extract_preconditions(r["report"]).get("start_shell_c") for r in runs]
+    valid_shells = [float(s) for s in shells if s is not None]
+    thermal_drift_c: float | None = None
+    if len(valid_shells) >= 2:
+        mid = len(valid_shells) // 2
+        early_mean = statistics.mean(valid_shells[:mid])
+        late_mean = statistics.mean(valid_shells[mid:])
+        thermal_drift_c = round(late_mean - early_mean, 2)
+        if abs(thermal_drift_c) >= 2.5:
+            warnings.append(
+                {
+                    "severity": "WARN",
+                    "code": "ABBA_THERMAL_DRIFT",
+                    "message": (
+                        f"ABBA 前后半程起始壳温漂移 {thermal_drift_c:+.2f}°C "
+                        f"(前半均 {early_mean:.1f}°C vs 后半均 {late_mean:.1f}°C)"
+                    ),
+                }
+            )
+
+    # Collect union of phase names preserving order
+    phase_names: list[str] = []
+    for r in runs:
+        for ph in r["report"].get("phases") or []:
+            nm = ph.get("name")
+            if nm and nm not in phase_names:
+                phase_names.append(nm)
+
+    def _agg(vals: list[float]) -> dict[str, float | int | None]:
+        if not vals:
+            return {"n": 0, "median": None, "mean": None, "min": None, "max": None}
+        return {
+            "n": len(vals),
+            "median": round(statistics.median(vals), 2),
+            "mean": round(statistics.mean(vals), 2),
+            "min": round(min(vals), 2),
+            "max": round(max(vals), 2),
+        }
+
+    phase_results: list[dict[str, Any]] = []
+    for pname in phase_names:
+        metrics_out: dict[str, Any] = {}
+        for mname, path in _ABBA_METRIC_PATHS:
+            av: list[float] = []
+            bv: list[float] = []
+            for r in a_runs:
+                ph = next((p for p in (r["report"].get("phases") or []) if p.get("name") == pname), None)
+                if ph:
+                    v = _extract_phase_metric(ph, path)
+                    if v is not None:
+                        av.append(v)
+            for r in b_runs:
+                ph = next((p for p in (r["report"].get("phases") or []) if p.get("name") == pname), None)
+                if ph:
+                    v = _extract_phase_metric(ph, path)
+                    if v is not None:
+                        bv.append(v)
+            if not av and not bv:
+                continue
+            sa = _agg(av)
+            sb = _agg(bv)
+            delta = None
+            delta_pct = None
+            if sa["median"] is not None and sb["median"] is not None:
+                delta = round(float(sb["median"]) - float(sa["median"]), 2)
+                if abs(float(sa["median"])) > 1e-6:
+                    delta_pct = round((delta / float(sa["median"])) * 100.0, 1)
+            metrics_out[mname] = {
+                "a": sa,
+                "b": sb,
+                "delta_median": delta,
+                "delta_pct": delta_pct,
+            }
+        phase_results.append({"phase": pname, "metrics": metrics_out})
+
+    comparable = not any(w["severity"] == "ERROR" for w in warnings)
+    return {
+        "a_name": a_name,
+        "b_name": b_name,
+        "order": [f"{r.get('variant')}:{r.get('tag')}" for r in runs],
+        "run_count": len(runs),
+        "a_count": len(a_runs),
+        "b_count": len(b_runs),
+        "comparable": comparable,
+        "thermal_drift_c": thermal_drift_c,
+        "warnings": warnings,
+        "phases": phase_results,
+    }
+
+
+def distill_scenario_from_run(
+    report: dict[str, Any],
+    ticks: list[dict[str, Any]],
+    *,
+    name: str = "distilled_multiapp",
+    duration_s: int = 120,
+) -> dict[str, Any]:
+    """Distill a recorded `watch` / manual run into a reproducible L2 concurrent stress scenario."""
+    meta = report.get("meta") or {}
+    phases = report.get("phases") or []
+
+    # Estimate observed CPU concurrency, memory footprint, and top user apps
+    cpu_users = [float((tk.get("top_header") or {}).get("cpu_user_pct") or 0.0) for tk in ticks]
+    mean_user_pct = statistics.mean(cpu_users) if cpu_users else 35.0
+    # Convert total %user (out of 100% system across 8 cores) into approximate worker count
+    est_cores = max(1, min(6, int(round((mean_user_pct / 100.0) * 8.0 * 0.75)) or 2))
+
+    used_mbs = [float((tk.get("top_header") or {}).get("mem_used_mb") or 0.0) for tk in ticks if (tk.get("top_header") or {}).get("mem_used_mb")]
+    cmprs_mbs = [float((tk.get("top_header") or {}).get("mem_compressor_mb") or 0.0) for tk in ticks if (tk.get("top_header") or {}).get("mem_compressor_mb")]
+    # Target resident hog MB (bounded safely to 1024..5120 MB on 12 GiB OPD2515)
+    obs_pressure_mb = (statistics.mean(used_mbs) * 0.45) if used_mbs else 2560.0
+    if cmprs_mbs and max(cmprs_mbs) >= 500.0:
+        obs_pressure_mb = max(obs_pressure_mb, 3584.0)
+    mem_hog_mb = int(max(1024, min(5120, round(obs_pressure_mb / 256.0) * 256)))
+
+    # Extract non-system frontmost apps seen during watch
+    ignore_apps = {"WindowServer", "Finder", "loginwindow", "Dock", "ControlCenter", "SystemUIServer", "OPDTouchControl", ""}
+    seen_front: list[str] = []
+    for tk in ticks:
+        fm = str(tk.get("frontmost") or "").strip()
+        if fm and fm not in ignore_apps and fm not in seen_front:
+            seen_front.append(fm)
+    switch_apps = seen_front[:3] if len(seen_front) >= 2 else ["Safari", "Notes", "Terminal"]
+
+    bg: list[dict[str, Any]] = [
+        {"type": "mem_hog", "name": "bg_ram_pressure", "mb": mem_hog_mb, "touch_interval_s": 5},
+        {"type": "cpu_pulse", "name": "bg_cpu_concurrency", "workers": est_cores, "duty_pct": 65, "period_ms": 200},
+    ]
+    # Add light IO bursts if disk writes were observed
+    disk_ops = [int((tk.get("top_header") or {}).get("disk_write_ops") or 0) for tk in ticks]
+    if disk_ops and max(disk_ops) >= 20:
+        bg.append({"type": "io_burst", "name": "bg_ufs_burst", "mb": 32, "interval_s": 8})
+
+    return {
+        "name": name,
+        "description": (
+            f"Distilled from run '{meta.get('tag', 'watch')}' "
+            f"(user_cpu~{mean_user_pct:.0f}%, bg_workers={est_cores}, mem_hog={mem_hog_mb}MB, apps={switch_apps})"
+        ),
+        "profile": "interactive_perf",
+        "power_source": "battery",
+        "lightweight": True,
+        "fixtures": ["scroll_feed.html", "glass_dashboard.html"],
+        "background_workloads": bg,
+        "slo": {
+            "min_active_fps": 50.0,
+            "max_p99_ms": 22.0,
+            "max_jank33_pct": 3.0,
+            "max_ui_hangs": 0,
+            "max_swapins_per_s": 60.0,
+        },
+        "phases": [
+            {
+                "name": "open_local_feed",
+                "type": "open_fixture",
+                "fixture": "scroll_feed.html",
+                "query": "cards=900&js_ms=1.2",
+                "app": "Safari",
+                "post_wait_s": 4,
+            },
+            {
+                "name": "interactive_multiapp_loop",
+                "type": "interactive_loop",
+                "target_hz": 60,
+                "duration_s": max(30, int(duration_s)),
+                "fb_perf": True,
+                "sys_trace_ms": 200,
+                "hang_check": True,
+                "hang_check_apps": ["Safari"],
+                "switch_apps": switch_apps,
+                "actions": [
+                    {"op": "swipe", "direction": "up", "distance": 0.45, "ms": 220},
+                    {"op": "sleep", "ms": 1200},
+                    {"op": "swipe", "direction": "up", "distance": 0.45, "ms": 220},
+                    {"op": "sleep", "ms": 1200},
+                    {"op": "swipe", "direction": "down", "distance": 0.45, "ms": 220},
+                    {"op": "sleep", "ms": 1200},
+                ],
+            },
+        ],
+    }
+

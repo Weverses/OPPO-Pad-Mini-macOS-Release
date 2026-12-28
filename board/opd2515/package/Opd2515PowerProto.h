@@ -407,16 +407,45 @@ inline void computeBatteryPower(int32_t vbatUv, int32_t rawIbatUa, Opd2515Batter
 }
 
 // ============================================================================
-// 4. Display `fb perf` O(1) Histogram Math (docs/13 P2)
+// 4. Display `fb perf` O(1) Segmented Histogram Math (docs/13 P2 + V2 Long-Tail)
 // ============================================================================
-constexpr uint32_t kFbDtBins         = 128u;   // 0..31.75 ms in 250 us steps
+// Segmented 3-tier frame-time histogram (total 228 bins = 912 B static BSS, O(1)):
+//   - Tier 0 (bins   0..127): [  0,  32 ms) @ 250 us  (128 bins; exact 120Hz/60Hz precision)
+//   - Tier 1 (bins 128..195): [ 32, 100 ms) @   1 ms  ( 68 bins; catches dropped frames / hitches)
+//   - Tier 2 (bins 196..227): [100, 260 ms) @   5 ms  ( 32 bins; catches severe stutters / UI stalls)
+constexpr uint32_t kFbDtTier0Bins    = 128u;
+constexpr uint32_t kFbDtTier1Bins    = 68u;
+constexpr uint32_t kFbDtTier2Bins    = 32u;
+constexpr uint32_t kFbDtBins         = kFbDtTier0Bins + kFbDtTier1Bins + kFbDtTier2Bins; // 228
 constexpr uint32_t kFbDtBucketUs     = 250u;
-constexpr uint32_t kFbIdleGapUs      = 100000u; // >100 ms = idle gap, excluded from frame-time histogram
-constexpr uint32_t kFbIn2pBins       = 64u;    // 0..63 ms in 1 ms steps
+constexpr uint32_t kFbDtTier0EndUs   = 32000u;
+constexpr uint32_t kFbDtTier1EndUs   = 100000u;
+constexpr uint32_t kFbDtTier1StepUs  = 1000u;
+constexpr uint32_t kFbDtTier2StepUs  = 5000u;
+constexpr uint32_t kFbIdleGapUs      = 260000u; // >260 ms = idle pause (keeps 100-260 ms real stutters in hist!)
+constexpr uint32_t kFbIn2pBins       = 256u;    // 0..255 ms in 1 ms steps (captures touch-to-first-flip tail)
+constexpr uint32_t kFbIn2pMaxUs      = 256000u;
 
 inline uint32_t fbDtToBin(uint32_t dtUs) {
-    uint32_t b = dtUs / kFbDtBucketUs;
+    if (dtUs < kFbDtTier0EndUs) {
+        return dtUs / kFbDtBucketUs;
+    }
+    if (dtUs < kFbDtTier1EndUs) {
+        return kFbDtTier0Bins + (dtUs - kFbDtTier0EndUs) / kFbDtTier1StepUs;
+    }
+    uint32_t b = (kFbDtTier0Bins + kFbDtTier1Bins) + (dtUs - kFbDtTier1EndUs) / kFbDtTier2StepUs;
     return (b >= kFbDtBins) ? (kFbDtBins - 1u) : b;
+}
+
+inline uint32_t fbDtBinMidUs(uint32_t bin) {
+    if (bin < kFbDtTier0Bins) {
+        return bin * kFbDtBucketUs + (kFbDtBucketUs / 2u);
+    }
+    if (bin < kFbDtTier0Bins + kFbDtTier1Bins) {
+        return kFbDtTier0EndUs + (bin - kFbDtTier0Bins) * kFbDtTier1StepUs + (kFbDtTier1StepUs / 2u);
+    }
+    uint32_t b2 = (bin >= kFbDtBins) ? (kFbDtBins - 1u) : bin;
+    return kFbDtTier1EndUs + (b2 - (kFbDtTier0Bins + kFbDtTier1Bins)) * kFbDtTier2StepUs + (kFbDtTier2StepUs / 2u);
 }
 
 inline uint32_t fbIn2pToBin(uint32_t deltaUs) {
@@ -424,7 +453,7 @@ inline uint32_t fbIn2pToBin(uint32_t deltaUs) {
     return (b >= kFbIn2pBins) ? (kFbIn2pBins - 1u) : b;
 }
 
-// Compute percentile (e.g. pct=50, 95, 99) in microseconds directly over static histogram without stack copy
+// Compute percentile (e.g. pct=50, 95, 99) in microseconds directly over a linear histogram without stack copy
 inline uint32_t fbHistPercentileUs(const uint32_t *bins, uint32_t numBins, uint32_t bucketUs, uint32_t pct) {
     uint64_t total = 0;
     for (uint32_t i = 0; i < numBins; ++i) total += bins[i];
@@ -439,6 +468,23 @@ inline uint32_t fbHistPercentileUs(const uint32_t *bins, uint32_t numBins, uint3
         }
     }
     return (numBins - 1u) * bucketUs;
+}
+
+// Compute percentile in microseconds over the 3-tier segmented dtHist (O(1), zero stack copy)
+inline uint32_t fbDtHistPercentileUs(const uint32_t *bins, uint32_t pct) {
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < kFbDtBins; ++i) total += bins[i];
+    if (total == 0) return 0u;
+    uint64_t target = (total * pct + 99u) / 100u;
+    if (target == 0) target = 1u;
+    uint64_t acc = 0;
+    for (uint32_t i = 0; i < kFbDtBins; ++i) {
+        acc += bins[i];
+        if (acc >= target) {
+            return fbDtBinMidUs(i);
+        }
+    }
+    return fbDtBinMidUs(kFbDtBins - 1u);
 }
 
 // Compute tenths of FPS (e.g. 1200 = 120.0 fps) from count and window duration in ms
@@ -551,20 +597,21 @@ inline const ThermalPolicyParams &thermalPolicyParams(uint8_t profile) {
     // Calibrated from real OPD2515 Wave 1 runs:
     // - GPU smooth 1-OPP thermalCapOpp settles with 0 sawtooth: Balanced 86/81 C (~7.89 W,
     //   975 MHz flat, 1951.7 GFLOPS) vs Perf 98/93 C (~9.06 W, 1053 MHz avg, 2104.7 GFLOPS).
-    // - CPU two-stage soft/hot caps sit at 80/86/92 C (mcap 2800/2500 MHz) in Balanced and
-    //   84/89/95 C (mcap disabled) in Perf, while keeping 105/112/114 C safety floors intact.
+    // - CPU two-stage soft/hot caps align with Stock Android .310 (95 C HW dyntj wall,
+    //   105/112/114 C DT trips): Balanced 86/90/94 C (mcap 2800/2500 MHz), Perf 88/92/95 C,
+    //   Free 90/93/96 C, while keeping 105/112/114 C safety floors and charging limits intact.
     static constexpr ThermalPolicyParams kBalanced = {
-        800, 860, 920,
-        { 880, 960, 1060 },
-        860,
+        860, 900, 940,
+        { 940, 1000, 1060 },
+        900,
         { 2800000u, 2500000u },
         0,
         true, 860, 810,
         { 0u, 826u, 646u, 403u },
     };
     static constexpr ThermalPolicyParams kPerf = {
-        840, 890, 950,
-        { 940, 1020, 1080 },
+        880, 920, 950,
+        { 960, 1020, 1080 },
         920,
         { 0u, 0u },
         -20,
@@ -625,15 +672,18 @@ inline uint32_t scmiLevelAtMostKhz(const ScmiPerfLevel *levels, uint32_t count, 
     return best;
 }
 
-// How warm the tablet is for charging, 0..3. A profile for the processor can make charging more careful, never less: the die counts by the balanced
-// limits or by the profile's own, whichever is stricter, and the case as it is. (With the legacy profile the governor does not read the sensors at
-// the case; it takes the battery's temperature plus 2 C, here too.)
+// How warm the tablet is for charging, 0..3. A profile for the processor can make charging more careful, never less: the die counts by fixed
+// conservative limits (88/96/106 C) or by the profile's own, whichever is stricter, and the case as it is. (With the legacy profile the governor
+// does not read the sensors at the case; it takes the battery's temperature plus 2 C, here too.)
 struct ChargeHeat {
     int32_t gear;            // of the case, -1 = none
-    uint8_t die, dieOwn;     // by the balanced limits, by those of the profile in force
+    uint8_t die, dieOwn;     // by the fixed charging floor, by those of the profile in force
     void init() { gear = -1; die = dieOwn = 0u; }
     void stepDie(int32_t hottestDeciC, bool unseen, uint8_t profile) {
-        die    = unseen ? 3u : diePressureStepProfile(hottestDeciC, die, thermalPolicyParams(kThermalProfileBalanced));
+        static constexpr ThermalPolicyParams kChargeDieFloor = {
+            800, 860, 920, { 880, 960, 1060 }, 860, { 0u, 0u }, 0, true, 860, 810, { 0u, 0u, 0u, 0u },
+        };
+        die    = unseen ? 3u : diePressureStepProfile(hottestDeciC, die, kChargeDieFloor);
         dieOwn = unseen ? 3u : diePressureStepProfile(hottestDeciC, dieOwn, thermalPolicyParams(profile));
     }
     void stepCase(int32_t caseDeciC) { gear = shellGearStep(gear, caseDeciC); }
@@ -699,6 +749,10 @@ struct ThermalBlind {
 };
 // The hottest sensor stands in for a group (middle cores, prime cores, GPU) whose own do not answer, or say nothing above zero.
 inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return group > 0 ? group : overall; }
+// Whether a group of cores has a reading of its own: a sensor is mapped (above kTsensInvalidDeciC) and it is not 0.0 or -0.1 C, what
+// a sensor without power or clock reads (the same values dieUnseen counts as empty).
+inline bool groupTempKnown(int32_t group) { return group > kTsensInvalidDeciC && group != 0 && group != -1; }
+inline int32_t groupOwnDeciC(const TsensSummary &s, uint32_t domain) { return domain == 0u ? s.perfMaxDeciC : s.primeMaxDeciC; }
 
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;
@@ -734,11 +788,38 @@ struct ThermalDomainCap {
                   int32_t hotDeciC  = kThermalHotDeciC, bool averaged = false) {
         if (tempDeciC <= kTsensInvalidDeciC) return;
 
-        // 1. Hard step-trip cap (matches OPD2515 DT 105/112/114 C + profile hot/cool hysteresis)
+        // Update rolling 96 ms history first so both Part 1 (when averaged=true) and Part 2
+        // share the same current 48 ms moving average without single-tick 5..11 C jitter ratcheting.
+        const int32_t t100 = (histCount >= kThermalCeilTicks) ? hist[histAt] : tempDeciC;
+        hist[histAt] = tempDeciC;
+        histAt = static_cast<uint8_t>((histAt + 1u) % kThermalCeilTicks);
+        if (histCount < kThermalCeilTicks) histCount++;
+
+        int32_t mean48 = tempDeciC;
+        if (histCount >= kThermalCeilTicks) {   // histAt is the oldest reading
+            mean48 = 0;
+            for (uint32_t k = kThermalCeilTicks / 2u; k < kThermalCeilTicks; ++k) {
+                mean48 += hist[(histAt + k) % kThermalCeilTicks];
+            }
+            mean48 /= static_cast<int32_t>(kThermalCeilTicks / 2u);
+        }
+
+        // 1. Hard step-trip cap (matches OPD2515 DT 105/112/114 C instantaneously + profile hot/cool hysteresis)
         if (tempDeciC >= kThermalFloorTripDeciC) {
             capIdx = 0u;
         } else if (tempDeciC >= kThermalAlertDeciC) {
             capIdx = (capIdx > 2u) ? (capIdx - 2u) : 0u;
+        } else if (averaged) {
+            // Below 105 C, filter single-tick TSENS spikes using the 48 ms moving average so
+            // transient 5..11 C hot-spot noise cannot ratchet capIdx down to 384..1267 MHz, while
+            // genuine sustained overheat (mean48 > hotDeciC) still retains full authority to 0.
+            if (isBase100ms && mean48 > hotDeciC) {
+                capIdx = (capIdx > 1u) ? (capIdx - 1u) : 0u;
+            } else if (mean48 < coolDeciC && capIdx < topSustainedIdx &&
+                       (nowMs >= lastCapRiseMs + 250ULL)) {
+                capIdx++;
+                lastCapRiseMs = nowMs;
+            }
         } else if (isBase100ms) {
             if (tempDeciC > hotDeciC) {
                 capIdx = (capIdx > 2u) ? (capIdx - 2u) : 0u;
@@ -761,14 +842,9 @@ struct ThermalDomainCap {
         prevTempDeciC = tempDeciC;
 
         // 2. 100 ms predictive slope ceiling (softDeciC -> hotDeciC linearly to ceilFloorIdx)
-        const int32_t t100 = (histCount >= kThermalCeilTicks) ? hist[histAt] : tempDeciC;
-        hist[histAt] = tempDeciC;
-        histAt = static_cast<uint8_t>((histAt + 1u) % kThermalCeilTicks);
-        if (histCount < kThermalCeilTicks) histCount++;
-
         const int32_t slope = (t100 > kTsensInvalidDeciC && tempDeciC > t100) ? (tempDeciC - t100) : 0;
         if (averaged) {
-            stepAveraged(tempDeciC, slope, nowMs, softDeciC, hotDeciC);
+            stepAveraged(tempDeciC, mean48, slope, nowMs, softDeciC, hotDeciC);
             return;
         }
         const int32_t pred  = tempDeciC + slope;
@@ -795,15 +871,9 @@ struct ThermalDomainCap {
     // readings for a trend and goes to the matching level at once: with one thread at work (72..87 C, limits from 90 on) the clock fell from 3.4 to
     // 2.0 GHz every 1.4 s and crept back, 2.7 GHz on average (traced 2026-12-24). Here the ceiling moves in single levels until the mean of the last
     // 48 ms lies just below the soft limit, and stays there. Three levels per tick when one reading is at the hot limit or on its way there, as far as
-    // that is more than such a jump. Part 1 stays as it is behind it.
+    // that is more than such a jump.
     static constexpr int32_t kAheadBelow = 20, kAheadFar = 30, kAheadJump = 120;   // deci-C
-    void stepAveraged(int32_t tempDeciC, int32_t slope, uint64_t nowMs, int32_t softDeciC, int32_t hotDeciC) {
-        int32_t mean = tempDeciC;
-        if (histCount >= kThermalCeilTicks) {   // histAt is the oldest reading
-            mean = 0;
-            for (uint32_t k = kThermalCeilTicks / 2u; k < kThermalCeilTicks; ++k) mean += hist[(histAt + k) % kThermalCeilTicks];
-            mean /= static_cast<int32_t>(kThermalCeilTicks / 2u);
-        }
+    void stepAveraged(int32_t tempDeciC, int32_t mean, int32_t slope, uint64_t nowMs, int32_t softDeciC, int32_t hotDeciC) {
         const int32_t goal = softDeciC - kAheadBelow, single = tempDeciC + (slope > kAheadJump ? slope - kAheadJump : 0);
         uint32_t by = 0u;
         if (single >= hotDeciC)              by = 3u;
@@ -876,12 +946,23 @@ inline uint32_t screenOffCeiling(const ScmiPerfLevel *levels, uint32_t count,
     return cap < ceiling ? cap : ceiling;
 }
 
+// The screen-off clocks for work in the dark (cpu.dark) need the group's own temperature: a sensor without power looks like a cool cluster.
+inline bool darkBusyAllowed(const TsensSummary &s, uint32_t domain, bool dark, bool enabled) {
+    return dark && enabled && groupTempKnown(groupOwnDeciC(s, domain));
+}
+
 // How far the processor may go, the user's choice (kern.opd2515.power_mode). None: nobody has chosen, only the governor's own limits.
 enum PowerMode : uint32_t { kPowerStock = 0u, kPowerSaver = 1u, kPowerFree = 2u, kPowerNone = 3u };
 constexpr uint32_t kPowerAtStart = kPowerNone;
 constexpr uint32_t kStockHoldKhz[kScmiMaxDomains] = { 2361600u, 2227200u };   // where the stock system holds a lasting load
 constexpr uint32_t kSaverCapKhz[kScmiMaxDomains]  = { 1900800u, 1862400u };   // 57 % of the top clock for about a quarter of its current (OPPO's power table)
 constexpr uint32_t kSaverGpuMhz[4] = { 826u, 826u, 646u, 403u };              // by thermal pressure, as ThermalPolicyParams::gpuShellCapMhz
+// Soft predictive ceiling floor per profile/domain: Balanced/Perf/Free hold Stock Android's steady floor
+// (2361.6 / 2227.2 MHz); Legacy keeps 1996.8 MHz. Hard capIdx (> dieHot, >= 105/112/114 C) & shell caps still step down to 384 MHz.
+inline uint32_t thermalCeilFloorKhz(uint8_t profile, uint32_t domain) {
+    if (profile == kThermalProfileLegacy || domain >= kScmiMaxDomains) return kThermalCeilFloorKhz;
+    return kStockHoldKhz[domain];
+}
 // own: the profile chosen by hand (kern.opd2515.thermal_profile). It is in force without a mode, also after one.
 inline uint8_t powerModeProfile(uint32_t mode, uint8_t own) {
     return mode == kPowerNone ? own : mode == kPowerFree ? kThermalProfileFree : kThermalProfileBalanced;
@@ -966,7 +1047,7 @@ inline bool tuneNumber(const char *text, uint32_t lo, uint32_t hi, uint32_t &out
 // The user's own limits on top of a profile (0 = the profile's). dieC: where the processor steps down; gpuC: where the GPU does. The case
 // limits and the emergency shutdown stay as they are, and no limit is higher than that of the freest profile, unless the user
 // has moved the processor's own limiter up as well (wallC, stock 95): then the last step down still comes 1 C before it. A limiter set to 90 C
-// or less may act before the governor takes its first step (80 C in the balanced profile, up to 90 C elsewhere).
+// or less may act before the governor takes its first step (86 C in the balanced profile, up to 90 C elsewhere).
 // The case: how many degrees later its steps begin than the profile says, at most 5. The freest profile then begins at about 50 C, 11 C later than
 // the balanced one, too hot to hold.
 constexpr uint32_t kCaseMoreMaxC = 5u;
@@ -998,11 +1079,238 @@ struct CpuGovDomainState {
     uint32_t uiFloorTicks;
 };
 
+// Reconcile governor software OPP index with hardware after pm-sleep / manual freq changes.
+// Prevents the pm-sleep wake trap where curIdx stays stale while silicon sits at 384 MHz (idx 0),
+// causing `next != prev` to skip scmiFastSet() indefinitely.
+inline void cpuGovSyncDomainIdx(CpuGovDomainState &st, uint32_t hwIdx) {
+    st.curIdx     = hwIdx;
+    st.quietTicks = 0u;
+}
+
+inline bool cpuGovShouldWriteScmi(uint32_t prevIdx, uint32_t nextIdx,
+                                  uint32_t wantLevel, uint32_t hwCurLevel,
+                                  bool forceSync) {
+    return forceSync || (nextIdx != prevIdx) || (wantLevel != hwCurLevel);
+}
+
+// Fast-loop elastic burst tracker (Phase 2 M2-A, aligned with Stock Android .310 3.13-3.80 GHz):
+// Grants up to 2.0s bounded burst window when die < policy limit (default 95.0 C) && shell < 41.0 C
+// during touch, app-switch, or heavy redraw bursts. Leaky-bucket budget refills at 2/3x when not
+// bursting (including during screenOff so the first touch after wake has fresh budget) and requires
+// >= 600 ms recovery after exhaustion (~40% max sustained duty cycle under continuous triggering).
+// Strictly off at lit idle.
+struct InteractiveBurstConfig {
+    uint32_t maxBurstMs     = 2000u;
+    uint32_t rearmMs        = 600u;
+    uint32_t triggerHoldMs  = 500u;
+    int32_t  maxDieDeciC    = 950;   // < 95.0 C (below SM8845P HW dyntj wall)
+    int32_t  maxShellDeciC  = 410;   // < 41.0 C (shellGear < 8, shellPressure == 0)
+};
+
+inline int32_t interactiveBurstMaxDieDeciC(const ThermalPolicyParams &pol, uint32_t tuneDieC) {
+    int32_t lim = 950;
+    if (tuneDieC != 0u && pol.boostMaxTempDeciC > kTsensInvalidDeciC && pol.boostMaxTempDeciC < lim) {
+        lim = pol.boostMaxTempDeciC;
+    } else if (pol.dieHotDeciC > kTsensInvalidDeciC && pol.dieHotDeciC + 30 < lim) {
+        lim = pol.dieHotDeciC + 30;
+    }
+    return lim;
+}
+
+struct InteractiveBurstState {
+    uint32_t budgetMs;
+    uint32_t holdRemainMs;
+    bool     active;
+    bool     coolingDown;
+    uint32_t burstTicks;
+    uint32_t activations;
+
+    void init(uint32_t maxMs = 2000u) {
+        budgetMs     = maxMs;
+        holdRemainMs = 0u;
+        active       = false;
+        coolingDown  = false;
+        burstTicks   = 0u;
+        activations  = 0u;
+    }
+};
+
+inline bool interactiveBurstStep(const InteractiveBurstConfig &cfg,
+                                 InteractiveBurstState &st,
+                                 uint32_t dtMs,
+                                 bool enabled,
+                                 bool screenOff,
+                                 bool shutdownLatched,
+                                 int32_t dieDeciC,
+                                 int32_t shellDeciC,
+                                 bool hardCapTripped,
+                                 bool triggerEvent,
+                                 bool demandActive,
+                                 bool thermalPressureActive = false) {
+    if (!enabled || shutdownLatched || hardCapTripped) {
+        st.active = false;
+        st.holdRemainMs = 0u;
+        return false;
+    }
+    if (screenOff) {
+        st.active = false;
+        st.holdRemainMs = 0u;
+        const uint32_t add = (dtMs * 2u) / 3u;
+        st.budgetMs = (st.budgetMs + add < cfg.maxBurstMs) ? (st.budgetMs + add) : cfg.maxBurstMs;
+        if (st.coolingDown && st.budgetMs >= cfg.rearmMs) st.coolingDown = false;
+        return false;
+    }
+    const bool thermalOk = !thermalPressureActive &&
+                           (dieDeciC > kTsensInvalidDeciC && dieDeciC < cfg.maxDieDeciC) &&
+                           (shellDeciC <= kTsensInvalidDeciC || shellDeciC < cfg.maxShellDeciC);
+    if (!thermalOk) {
+        st.active = false;
+        st.holdRemainMs = 0u;
+        const uint32_t add = (dtMs * 2u) / 3u;
+        st.budgetMs = (st.budgetMs + add < cfg.maxBurstMs) ? (st.budgetMs + add) : cfg.maxBurstMs;
+        if (st.coolingDown && st.budgetMs >= cfg.rearmMs) st.coolingDown = false;
+        return false;
+    }
+
+    if (triggerEvent) {
+        st.holdRemainMs = cfg.triggerHoldMs;
+    } else if (st.holdRemainMs > dtMs) {
+        st.holdRemainMs -= dtMs;
+    } else {
+        st.holdRemainMs = 0u;
+    }
+
+    const bool wantBurst = (st.holdRemainMs > 0u) && demandActive;
+    if (wantBurst && !st.coolingDown && st.budgetMs >= dtMs) {
+        if (!st.active) st.activations++;
+        st.active = true;
+        st.burstTicks++;
+        st.budgetMs -= dtMs;
+        if (st.budgetMs < dtMs) {
+            st.budgetMs = 0u;
+            st.coolingDown = true;
+        }
+    } else {
+        st.active = false;
+        const uint32_t add = (dtMs * 2u) / 3u;
+        st.budgetMs = (st.budgetMs + add < cfg.maxBurstMs) ? (st.budgetMs + add) : cfg.maxBurstMs;
+        if (st.coolingDown && st.budgetMs >= cfg.rearmMs) {
+            st.coolingDown = false;
+        }
+    }
+    return st.active;
+}
+
+// Debounced continuous-render Perf floor (Phase 2 M2-A, fixes G0 inter-frame dip to 1444 MHz):
+// Requires >= 4 consecutive 12 ms ticks (48 ms) of continuous display flips so lit-idle &
+// 1-frame cursor blinks NEVER trigger it (zero IFPC / idle power regression).
+struct ActiveRenderFloorState {
+    uint8_t  flipStreak;
+    uint16_t holdMs;
+    bool     active;
+    uint32_t floorTicks;
+
+    void init() { flipStreak = 0u; holdMs = 0u; active = false; floorTicks = 0u; }
+};
+
+inline uint32_t activeRenderFloorKhz(ActiveRenderFloorState &st,
+                                     uint32_t dtMs,
+                                     bool enabled,
+                                     bool screenOff,
+                                     uint8_t pressure,
+                                     bool shutdownLatched,
+                                     bool fastSwapActive,
+                                     uint32_t floorKhz = 1996800u) {
+    if (!enabled || screenOff || shutdownLatched || pressure >= 2u) {
+        st.flipStreak = 0u;
+        st.holdMs = 0u;
+        st.active = false;
+        return 0u;
+    }
+    if (fastSwapActive) {
+        if (st.flipStreak < 4u) st.flipStreak++;
+        if (st.flipStreak >= 4u) {
+            st.active = true;
+            st.holdMs = 150u;
+        }
+    } else {
+        st.flipStreak = 0u;
+        if (st.holdMs > dtMs) {
+            st.holdMs = static_cast<uint16_t>(st.holdMs - dtMs);
+        } else {
+            st.holdMs = 0u;
+            st.active = false;
+        }
+    }
+    if (st.active) {
+        st.floorTicks++;
+        return floorKhz;
+    }
+    return 0u;
+}
+
+// Pure per-domain cap composition shared by Opd2515ThermalPower.cpp and Gate C host tests.
+// Guarantees burst NEVER bypasses explicit user limits (gUserCpuCapKhz, freq mcap override, ownHold).
+struct CpuDomainBurstCaps {
+    uint32_t effShellCap;
+    uint32_t maxBoostIdx;
+    bool     allowBoost;
+};
+
+inline bool burstLiftsCpuBounce(bool inputActive, bool burstActive, bool ownHold) {
+    return inputActive || (burstActive && !ownHold);
+}
+
+inline CpuDomainBurstCaps computeCpuDomainBurstCaps(const ScmiPerfLevel *levels,
+                                                    uint32_t numLevels,
+                                                    uint32_t domain,
+                                                    uint32_t topSustainedIdx,
+                                                    uint32_t shellCapIdx,
+                                                    uint32_t userCapKhz,
+                                                    uint32_t bgCapPerfKhz,
+                                                    uint32_t modeIdx,
+                                                    uint32_t mcHotCapKhz,
+                                                    bool mcHotCapUserOverride,
+                                                    bool allCoreHot,
+                                                    bool ownHold,
+                                                    bool burstActive,
+                                                    bool turbo,
+                                                    bool pacedOff,
+                                                    int32_t ownDeciC) {   // groupOwnDeciC(): the boost needs the cluster's own reading
+    uint32_t effShellCap = burstActive ? topSustainedIdx : shellCapIdx;
+    const uint32_t uidx = (userCapKhz > 0u)
+        ? scmiLevelAtMostKhz(levels, numLevels, userCapKhz)
+        : numLevels;
+    if (userCapKhz > 0u && uidx < effShellCap) {
+        effShellCap = uidx;
+    }
+    if (domain == 0u && bgCapPerfKhz > 0u && !burstActive) {
+        const uint32_t bidx = scmiLevelAtMostKhz(levels, numLevels, bgCapPerfKhz);
+        if (bidx < effShellCap) effShellCap = bidx;
+    }
+    if (modeIdx < effShellCap) effShellCap = modeIdx;
+    uint32_t maxBoostIdx = (modeIdx > topSustainedIdx) ? modeIdx : topSustainedIdx;
+    if (userCapKhz > 0u && uidx < maxBoostIdx) {
+        maxBoostIdx = uidx;
+    }
+    const bool applyMcCap = allCoreHot && !ownHold && (!burstActive || mcHotCapUserOverride) && (mcHotCapKhz > 0u);
+    if (applyMcCap) {
+        const uint32_t midx = scmiLevelAtMostKhz(levels, numLevels, mcHotCapKhz);
+        if (midx < effShellCap) effShellCap = midx;
+        if (midx < maxBoostIdx) maxBoostIdx = midx;
+    }
+    const bool allowBoost = !pacedOff && (domain == 1u) && turbo && groupTempKnown(ownDeciC) &&
+                            ((burstActive && !mcHotCapUserOverride) || !(allCoreHot && mcHotCapKhz > 0u));
+    return { effShellCap, maxBoostIdx, allowBoost };
+}
+
 inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
                            const CpuGovConfig &cfg, CpuGovDomainState &st,
                            uint32_t busyPm, int32_t domTempDeciC,
                            uint32_t thermalCeilIdx, uint32_t shellCapIdx,
-                           uint8_t pressure, bool uiActive, bool shutdownLatched) {
+                           uint8_t pressure, bool uiActive, bool shutdownLatched,
+                           bool burstActive = false,
+                           int32_t elasticMaxTempDeciC = 950) {
     if (numLevels == 0u) return 0u;
     const uint32_t maxIdx = numLevels - 1u;
     uint32_t lim = cfg.topSustainedIdx;
@@ -1011,22 +1319,31 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
     if (shellCapIdx < lim)    lim = shellCapIdx;
     if (shutdownLatched)      lim = 0u;
 
-    const bool smooth = cfg.nonTouchSmooth && !uiActive;
+    const bool smooth = cfg.nonTouchSmooth && !uiActive && !burstActive;
 
-    // Prime 3.53-3.80 GHz Boost: allowed when cool, uncapped, pressure==0, burst (>82% busy).
-    // When nonTouchSmooth is active without touch/HID, stay within sustained ceiling (3436 MHz)
-    // to prevent single-tick 3.80 GHz spikes; touch/HID (uiActive) retains full 3.80 GHz boost.
+    // Prime 3.53-3.80 GHz Boost:
+    // - Normal path: cool (< boostMaxTempDeciC), uncapped, pressure==0, busy > 82%.
+    // - Elastic burst path (M2-A): bounded 2s fast-loop window with die < elasticMaxTempDeciC &&
+    //   shell < 41 C, strictly honoring user/thermal/mode caps (lim == cfg.topSustainedIdx and
+    //   maxBoostIdx <= user/mode cap).
     bool inBoost = false;
-    if (cfg.allowBoost && !smooth && !shutdownLatched && pressure == 0u &&
-        lim == cfg.topSustainedIdx && cfg.maxBoostIdx > lim &&
-        busyPm > 820u && domTempDeciC > kTsensInvalidDeciC && domTempDeciC < cfg.boostMaxTempDeciC) {
+    const bool normalBoost = (pressure == 0u && lim == cfg.topSustainedIdx &&
+                              busyPm > 820u && groupTempKnown(domTempDeciC) &&
+                              domTempDeciC < cfg.boostMaxTempDeciC);
+    const bool elasticBoost = (burstActive && pressure == 0u && lim == cfg.topSustainedIdx &&
+                               ((uiActive && busyPm >= 500u) || busyPm >= 600u) &&
+                               groupTempKnown(domTempDeciC) &&
+                               domTempDeciC < elasticMaxTempDeciC);
+    if (cfg.allowBoost && !smooth && !shutdownLatched &&
+        cfg.maxBoostIdx > lim && (normalBoost || elasticBoost)) {
         lim = (cfg.maxBoostIdx <= maxIdx) ? cfg.maxBoostIdx : maxIdx;
         inBoost = true;
     }
     const uint32_t curIdx = (st.curIdx <= maxIdx) ? st.curIdx : 0u;
     // Publish one bound for the entire tick, including intervening fast votes.
-    if (domTempDeciC > kThermalRiseGuardDeciC && lim > curIdx + kThermalRiseMaxStep)
-        lim = curIdx + kThermalRiseMaxStep;
+    const uint32_t maxRiseStep = burstActive ? 2u * kThermalRiseMaxStep : kThermalRiseMaxStep;
+    if (domTempDeciC > kThermalRiseGuardDeciC && lim > curIdx + maxRiseStep)
+        lim = curIdx + maxRiseStep;
     st.lastLimIdx = lim;
     const uint64_t curKhz = levels[curIdx].khz;
     const uint32_t effHeadroom =
@@ -1034,9 +1351,9 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
             ? cfg.nonTouchHeadroomPct
             : cfg.headroomPct;
     uint64_t wantKhz = (curKhz * static_cast<uint64_t>(busyPm) * static_cast<uint64_t>(effHeadroom)) / 100000ULL;
-    // Fast burst ramp: at >=75% busy (cold launch, dyld/cs-lazy, HEIC decode), jump at least 2x
-    // instead of creeping 1 OPP step per tick out of 384 MHz idle (suppressed when nonTouchSmooth).
-    if (!smooth && busyPm >= 750u && wantKhz < curKhz * 2ULL) {
+    // Fast burst ramp: at >=75% busy (cold launch, dyld/cs-lazy, HEIC decode) or elastic burst,
+    // jump at least 2x instead of creeping 1 OPP step per tick out of low clocks.
+    if (!smooth && (busyPm >= 750u || (burstActive && busyPm >= 550u)) && wantKhz < curKhz * 2ULL) {
         wantKhz = curKhz * 2ULL;
     }
 
@@ -1044,13 +1361,13 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
     while (next < lim && levels[next].khz < wantKhz) {
         next++;
     }
-    if (inBoost && busyPm > 880u) {
+    if (inBoost && (busyPm > 880u || (elasticBoost && busyPm >= 720u))) {
         next = lim; // full burst into 3.80 GHz boost tier
     }
 
     // UI Floor Boost (touch / display swap / HID key) OR heavy burst launch floor (>=75% busy),
     // yielding under thermal pressure. Eliminates the 384 MHz -> 2.19 GHz multi-tick cold-start lag.
-    if ((uiActive || (!smooth && busyPm >= 750u)) && cfg.uiFloorIdx > 0u && pressure < 2u && !shutdownLatched) {
+    if ((uiActive || burstActive || (!smooth && busyPm >= 750u)) && cfg.uiFloorIdx > 0u && pressure < 2u && !shutdownLatched) {
         uint32_t f = (cfg.uiFloorIdx < lim) ? cfg.uiFloorIdx : lim;
         if (pressure == 1u && f > cfg.yieldFloorIdx) f = cfg.yieldFloorIdx;
         if (next < f) {
@@ -1061,7 +1378,7 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
 
     if (next > lim) next = lim;
 
-    // Non-touch smooth upward slew cap (touch uiActive always bypasses this).
+    // Non-touch smooth upward slew cap (touch uiActive / elastic burst always bypass this).
     if (smooth && cfg.nonTouchMaxUpStep > 0u && next > curIdx + cfg.nonTouchMaxUpStep) {
         next = curIdx + cfg.nonTouchMaxUpStep;
     }
@@ -1096,24 +1413,30 @@ struct GpuDcvsState {
     uint8_t  downStreak;
     uint8_t  holdTicks;
     uint8_t  lastBusyPct;
+    bool     activeRender;
+    uint8_t  activeRenderStreak;
+    uint8_t  quietRenderStreak;
     uint32_t changes;
     uint64_t idleMs;
     uint64_t fullRunMs;
     uint64_t lastThermRiseMs;
 
     void init(uint32_t startOpp, uint32_t maxO = 17u, uint32_t uiFloor = 5u) {
-        curOpp          = (startOpp >= 1u && startOpp <= maxO) ? startOpp : 1u;
-        maxOpp          = maxO;
-        idleOpp         = 1u;
-        uiFloorOpp      = (uiFloor <= maxO) ? uiFloor : maxO;
-        thermalCapOpp   = maxO;
-        downStreak      = 0u;
-        holdTicks       = 0u;
-        lastBusyPct     = 0u;
-        changes         = 0u;
-        idleMs          = 0u;
-        fullRunMs       = 0u;
-        lastThermRiseMs = 0u;
+        curOpp             = (startOpp >= 1u && startOpp <= maxO) ? startOpp : 1u;
+        maxOpp             = maxO;
+        idleOpp            = 1u;
+        uiFloorOpp         = (uiFloor <= maxO) ? uiFloor : maxO;
+        thermalCapOpp      = maxO;
+        downStreak         = 0u;
+        holdTicks          = 0u;
+        lastBusyPct        = 0u;
+        activeRender       = false;
+        activeRenderStreak = 0u;
+        quietRenderStreak  = 0u;
+        changes            = 0u;
+        idleMs             = 0u;
+        fullRunMs          = 0u;
+        lastThermRiseMs    = 0u;
     }
 };
 
@@ -1491,9 +1814,46 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
     }
     st.fullRunMs = (busyPct >= 95u) ? (st.fullRunMs + spanMs) : 0u;
 
-    const uint64_t util = (targetUtilPct >= 25u && targetUtilPct <= 95u) ? targetUtilPct : 50u;
     const uint64_t curMhz = oppMhz[st.curOpp];
+    const uint64_t workMhz = (busyNs * curMhz) / spanNs; // clock-invariant GPU work rate (MHz-eq)
+    // Clock-invariant active-render tier: lit-idle and light/CPU-bound work (< 280 MHz-eq) keep
+    // targetUtilPct (default 85%, avoiding ACV perfmode trap and unnecessary GPU heat), while
+    // sustained heavy non-touch rendering (>= 280 MHz-eq for >= 2 ticks) switches to Android-aligned
+    // 55% utilization and exits with wide hysteresis (< 180 MHz-eq for >= 8 ticks or >= 80 ms idle)
+    // so OPP changes cannot self-cancel into oscillation.
+    if (st.idleMs >= 80ULL) {
+        st.activeRender       = false;
+        st.activeRenderStreak = 0u;
+        st.quietRenderStreak  = 0u;
+    } else if (workMhz >= 280ULL) {
+        st.quietRenderStreak = 0u;
+        if (!st.activeRender && ++st.activeRenderStreak >= 2u) {
+            st.activeRender       = true;
+            st.activeRenderStreak = 0u;
+        }
+    } else if (st.curOpp == 1u && fenceMoved && busyPct >= 46u) {
+        // Low-OPP escape: at 195 MHz, busyPct >= 46% (~90 MHz-eq) traps >=50 Hz / 120 Hz Metal
+        // post-wake rendering at 195 MHz because workMhz <= 195 < 280 never enters activeRender.
+        st.quietRenderStreak = 0u;
+        if (st.activeRenderStreak < 3u) ++st.activeRenderStreak;
+    } else if (st.curOpp == 2u && st.activeRender && fenceMoved && workMhz >= 65ULL) {
+        // Anti-ping-pong hysteresis at opp=2 (301 MHz): hold threshold (65 MHz-eq) is strictly
+        // below the 195 MHz entry threshold (~90 MHz-eq) so 60..190 MHz-eq steady loads never oscillate.
+        st.quietRenderStreak = 0u;
+    } else if (workMhz < 180ULL) {
+        st.activeRenderStreak = 0u;
+        if (st.activeRender && ++st.quietRenderStreak >= 8u) {
+            st.activeRender      = false;
+            st.quietRenderStreak = 0u;
+        }
+    } else {
+        st.activeRenderStreak = 0u;
+        st.quietRenderStreak  = 0u;
+    }
+    const uint64_t baseUtil = (targetUtilPct >= 25u && targetUtilPct <= 95u) ? targetUtilPct : 50u;
+    const uint64_t util = (st.activeRender && baseUtil > 55u) ? 55ULL : baseUtil;
     const uint64_t needMhz = (busyNs * curMhz * 100ULL) / (spanNs * util); // MHz for ~util% utilization
+    const bool holdOpp2Floor = (st.curOpp == 2u && st.activeRender && fenceMoved && workMhz >= 65ULL);
 
     uint32_t want = st.curOpp;
     if (st.fullRunMs >= 50ULL || (uiActive && busyPct > 85u)) {
@@ -1504,7 +1864,8 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
         if (!uiActive && up > st.curOpp + 2u) up = st.curOpp + 2u;
         want = up;
     } else if (active) {
-        if (st.curOpp > 1u && (needMhz * 10ULL) <= static_cast<uint64_t>(oppMhz[st.curOpp - 1u]) * 8ULL) {
+        if (!holdOpp2Floor && st.curOpp > 1u &&
+            (needMhz * 10ULL) <= static_cast<uint64_t>(oppMhz[st.curOpp - 1u]) * 8ULL) {
             const uint8_t needStreak = uiActive ? static_cast<uint8_t>(4u + st.holdTicks) : 2u;
             if (++st.downStreak >= needStreak) {
                 uint32_t step = (!uiActive && st.curOpp > 2u &&
@@ -1523,6 +1884,14 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
     // UI Floor Boost during touch/fast-swap (yields at pressure >= 2)
     if (uiActive && pressure < 2u && want < st.uiFloorOpp) {
         want = st.uiFloorOpp;
+    }
+    // Break 195 MHz (opp=1) 40-50 Hz starvation trap after >= 3 consecutive ticks (48 ms) of >=40% busy rendering
+    // and arm activeRender so opp=2 (301 MHz) holds steady instead of ping-ponging back to 195 MHz in 32 ms.
+    if (want == 1u && st.curOpp == 1u && st.activeRenderStreak >= 3u && pressure < 2u && st.maxOpp >= 2u) {
+        want = 2u;
+        st.activeRender = true;
+        st.activeRenderStreak = 0u;
+        st.quietRenderStreak = 0u;
     }
     // The owner's smallest clock (s6 tune gpu.min), while there is work and the case is cool. Every limit below still lowers it.
     if (leastMhz != 0u && pressure == 0u && st.idleMs < 200ULL) {
@@ -1827,6 +2196,14 @@ inline void ddrAutoSyncState(const DdrCpuAutoConfig &cfg,
             st.upStreak = 0u;
             st.downStreak = 0u;
         }
+    } else if (curKbps > cfg.lowKbps) {
+        // Intermediate tier (9.6/12.8 GB/s left over after toggling multi-tier off):
+        // mark state=2 so heavy/UFS load cleanly upshifts to highKbps and idle cools to lowKbps.
+        if (st.state != 2) {
+            st.state = 2;
+            st.upStreak = 0u;
+            st.downStreak = 0u;
+        }
     } else if (curKbps > 0u && st.state != 0) {
         st.state = 0;
         st.upStreak = 0u;
@@ -1836,6 +2213,127 @@ inline void ddrAutoSyncState(const DdrCpuAutoConfig &cfg,
 
 inline uint32_t ddrAcvDesiredMask(int8_t ddrState, uint32_t acvAutoMask) {
     return (ddrState == 1) ? (acvAutoMask & 0xfu) : 0u;
+}
+
+// ============================================================================
+// 12b. Phase 2 M2-B Multi-Tier Dynamic DDR/LLCC Scaling (4.8 -> 9.6 -> 12.8 -> 16.5 GB/s)
+//      Aligned with Stock Android .310 (2536-3381 MHz steady, 4780 MHz peak only) to eliminate
+//      16.5 GB/s + ACV pinning during medium/heavy multi-app workloads while strictly preserving
+//      the UFS 4.0 Gear 5 >= 9.6 GB/s data-integrity floor.
+// ============================================================================
+struct DdrMultiTierConfig {
+    uint32_t tierKbps[4]     = { 4800000u, 9600000u, 12800000u, 16500000u };
+    uint16_t tier1SumBusy    = 1400u; // >=1.4 cores -> 9.6 GB/s (~2.5-2.7 GHz)
+    uint16_t tier1SingleBusy = 850u;  // single saturated core (!gpuActive && !uiActive) -> 9.6 GB/s
+    uint16_t tier2SumBusy    = 3200u; // >=3.2 cores -> 12.8 GB/s (~3.1-3.2 GHz)
+    uint16_t tier3SumBusy    = 5600u; // >=5.6 cores extreme saturation -> 16.5 GB/s + ACV
+    uint8_t  gpuDeferPct     = 25u;
+    uint8_t  upStreakTicks   = 5u;    // 60 ms upshift debounce
+    uint8_t  upSingleTicks   = 10u;   // 120 ms single-core debounce
+    uint8_t  downStreakTicks = 40u;   // 480 ms step-down cooldown (1 tier at a time)
+    uint32_t acvPerfMask     = 4u;
+};
+
+inline int8_t ddrMultiTierForKbps(const DdrMultiTierConfig &cfg, uint32_t curKbps) {
+    if (curKbps == 0u) return -1;
+    if (curKbps >= cfg.tierKbps[3]) return 3;
+    if (curKbps >= cfg.tierKbps[2]) return 2;
+    if (curKbps >= cfg.tierKbps[1]) return 1;
+    return 0;
+}
+
+inline void ddrMultiTierSyncState(const DdrMultiTierConfig &cfg,
+                                  DdrAutoState &st,
+                                  uint32_t curKbps) {
+    const int8_t t = ddrMultiTierForKbps(cfg, curKbps);
+    if (t >= 0 && t != st.state) {
+        st.state      = t;
+        st.upStreak   = 0u;
+        st.downStreak = 0u;
+    }
+}
+
+inline uint32_t ddrMultiTierAcvMask(int8_t tier, uint32_t acvAutoMask) {
+    return (tier >= 3) ? (acvAutoMask & 0xfu) : 0u;
+}
+
+inline bool ddrOffShouldRelease(uint32_t curKbps, uint32_t lowKbps = 4800000u) {
+    return curKbps > lowKbps;
+}
+
+inline uint32_t ddrAutoStepMultiTier(const DdrMultiTierConfig &cfg,
+                                     DdrAutoState &st,
+                                     uint32_t busiestPerf,
+                                     uint32_t busiestPrime,
+                                     uint32_t sumBusyPm,
+                                     uint32_t gpuBusyPct,
+                                     bool uiActive = false,
+                                     bool ufsActive = false,
+                                     bool burstActive = false,
+                                     bool forceHigh = false) {
+    if (forceHigh) {
+        st.upStreak   = 0u;
+        st.downStreak = 0u;
+        return (st.state < 3) ? cfg.tierKbps[3] : 0u;
+    }
+    const uint32_t maxBusy = (busiestPerf >= busiestPrime) ? busiestPerf : busiestPrime;
+    const bool gpuActive   = (gpuBusyPct >= cfg.gpuDeferPct);
+
+    int8_t wantTier = 0;
+    bool singleOnly = false;
+    if (sumBusyPm >= cfg.tier3SumBusy || (burstActive && ufsActive && sumBusyPm >= cfg.tier2SumBusy)) {
+        wantTier = 3;
+    } else if ((gpuActive ? (sumBusyPm >= cfg.tier2SumBusy + 600u) : (sumBusyPm >= cfg.tier2SumBusy)) ||
+               (burstActive && sumBusyPm >= cfg.tier1SumBusy)) {
+        wantTier = 2;
+    } else if (ufsActive || sumBusyPm >= cfg.tier1SumBusy || (gpuActive && sumBusyPm >= 1000u)) {
+        wantTier = 1;
+    } else if (!gpuActive && !uiActive && maxBusy >= cfg.tier1SingleBusy) {
+        wantTier = 1;
+        singleOnly = true;
+    }
+
+    // UFS 4.0 Gear 5 P0 Data Integrity: immediately raise to >= 9.6 GB/s (Tier 1+) with 0 ticks lag,
+    // and NEVER allow stepping below Tier 1 while ufsActive. When already ABOVE wantTier (>= Tier 1),
+    // fall through so 16.5 -> 12.8 -> 9.6 GB/s step-down still proceeds cleanly even during periodic UFS I/O!
+    if (ufsActive) {
+        if (wantTier < 1) wantTier = 1;
+        if (st.state < wantTier) {
+            st.upStreak   = cfg.upSingleTicks;
+            st.downStreak = 0u;
+            return cfg.tierKbps[wantTier];
+        }
+    }
+
+    const int8_t curTier = (st.state < 0) ? 0 : st.state;
+    if (wantTier > curTier) {
+        const uint8_t need = singleOnly ? cfg.upSingleTicks : cfg.upStreakTicks;
+        if (st.upStreak < cfg.upSingleTicks) ++st.upStreak;
+        if (st.upStreak >= need) {
+            st.upStreak   = 0u;
+            st.downStreak = 0u;
+            return cfg.tierKbps[wantTier];
+        }
+        st.downStreak = (st.downStreak > 2u) ? static_cast<uint16_t>(st.downStreak - 2u) : 0u;
+        return 0u;
+    }
+
+    st.upStreak = 0u;
+    if (st.state > wantTier) {
+        if ((burstActive || ufsActive) && st.state <= 1) {
+            st.downStreak = 0u;
+            return 0u;
+        }
+        if (++st.downStreak >= cfg.downStreakTicks) {
+            st.downStreak = 0u;
+            // Step down cleanly one tier at a time (e.g. 16.5 -> 12.8 -> 9.6 -> 4.8 GB/s)
+            const int8_t nextTier = static_cast<int8_t>(st.state - 1);
+            return cfg.tierKbps[nextTier >= 0 ? nextTier : 0];
+        }
+    } else {
+        st.downStreak = 0u;
+    }
+    return 0u;
 }
 
 inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
@@ -1879,11 +2377,11 @@ inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
         }
     } else {
         st.upStreak = 0u;
-        if (st.state == 1) {
+        if (st.state == 1 || st.state == 2) {
             // K4.2 (docs/36): During active real touch/keyboard input bursts (`inputActive`),
             // hold DDR at 16.5 GB/s rather than thrashing 16.5 <-> 4.8 GB/s mid-burst.
             // Never triggers unsolicited upshift from state!=1 and leaves idle 100% unchanged!
-            if (inputActive) {
+            if (inputActive && st.state == 1) {
                 st.downStreak = 0u;
             } else if (++st.downStreak >= cfg.downStreakTicks) {
                 st.downStreak = 0u;
@@ -2149,9 +2647,14 @@ inline bool scaleVadc7ThermDeciC(uint16_t rawCode, int32_t &outDeciC) {
 
 // Select Stage 2 chassis shell temperature (deci-C) from physical board/OLED NTCs
 // with automatic fallback to battery + 2.0 C proxy when NTCs are disabled/invalid.
-    // Calibrated against live OPD2515 Android steady thermal snapshots: max(board_ntc_usr, oled_ntc_usr)
-    // tracks max(shell_front, shell_back) within ~0.2 C at idle (30.4 vs 30.6 C) and steady load (36.2 vs 36.4 C);
-    // under rapid transient bursts outer shell still leads board NTC (docs/34:395).
+//
+// Calibrated against Stock Android .310 virtual shell model (thermal_zones_trips.txt):
+//   oled_ntc=34.69C, board_ntc=37.11C -> shell_front=36.37C, shell_frame=36.13C, shell_back=35.90C.
+// Under sustained load internal PCB board_ntc leads outer OLED chassis by +6..+7 C (42.4 vs 35.8C):
+//   - board <= oled: return oled (outer skin leads)
+//   - board <= 47.0 C: 60% OLED + 40% board blend (tracks Android shell_frame/back, avoids false gear 8)
+//   - 47.0..48.0 C: linear smooth ramp from blended to full board_ntc
+//   - board >= 48.0 C: full board_ntc safety takeover (PCB thermal guard intact)
 inline int32_t selectChassisShellTempDeciC(bool ntcEnabled,
                                            bool boardValid, int32_t boardDeciC,
                                            bool oledValid, int32_t oledDeciC,
@@ -2163,13 +2666,46 @@ inline int32_t selectChassisShellTempDeciC(bool ntcEnabled,
         const bool oOk = oledValid  && plausible(oledDeciC);
         if (bOk || oOk) {
             if (outUsedNtc) *outUsedNtc = true;
-            if (bOk && oOk) return (boardDeciC >= oledDeciC) ? boardDeciC : oledDeciC;
+            if (bOk && oOk) {
+                if (boardDeciC <= oledDeciC) return oledDeciC;
+                if (boardDeciC >= 480) return boardDeciC;
+                const int32_t blended = (oledDeciC * 6 + boardDeciC * 4 + 5) / 10;
+                if (boardDeciC <= 470) return blended;
+                const int32_t t = boardDeciC - 470; // 1..9 deci-C linear ramp
+                return blended + ((boardDeciC - blended) * t + 5) / 10;
+            }
             return bOk ? boardDeciC : oledDeciC;
         }
     }
     if (outUsedNtc) *outUsedNtc = false;
     if (batValid) return (batCentiC / 10) + 20;
     return kTsensInvalidDeciC;
+}
+
+// Conservative shell temperature for charging thermal protection (always max(board, oled),
+// never relaxed by the 60/40 CPU/GPU shell blend).
+inline int32_t selectChargeShellTempDeciC(bool ntcEnabled,
+                                          bool boardValid, int32_t boardDeciC,
+                                          bool oledValid, int32_t oledDeciC,
+                                          bool batValid, int32_t batCentiC) {
+    const auto plausible = [](int32_t d) -> bool { return d >= 50 && d <= 950; };
+    if (ntcEnabled) {
+        const bool bOk = boardValid && plausible(boardDeciC);
+        const bool oOk = oledValid  && plausible(oledDeciC);
+        if (bOk && oOk) return (boardDeciC >= oledDeciC) ? boardDeciC : oledDeciC;
+        if (bOk) return boardDeciC;
+        if (oOk) return oledDeciC;
+    }
+    if (batValid) return (batCentiC / 10) + 20;
+    return kTsensInvalidDeciC;
+}
+
+inline uint32_t computePrimeUiHint(bool screenOff,
+                                   bool renderFloorActive,
+                                   bool burstActive,
+                                   bool inputActive) {
+    if (screenOff) return 0u;
+    return (renderFloorActive || burstActive || inputActive) ? 1u : 0u;
 }
 
 // ============================================================================
@@ -2656,13 +3192,9 @@ struct BatteryTimeEstimator {
             avgMa  = 0;
         }
 
-        if (ext && full) {
-            hasAvg = false;
-            avgMa  = 0;
-            return { 0, kBatteryTimeUnknown, 0, warn };
-        }
-
-        if (ext && !charging) {
+        // On a charger and not charging (full, held at a charge limit, or paused): AppleSmartBattery on a MacBook reports
+        // 65535 for all three; powerd still shows "charged" from FullyCharged.
+        if (ext && (full || !charging)) {
             hasAvg = false;
             avgMa  = 0;
             return { kBatteryTimeUnknown, kBatteryTimeUnknown, kBatteryTimeUnknown, warn };

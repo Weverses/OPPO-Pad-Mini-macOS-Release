@@ -46,6 +46,7 @@ GPU_FW_PINS = ROOT / "board/opd2515/configs/gpu-firmware.pins"
 VIDEO_FW_PINS = ROOT / "board/opd2515/configs/video-firmware.pins"
 SENSORS_REG_PINS = ROOT / "board/opd2515/configs/sensors-registry.pins"
 HOST_TEST_CPP = ROOT / "tests/wifi_host_test.cpp"
+WIFI_TXPOWER_HOST_TEST_CPP = ROOT / "tests/wifi_txpower_host_test.cpp"
 BT_HOST_TEST_CPP = ROOT / "tests/bt_host_test.cpp"
 FBSNAP_HOST_TEST_CPP = ROOT / "tests/fbsnap_host_test.cpp"
 POWER_HOST_TEST_CPP = ROOT / "tests/power_host_test.cpp"
@@ -103,10 +104,13 @@ TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 TFA9866_CNT_HOST_TEST_CPP = ROOT / "tests/tfa9866_cnt_host_test.cpp"
 AUDIOX_HOST_TEST_C = ROOT / "tests/audiox_host_test.c"
 AUDIOX_DIR = ROOT / "tools/tablet/OPDAudioX"
+MUSIC_BRIDGE_DIR = ROOT / "board/opd2515/tools/music-bridge"
+MUSIC_BRIDGE_FAIRPLAY_HOST_TEST_MM = ROOT / "tests/music_bridge_fairplay_host_test.mm"
 AUDIO_HOST_TEST_CPP = ROOT / "tests/audio_host_test.cpp"
 FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
+IRIS_CORE_REST_HOST_TEST_C = ROOT / "tests/iris_core_rest_host_test.c"
 IRIS_MEDIA_HOST_TEST_CPP = ROOT / "tests/iris_media_host_test.cpp"
 BUTTONS_HOST_TEST_CPP = ROOT / "tests/buttons_host_test.cpp"
 BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
@@ -411,6 +415,12 @@ def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
         ddr_idx = gt_body.find("govTickDdrAuto(")
         if fg_idx < 0 or ddr_idx < 0 or "\n    }\n" not in gt_body[fg_idx:ddr_idx]:
             errs.append(f"{gate_label}: govTickDdrAuto() must remain decoupled from gGov.freqGovOn block (K4.1)")
+        gt_code = "\n".join(re.sub(r"//.*$", "", ln) for ln in gt_body.splitlines())
+        own_re = r"turbo,\s*pacedOff,\s*groupOwnDeciC\(\s*ts,\s*d\s*\)\s*\)\s*;"
+        dark_re = r"darkBusyMs\(\s*d,\s*busiest\[d\],\s*darkBusyAllowed\(\s*ts,\s*d,\s*pacedOff,\s*gTuneDark\s*!=\s*0u\s*\)\s*,"
+        if not re.search(own_re, gt_code) or not re.search(dark_re, gt_code):
+            errs.append(f"{gate_label}: govTickOnce() must give computeCpuDomainBurstCaps() the cluster's own temperature and gate the "
+                        "screen-off clocks with darkBusyAllowed()")
     return errs
 
 
@@ -673,6 +683,10 @@ def _compute_cache_key(label: str, files: list[Path], extra_tokens: list[str]) -
         h.update(b"\0")
         h.update(fp.read_bytes())
         h.update(b"\0")
+    for dp in sorted({p.resolve() for p in files if p.is_dir()}):
+        h.update(b"DIR:")
+        h.update(str(dp).encode("utf-8", "replace"))
+        h.update(b"\0")
     return h.hexdigest()
 
 
@@ -779,6 +793,69 @@ sys.exit(0 if result.testsRun and result.wasSuccessful() else 1)
     return label, "PASS", out, False
 
 
+def _kpatch_watched_files(root: Path = ROOT) -> list[Path]:
+    """Return every workspace/submodule file read by tests/test_unixnu_kernel_patches.py for Gate C cache invalidation."""
+    watched = [
+        root / "board/opd2515/board.toml",
+        root / "board/opd2515/patches/xnu/series",
+        root / "scripts/setup_build.sh",
+        root / "scripts/build_and_audit.sh",
+        root / "scripts/prepare_esp_upgrade.py",
+        root / "board/opd2515/scripts/build-opd2515-drivers.py",
+        root / "board/opd2515/scripts/legacy-display-26C5035r.json",
+        root / "board/opd2515/package/Opd2515DisplayProto.h",
+        root / "board/opd2515/package/KeyStoreProbe.cpp",
+        root / "board/opd2515/package/Opd2515VideoProbe.cpp",
+        root / "board/opd2515/package/Opd2515Ethernet.cpp",
+        root / "board/opd2515/package/Opd2515BtService.cpp",
+        root / "board/opd2515/package/Opd2515HwMon.cpp",
+        root / "board/opd2515/package/qcom_iris/kernel/VtWire.h",
+        root / "board/opd2515/package/qcom_iris/kernel/VtHost.cpp",
+        root / "board/opd2515/package/panel_mask.py",
+        root / "board/opd2515/configs/unixnu.toml.template",
+        root / "releases/efi/unixnu.toml.template",
+        root / "tools/tablet/DisplayVendorID-610/DisplayProductID-2515",
+        root / "work/UniXNU/.gitmodules",
+        root / "work/UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml",
+        root / "work/UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp",
+        root / "work/UniXNU/drivers/RamBlock/NativeRamBlock.cpp",
+    ]
+    xnu_patch_dir = root / "board/opd2515/patches/xnu"
+    if xnu_patch_dir.is_dir():
+        watched.extend(sorted(xnu_patch_dir.glob("*.patch")))
+    for sub in ("unixnu", "darwinboot", "xnuprelink", "ramblock", "armsmmu4k", "adrenometal", "efisp"):
+        sub_dir = root / "board/opd2515/patches" / sub
+        if sub_dir.exists():
+            watched.append(sub_dir)
+            if sub_dir.is_dir():
+                watched.extend(sorted(sub_dir.rglob("*")))
+    xp_dir = root / "work/UniXNU/kits/XnuPrelink"
+    if xp_dir.is_dir():
+        watched.extend(
+            sorted(
+                p
+                for p in xp_dir.rglob("*")
+                if p.is_file() and "__pycache__" not in p.parts and ".git" not in p.parts and p.suffix != ".pyc"
+            )
+        )
+    gbl_cands = [root / "work/gbl_root_canoe"]
+    if root.resolve() == ROOT.resolve():
+        gbl_cands.append(ROOT.parent / "work/gbl_root_canoe")
+    for cand in gbl_cands:
+        qcom_pkg = cand / "submodules/uefi/edk2/QcomModulePkg"
+        if qcom_pkg.is_dir():
+            for rel in (
+                "Application/LinuxLoader/LinuxLoader.c",
+                "Application/LinuxLoader/SuperFbEntries.c",
+                "Application/LinuxLoader/SuperFbMenu.h",
+                "Library/FastbootLib/FastbootCmds.c",
+                "Library/FastbootLib/FastbootMain.c",
+            ):
+                watched.append(qcom_pkg / rel)
+            break
+    return watched
+
+
 def gate_c_host_unit_test(
     use_cache: bool = True,
     include_workspace_tests: bool = True,
@@ -791,6 +868,7 @@ def gate_c_host_unit_test(
         return ["Gate C: --suite-filter macos-only requires macOS (darwin)"]
     cpp_suites = [
         ("wifi_host_test", HOST_TEST_CPP),
+        ("wifi_txpower_host_test", WIFI_TXPOWER_HOST_TEST_CPP),
         ("bt_host_test", BT_HOST_TEST_CPP),
         ("fbsnap_host_test", FBSNAP_HOST_TEST_CPP),
         ("power_host_test", POWER_HOST_TEST_CPP),
@@ -918,12 +996,12 @@ def gate_c_host_unit_test(
         deps.extend([src / "daemon/build-sim.sh", src / "dsp/build-host.sh"])
         return _run_npu_script("npu_daemon_test", ROOT / "tests/npu_daemon.sh", deps, "clang")
 
-    def _run_iris():
-        label = "iris_session_host_test"
+    def _run_iris(label: str, test_src: Path, extra_srcs: tuple[str, ...] = ()):
         iris_dir = PKG_DIR / "qcom_iris"
         iris_linux = iris_dir / "deps/linux/drivers/media/platform/qcom/iris"
         srcs = [
-            IRIS_SESSION_HOST_TEST_C,
+            test_src,
+            *(iris_dir / "src" / name for name in extra_srcs),
             iris_dir / "src/IrisBuffers.c",
             iris_dir / "src/IrisHfi.c",
             iris_dir / "src/IrisSession.c",
@@ -1098,6 +1176,60 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
+    def _run_music_bridge_fairplay():
+        label = "music_bridge_fairplay_host_test"
+        if sys.platform != "darwin":
+            return label, "SKIP", "SKIP: music_bridge_fairplay_host_test (macOS host only)", False
+        srcs = [
+            MUSIC_BRIDGE_FAIRPLAY_HOST_TEST_MM,
+            MUSIC_BRIDGE_DIR / "MusicFairPlayController.mm",
+            MUSIC_BRIDGE_DIR / "MusicBridge.mm",
+            MUSIC_BRIDGE_DIR / "MusicEmeController.mm",
+        ]
+        cc = _host_cc(cxx=True)
+        flags = [
+            "-std=c++17",
+            "-ObjC++",
+            "-fobjc-arc",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-framework",
+            "Foundation",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "AVFoundation",
+            "-framework",
+            "CoreMedia",
+        ]
+        deps = _collect_local_includes(srcs, [MUSIC_BRIDGE_DIR])
+        key = _compute_cache_key(label, deps, [cc, *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            c = subprocess.run(
+                [cc, *flags, "-I", str(MUSIC_BRIDGE_DIR), *(str(s) for s in srcs), "-o", str(exe)],
+                capture_output=True,
+                text=True,
+            )
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
     def _run_swift(label: str, srcs: list[Path], frameworks: list[str] | None = None, pass_tmpdir: bool = False):
         key = _compute_cache_key(label, srcs, ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
         if use_cache:
@@ -1199,7 +1331,10 @@ def gate_c_host_unit_test(
                 jobs.append(lambda l=label, p=src_path: _run_cpp(l + "_non_macos", p, ("-DXNU_TARGET_OS_OSX=0",)))
         jobs.append(_run_npu_dsp)
         if IRIS_SESSION_HOST_TEST_C.is_file():
-            jobs.append(_run_iris)
+            jobs.append(lambda: _run_iris("iris_session_host_test", IRIS_SESSION_HOST_TEST_C))
+        if IRIS_CORE_REST_HOST_TEST_C.is_file():
+            jobs.append(lambda: _run_iris("iris_core_rest_host_test", IRIS_CORE_REST_HOST_TEST_C,
+                                          ("IrisCore.c", "IrisSystem.c", "IrisVpu.c")))
         if IRIS_MEDIA_HOST_TEST_CPP.is_file():
             jobs.append(_run_iris_media)
         if FW_LOADER_REPLAY_HOST_TEST_C.is_file():
@@ -1211,6 +1346,8 @@ def gate_c_host_unit_test(
         jobs.append(_run_npu_daemon)
     if run_macos and AUDIOX_HOST_TEST_C.is_file():
         jobs.append(_run_audiox)
+    if run_macos and MUSIC_BRIDGE_FAIRPLAY_HOST_TEST_MM.is_file():
+        jobs.append(_run_music_bridge_fairplay)
 
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
     swift_l10n = ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift"
@@ -1227,6 +1364,13 @@ def gate_c_host_unit_test(
     swift_test = ROOT / "tests/kbd_engine_swift_test.swift"
     if run_macos and swift_l10n.is_file() and swift_engine.is_file() and swift_test.is_file():
         jobs.append(lambda: _run_swift("kbd_engine_swift_test", [swift_l10n, swift_engine, swift_test]))
+
+    swift_source_policy = kbd_dir / "OPDInputSourcePolicy.swift"
+    swift_source_policy_test = ROOT / "tests/kbd_input_source_swift_test.swift"
+    if run_macos and swift_source_policy.is_file() and swift_source_policy_test.is_file():
+        jobs.append(
+            lambda: _run_swift("kbd_input_source_swift_test", [swift_source_policy, swift_source_policy_test])
+        )
 
     swift_interact = ROOT / "tools/tablet/OPDTouchControl/OPDInteractionCore.swift"
     swift_interact_test = ROOT / "tests/interaction_core_swift_test.swift"
@@ -1299,6 +1443,17 @@ def gate_c_host_unit_test(
             lambda: _run_swift(
                 "audio_settings_core_swift_test",
                 [swift_audio_core, swift_audio_test],
+                frameworks=["Foundation"],
+            )
+        )
+
+    swift_tune_core = ROOT / "tools/tablet/OPDTouchControl/OPDTuneCore.swift"
+    swift_tune_test = ROOT / "tests/tune_core_swift_test.swift"
+    if run_macos and swift_tune_core.is_file() and swift_tune_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "tune_core_swift_test",
+                [swift_tune_core, swift_tune_test],
                 frameworks=["Foundation"],
             )
         )
@@ -1410,7 +1565,9 @@ def gate_c_host_unit_test(
     if run_portable and collect_logs_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
-                "test_collect_logs", collect_logs_test, [ROOT / "scripts/collect_logs.py", ROOT / "scripts/firmware_pins.py"],
+                "test_collect_logs",
+                collect_logs_test,
+                [ROOT / "scripts/collect_logs.py", ROOT / "scripts/firmware_pins.py", ROOT / "scripts/fastboot_guard.py"],
             )
         )
 
@@ -1420,7 +1577,12 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_report_issue",
                 report_issue_test,
-                [ROOT / "scripts/report_issue.py", ROOT / "scripts/collect_logs.py", ROOT / "scripts/firmware_pins.py"],
+                [
+                    ROOT / "scripts/report_issue.py",
+                    ROOT / "scripts/collect_logs.py",
+                    ROOT / "scripts/firmware_pins.py",
+                    ROOT / "scripts/fastboot_guard.py",
+                ],
             )
         )
 
@@ -1431,7 +1593,7 @@ def gate_c_host_unit_test(
                 "test_ufs_driver_sim",
                 ufs_sim_test,
                 [ROOT / "tests/ufs_driver_sim.c", PKG_DIR / "Opd2515UfsQueue.h", PKG_DIR / "Opd2515RootWindows.cpp",
-                 ROOT / "board/opd2515/patches/xnu/series", *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch"))],
+                 PKG_DIR / "Opd2515UfsBlockStorage.cpp", ROOT / "board/opd2515/patches/xnu/series", *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch"))],
             )
         )
 
@@ -1448,21 +1610,7 @@ def gate_c_host_unit_test(
 
     kpatch_test = ROOT / "tests/test_unixnu_kernel_patches.py"
     if run_portable and kpatch_test.is_file():
-        kpatch_watched = [
-            ROOT / "board/opd2515/patches/xnu/series",
-            ROOT / "scripts/setup_build.sh",
-            ROOT / "scripts/prepare_esp_upgrade.py",
-            ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
-            ROOT / "board/opd2515/package/panel_mask.py",
-            ROOT / "board/opd2515/configs/unixnu.toml.template",
-            ROOT / "releases/efi/unixnu.toml.template",
-            ROOT / "tools/tablet/DisplayVendorID-610/DisplayProductID-2515",
-            *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch")),
-        ]
-        for sub in ("xnuprelink", "ramblock", "armsmmu4k"):
-            sub_dir = ROOT / "board/opd2515/patches" / sub
-            if sub_dir.is_dir():
-                kpatch_watched.extend(sorted(sub_dir.glob("*.patch")))
+        kpatch_watched = _kpatch_watched_files(ROOT)
         jobs.append(
             lambda: _run_workspace_unittest(
                 "test_unixnu_kernel_patches",
@@ -1496,6 +1644,19 @@ def gate_c_host_unit_test(
                     ROOT / "board/opd2515/package/Opd2515DogProto.h",
                     ROOT / "board/opd2515/package/Opd2515Dog.cpp",
                     ROOT / "board/opd2515/package/LegacyDisplayProbe.cpp",
+                ],
+            )
+        )
+
+    wpss_wiring_test = ROOT / "tests/test_wpss_vote_wiring.py"
+    if run_portable and wpss_wiring_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_wpss_vote_wiring",
+                wpss_wiring_test,
+                [
+                    ROOT / "board/opd2515/package/Opd2515Rproc.cpp",
+                    ROOT / "board/opd2515/package/Opd2515Wifi.cpp",
                 ],
             )
         )
@@ -1570,21 +1731,40 @@ def gate_c_host_unit_test(
             "docs/BUILD_FROM_SOURCE.md", "THIRD_PARTY_NOTICES.md",
             "board/opd2515/board.toml", "board/opd2515/configs/unixnu.toml.template",
         ]),
+        ("test_wifi_body_limits", "tests/test_wifi_body_limits.py", ["board/opd2515/package/Opd2515Wifi.cpp"]),
         ("test_companion_freshness", "tests/test_companion_freshness.py", [
             "scripts/companion_freshness.py",
             "scripts/package_companions.sh",
+            "scripts/codesign_identity.sh",
             "scripts/build_and_audit.sh",
             "scripts/build_ota_manifest.py",
         ]),
+        ("test_codesign_identity", "tests/test_codesign_identity.py", [
+            "scripts/codesign_identity.sh",
+            "tools/tablet/OPDTouchControl/build_and_install.sh",
+            "tools/tablet/OPDPenBridge/build_and_install.sh",
+            "tools/tablet/OPDUnlock/build_and_install.sh",
+            "tools/tablet/OPDInputMethod/build_and_install.sh",
+            "tools/tablet/OPDUpdater/build_and_install.sh",
+            "tools/tablet/OPDMark/build.sh",
+            "scripts/package_companions.sh",
+            "scripts/companion_freshness.py",
+            "tools/tablet/OPDUpdater/OPDUpdaterCore.swift",
+        ]),
         ("test_preflight_unittest", "tests/test_preflight_unittest.py", ["scripts/preflight_audit.py"]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
+        ("test_fastboot_guard", "tests/test_fastboot_guard.py", [
+            "scripts/fastboot_guard.py",
+        ]),
         ("test_check_prereqs", "tests/test_check_prereqs.py", [
-            "scripts/check_prereqs.sh", "scripts/boot_macos.sh", "scripts/patch_bootimg_args.py",
+            "scripts/check_prereqs.sh", "scripts/boot_macos.sh", "scripts/patch_bootimg_args.py", "scripts/fastboot_guard.py",
         ]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
+        ("test_diag_airdrop", "tests/test_diag_airdrop.py", ["scripts/diag_airdrop.py"]),
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
         ("test_hil_queue", "tests/test_hil_queue.py", ["scripts/hil_queue.py"]),
         ("test_hot_deploy", "tests/test_hot_deploy.py", ["scripts/hot_deploy.py"]),
+        ("test_diag_airdrop_logs", "tests/test_diag_airdrop_logs.py", ["scripts/diag_airdrop.py"]),
         ("test_sweep_power_matrix", "tests/test_sweep_power_matrix.py", ["scripts/sweep_power_matrix.py"]),
         ("test_vm_sandbox", "tests/test_vm_sandbox.py", ["scripts/vm_sandbox.py"]),
         ("test_xnu_hvf", "tests/test_xnu_hvf.py", ["scripts/test_xnu_hvf.py"]),
@@ -1609,6 +1789,27 @@ def gate_c_host_unit_test(
             ],
         ),
         ("test_display_icc_extractor", "tests/test_display_icc_extractor.py", ["scripts/extract_display_icc.py"]),
+        (
+            "test_collab_guard",
+            "tests/test_collab_guard.py",
+            [
+                "scripts/collab_guard.py",
+                "scripts/check_pr_hygiene.py",
+                ".github/workflows/issue-claim.yml",
+                ".github/workflows/pr-policy.yml",
+            ],
+        ),
+        (
+            "test_panel_mask_rebuild",
+            "tests/test_panel_mask_rebuild.py",
+            [
+                "board/opd2515/package/Opd2515DpuProbe.cpp",
+                "board/opd2515/package/Opd2515DispGate.h",
+                "board/opd2515/package/Opd2515Colour.h",
+                "board/opd2515/package/panel_mask.py",
+                "tests/panel_mask_rebuild_host_test.cpp",
+            ],
+        ),
     ):
         tpath = ROOT / test_rel
         if run_portable and tpath.is_file():
@@ -1712,8 +1913,10 @@ def gate_c_host_unit_test(
                 dw_test,
                 [
                     ROOT / "scripts/daily_workload.py",
+                    ROOT / "scripts/daily_workload_assets.py",
                     ROOT / "scripts/daily_workload_lib.py",
                     ROOT / "scripts/daily_workload_report.py",
+                    ROOT / "scripts/pad_ui.py",
                     *sorted((ROOT / "scripts/scenarios").glob("*.json")),
                 ],
             )
@@ -1723,7 +1926,8 @@ def gate_c_host_unit_test(
     if run_portable and package_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
-                "test_package_companions", package_test, [ROOT / "scripts/package_companions.sh"],
+                "test_package_companions", package_test,
+                [ROOT / "scripts/package_companions.sh", ROOT / "scripts/codesign_identity.sh"],
             )
         )
 

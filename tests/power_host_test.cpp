@@ -126,16 +126,49 @@ static void testBatteryAndFbPerf() {
     computeBatteryPower(4000000, INT32_MAX, &bt);
     assert(bt.vbatMv == 4000 && bt.ibatMa == -2147483 && bt.dischg == 1u && bt.powerMw == 0);
 
-    // fb perf O(1) histogram percentiles
+    // fb perf O(1) segmented 3-tier histogram percentiles (0..32ms @250us, 32..100ms @1ms, 100..260ms @5ms)
     uint32_t hist[kFbDtBins] = {};
     // 98 frames at 8.33 ms (bin 33 = 8250..8500 us), 2 frames at 16.5 ms (bin 66)
     for (int i = 0; i < 98; ++i) hist[fbDtToBin(8333u)]++;
     for (int i = 0; i < 2; ++i)  hist[fbDtToBin(16500u)]++;
-    uint32_t p50 = fbHistPercentileUs(hist, kFbDtBins, kFbDtBucketUs, 50u);
-    uint32_t p99 = fbHistPercentileUs(hist, kFbDtBins, kFbDtBucketUs, 99u);
+    uint32_t p50 = fbDtHistPercentileUs(hist, 50u);
+    uint32_t p99 = fbDtHistPercentileUs(hist, 99u);
     assert(p50 == 8375u);  // bin 33 midpoint
     assert(p99 == 16625u); // bin 66 midpoint
     assert(fbFpsTenths(1800u, 15000ULL) == 1200u); // 120.0 fps
+
+    // Long-tail stutter verification (V2: no longer right-censored at 31.875 ms!)
+    uint32_t tailHist[kFbDtBins] = {};
+    for (int i = 0; i < 90; ++i) tailHist[fbDtToBin(8333u)]++;
+    for (int i = 0; i < 8; ++i)  tailHist[fbDtToBin(45200u)]++;  // Tier 1: 45.0..46.0 ms -> 45.5 ms
+    for (int i = 0; i < 2; ++i)  tailHist[fbDtToBin(212000u)]++; // Tier 2: 210..215 ms -> 212.5 ms
+    assert(fbDtHistPercentileUs(tailHist, 50u) == 8375u);
+    assert(fbDtHistPercentileUs(tailHist, 95u) == 45500u);
+    assert(fbDtHistPercentileUs(tailHist, 99u) == 212500u);
+    assert(fbDtToBin(31999u) == 127u && fbDtBinMidUs(127u) == 31875u);
+    assert(fbDtToBin(32000u) == 128u && fbDtBinMidUs(128u) == 32500u);
+    assert(fbDtToBin(99999u) == 195u && fbDtBinMidUs(195u) == 99500u);
+    assert(fbDtToBin(100000u) == 196u && fbDtBinMidUs(196u) == 102500u);
+    assert(fbDtToBin(260000u) == kFbDtBins - 1u && fbDtBinMidUs(kFbDtBins - 1u) == 257500u);
+
+    // Monotonicity across [0, 300 ms]
+    uint32_t prevBin = 0u;
+    uint32_t prevMid = 0u;
+    for (uint32_t dt = 0u; dt <= 300000u; dt += 125u) {
+        uint32_t b = fbDtToBin(dt);
+        uint32_t m = fbDtBinMidUs(b);
+        assert(b >= prevBin && b < kFbDtBins);
+        assert(m >= prevMid);
+        prevBin = b;
+        prevMid = m;
+    }
+
+    // Widened in2photon histogram (0..255 ms @ 1 ms) captures >64 ms slow first-flip tail
+    uint32_t in2p[kFbIn2pBins] = {};
+    for (int i = 0; i < 9; ++i) in2p[fbIn2pToBin(14500u)]++;
+    in2p[fbIn2pToBin(95200u)]++;
+    assert(fbHistPercentileUs(in2p, kFbIn2pBins, 1000u, 50u) == 14500u);
+    assert(fbHistPercentileUs(in2p, kFbIn2pBins, 1000u, 95u) == 95500u);
 }
 
 static void testThermalProtectionAndShellGears() {
@@ -339,6 +372,9 @@ static void testCpuGovernorAndBoost() {
         auto floor = scmiLevelAtMostKhz(lvls, 25, 1700000);
         auto vote = gpuFastCpuIdx(base, floor, hot.lastLimIdx, true);
         assert(floor == 7 && vote == (temp > 800 ? 2u : 7u));
+        hot = {};
+        base = cpuGovStep(lvls, 25, cfg, hot, 0, temp, 20, 20, 0, false, false, true);
+        assert(gpuFastCpuIdx(base, floor, hot.lastLimIdx, true) == (temp > 800 ? 4u : 7u));
     }
 
     // 6. Responsive 145% headroom: 75% busy at UI floor ramps UP instead of trapping at floor
@@ -391,6 +427,56 @@ static void testCpuGovernorAndBoost() {
         assert(nxt <= 20u);
     }
     assert(st.curIdx == 20u);
+}
+
+// The boost of the big cores (normal and elastic burst) and the screen-off clocks above 1.2 GHz go by the cluster's own sensors. Unmapped,
+// or 0.0 / -0.1 C (no power or clock): none of them, even with the other sensors cool. Real frost (-5.0 C) is a temperature.
+static void testNoHigherClocksWithoutTemp() {
+    static constexpr uint32_t kKhz[5] = { 2995200, 3148800, 3244800, 3436800, 3801600 };
+    ScmiPerfLevel l[5] = {};
+    for (uint32_t i = 0; i < 5u; ++i) { l[i].level = i; l[i].khz = kKhz[i]; }
+    CpuGovConfig c = {};
+    c.headroomPct = 145u; c.topSustainedIdx = 3u; c.maxBoostIdx = 4u; c.boostMaxTempDeciC = 750; c.allowBoost = true;
+    // cpuGovStep at the top sustained step: normal boost (busy 100 %), elastic burst boost (busy 75 %, touch, burst window open).
+    const auto normalStep = [&](int32_t domDeciC) {
+        CpuGovDomainState st = {};
+        st.curIdx = 3u;
+        return cpuGovStep(l, 5u, c, st, 1000u, domDeciC, 3u, 3u, 0u, false, false);
+    };
+    const auto elasticStep = [&](int32_t domDeciC) {
+        CpuGovDomainState st = {};
+        st.curIdx = 3u;
+        return cpuGovStep(l, 5u, c, st, 750u, domDeciC, 3u, 3u, 0u, true, false, true, 950);
+    };
+    // computeCpuDomainBurstCaps for the prime cores, screen on, turbo, no caps; burst window open or not.
+    const auto boostCap = [&](int32_t ownDeciC, bool burst) {
+        return computeCpuDomainBurstCaps(l, 5u, 1u, 3u, 3u, 0u, 0u, 4u, 0u, false, false, false, burst, true, false, ownDeciC).allowBoost;
+    };
+
+    TsensSummary ts = {};
+    ts.perfMaxDeciC = ts.primeMaxDeciC = ts.overallMaxDeciC = 450;
+    assert(normalStep(450) == 4u && elasticStep(450) == 4u);
+    assert(boostCap(450, false) && boostCap(450, true));
+    assert(darkBusyAllowed(ts, 0u, true, true) && darkBusyAllowed(ts, 1u, true, true));
+    assert(!darkBusyAllowed(ts, 1u, false, true) && !darkBusyAllowed(ts, 1u, true, false));    // screen on, or cpu.dark 0
+    ts.perfMaxDeciC = ts.primeMaxDeciC = -50;
+    assert(normalStep(-50) == 4u && elasticStep(-50) == 4u && boostCap(-50, false) && darkBusyAllowed(ts, 0u, true, true));
+    // Each cluster by its own sensors: middle cores without a reading, prime cores at 45 C, and the reverse.
+    ts.perfMaxDeciC = 0; ts.primeMaxDeciC = 450;
+    assert(!darkBusyAllowed(ts, 0u, true, true) && darkBusyAllowed(ts, 1u, true, true) && boostCap(groupOwnDeciC(ts, 1u), false));
+    ts.perfMaxDeciC = 450; ts.primeMaxDeciC = 0;
+    assert(darkBusyAllowed(ts, 0u, true, true) && !darkBusyAllowed(ts, 1u, true, true) && !boostCap(groupOwnDeciC(ts, 1u), false));
+
+    const int32_t kNoTemp[] = { 0, -1, kTsensInvalidDeciC };
+    for (const int32_t none : kNoTemp) {
+        ts.perfMaxDeciC = ts.primeMaxDeciC = none;
+        ts.overallMaxDeciC = 450;                                                                // other sensors cool
+        assert(!boostCap(groupOwnDeciC(ts, 1u), false) && !boostCap(groupOwnDeciC(ts, 1u), true));
+        assert(!darkBusyAllowed(ts, 0u, true, true) && !darkBusyAllowed(ts, 1u, true, true));
+        // cpuGovStep itself: no boost on such a reading when no other sensor stands in for it.
+        const int32_t dom = groupTempDeciC(none, none);
+        assert(normalStep(dom) == 3u && elasticStep(dom) == 3u);
+    }
 }
 
 static void testGpuDcvs() {
@@ -564,9 +650,11 @@ static void testWave1ThermalProfiles() {
     const auto &prf = thermalPolicyParams(kThermalProfilePerf);
     const auto &leg = thermalPolicyParams(kThermalProfileLegacy);
     assert(bal.gpuDecoupleDie && bal.gpuPassiveDeciC == 860 && bal.gpuCoolDeciC == 810);
-    assert(bal.dieSoftDeciC == 800 && bal.dieHotDeciC == 920 && bal.mcHotCapKhz[0] == 2800000u && bal.mcHotCapKhz[1] == 2500000u);
+    assert(bal.dieSoftDeciC == 860 && bal.dieCoolDeciC == 900 && bal.dieHotDeciC == 940 &&
+           bal.mcHotCapKhz[0] == 2800000u && bal.mcHotCapKhz[1] == 2500000u);
     assert(prf.gpuDecoupleDie && prf.gpuPassiveDeciC == 980 && prf.gpuCoolDeciC == 930 && prf.shellOffsetDeciC == -20);
-    assert(prf.dieSoftDeciC == 840 && prf.dieHotDeciC == 950 && prf.mcHotCapKhz[0] == 0u && prf.mcHotCapKhz[1] == 0u);
+    assert(prf.dieSoftDeciC == 880 && prf.dieCoolDeciC == 920 && prf.dieHotDeciC == 950 &&
+           prf.mcHotCapKhz[0] == 0u && prf.mcHotCapKhz[1] == 0u);
     assert(!leg.gpuDecoupleDie && leg.dieSoftDeciC == 750 && leg.mcHotCapKhz[0] == 2500000u && leg.mcHotCapKhz[1] == 2400000u);
 
     // No round of the GPU clock governor comes late while its heat limit can act or has not let go yet, nor without a reading.
@@ -575,16 +663,16 @@ static void testWave1ThermalProfiles() {
         assert(!gpuMayPause(kTsensInvalidDeciC, pol->gpuCoolDeciC) && gpuMayPause(pol->gpuCoolDeciC - 1, pol->gpuCoolDeciC) && gpuMayPause(350, pol->gpuCoolDeciC));
     }
 
-    // 2. Profile diePressure hysteresis: Balanced stays p=0 at 85 C (no 75 C cliff!)
+    // 2. Profile diePressure hysteresis: Balanced stays p=0 up to 93.9 C (94/100/106 C, 5 C hyst)
     uint8_t dp = 0u;
-    dp = diePressureStepProfile(850, dp, bal); assert(dp == 0u);
-    dp = diePressureStepProfile(880, dp, bal); assert(dp == 1u);
-    dp = diePressureStepProfile(840, dp, bal); assert(dp == 1u); // >= 83 C hyst
-    dp = diePressureStepProfile(820, dp, bal); assert(dp == 0u); // < 83 C
-    dp = diePressureStepProfile(920, 0u, prf); assert(dp == 0u); // Perf stays p=0 at 92 C
-    dp = diePressureStepProfile(940, 0u, prf); assert(dp == 1u);
+    dp = diePressureStepProfile(930, dp, bal); assert(dp == 0u);
+    dp = diePressureStepProfile(940, dp, bal); assert(dp == 1u);
+    dp = diePressureStepProfile(900, dp, bal); assert(dp == 1u); // >= 89 C hyst
+    dp = diePressureStepProfile(880, dp, bal); assert(dp == 0u); // < 89 C
+    dp = diePressureStepProfile(950, 0u, prf); assert(dp == 0u); // Perf stays p=0 at 95 C
+    dp = diePressureStepProfile(960, 0u, prf); assert(dp == 1u);
 
-    // 3. CPU ThermalDomainCap with Balanced (80/86/92 C) vs Legacy (75/85/90 C):
+    // 3. CPU ThermalDomainCap with Balanced (86/90/94 C) vs Legacy (75/85/90 C):
     //    At steady 79 C, Balanced stays fully uncapped (topSustained=20), while Legacy drops!
     ThermalDomainCap tcBal = {}, tcLeg = {};
     tcBal.init(20u, 11u);
@@ -871,12 +959,25 @@ static void testWave3BAdc5Gen3Ntc() {
     assert(!scaleVadc7ThermQ10(0x8000u, dummy));
     assert(!scaleVadc7ThermDeciC(0xffffu, dummy));
 
-    // 4. Stage 2 chassis shell selection & fallback to bat + 2.0 C
+    // 4. Stage 2 chassis shell selection (M3-2 calibrated 60/40 blend + 47..48C PCB takeover) & fallback to bat + 2.0 C
     bool usedNtc = false;
+    // board < oled: returns oled directly
     assert(selectChassisShellTempDeciC(true, true, 298, true, 304, true, 2960, &usedNtc) == 304 && usedNtc);
-    assert(selectChassisShellTempDeciC(true, true, 362, true, 339, true, 3500, &usedNtc) == 362 && usedNtc);
+    // Dual valid normal zone: 60% OLED + 40% board (rounded)
+    assert(selectChassisShellTempDeciC(true, true, 362, true, 339, true, 3500, &usedNtc) == 348 && usedNtc);
+    // Stock Android .310 reference (board=37.1C, oled=34.7C -> 35.7C, tracks shell_back=35.9C / shell_frame=36.1C)
+    assert(selectChassisShellTempDeciC(true, true, 371, true, 347, true, 3500, &usedNtc) == 357 && usedNtc);
+    // Heavy sustained load (board=42.4C, oled=35.8C -> 38.4C, stays < 39.0C gear 6, avoids premature 1862MHz cap!)
+    assert(selectChassisShellTempDeciC(true, true, 424, true, 358, true, 3600, &usedNtc) == 384 && usedNtc);
+    // Smooth monotonic ramp across 47.0..48.0 C PCB safety zone -> full board_ntc takeover at >= 48.0 C
+    const int32_t s470 = selectChassisShellTempDeciC(true, true, 470, true, 380, true, 3700, &usedNtc);
+    const int32_t s475 = selectChassisShellTempDeciC(true, true, 475, true, 380, true, 3700, &usedNtc);
+    const int32_t s480 = selectChassisShellTempDeciC(true, true, 480, true, 380, true, 3700, &usedNtc);
+    const int32_t s505 = selectChassisShellTempDeciC(true, true, 505, true, 390, true, 3800, &usedNtc);
+    assert(s470 == 416 && s475 > s470 && s475 < 475 && s480 == 480 && s505 == 505 && usedNtc);
     // Open-circuit (-40 C) rejected -> falls back to other valid NTC or battery + 2.0 C
     assert(selectChassisShellTempDeciC(true, true, -400, true, 304, true, 2960, &usedNtc) == 304 && usedNtc);
+    assert(selectChassisShellTempDeciC(true, true, 420, true, -400, true, 3500, &usedNtc) == 420 && usedNtc);
     assert(selectChassisShellTempDeciC(true, true, -400, false, 0, true, 2960, &usedNtc) == 316 && !usedNtc);
     // Disabled via runtime hot-switch -> battery + 2.0 C
     assert(selectChassisShellTempDeciC(false, true, 362, true, 339, true, 3500, &usedNtc) == 370 && !usedNtc);
@@ -1338,9 +1439,12 @@ static void testClocksWithNpu() {
         return Result{ kMhz[st.curOpp], highest, steps ? 200.0 * kTickNs / 1e6 / steps : 0.0 };
     };
     const Result before = simulate(false, kForever, kForever, 17u, 0u), after = simulate(true, kForever, kForever, 17u, 0u);
-    assert(before.mhz == 195u && before.stepMs > 24.0 && before.stepMs < 26.0);   // stuck at the lowest step, as measured
+    // Active-render escape now raises this load above 195 MHz even without
+    // NPU pairing. 2 x 1229 kcycles at 301 MHz plus 12.2 ms is ~20.4 ms.
+    assert(before.highest == 403u && before.stepMs > 19.0 && before.stepMs < 22.0);
     assert(after.mhz == 714u && after.stepMs > 15.0 && after.stepMs < 16.5);
-    assert(simulate(true, 3000000000ULL, kForever, 17u, 0u).highest == 195u);     // no NPU any more, the GPU goes on: the rule is gone
+    const auto unpaired = simulate(true, 3000000000ULL, kForever, 17u, 0u);
+    assert(unpaired.highest == before.highest && unpaired.stepMs > 19.0 && unpaired.stepMs < 22.0);
     assert(simulate(true, 3000000000ULL, 3000000000ULL, 17u, 0u).highest == 195u);
     assert(simulate(true, kForever, kForever, 3u, 0u).highest == 403u);           // gpu.max, the heat and the memory limit win
     for (const uint8_t warm : { 1, 2, 3 }) {                                      // a warm case: exactly as without the rule
@@ -1535,10 +1639,11 @@ static void testBatteryTimeEstimate() {
     assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk);
     assert(!est.hasAvg && est.avgMa == 0);
 
-    // 10. ext && full -> (0, 65535, 0); ext && !charging && !full (80% limit pause) -> all 65535
+    // 10. On a charger and not charging: full, held at a charge limit (80%), or paused -> all 65535, as AppleSmartBattery
+    //     on a MacBook (macOS 27.3); pmset still shows "charged" for the full case from FullyCharged.
     (void)est.update(true, true, true, false, true, 99, true, 8001, true, 8059, true, 563);
     r = est.update(true, true, false, true, true, 100, true, 8059, true, 8059, true, 0);
-    assert(r.timeRemaining == 0 && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == 0 && !r.atWarnLevel);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk && !r.atWarnLevel);
     assert(est.mode == 3u && !est.hasAvg && est.avgMa == 0);
 
     (void)est.update(true, true, true, false, true, 79, true, 6366, true, 8059, true, 2000);
@@ -2051,6 +2156,11 @@ static void testTimePublish() {
     checkCounts();
     assert(!b.warnLevel && b.timeRemaining == 65535 && b.avgTimeToEmpty == 65535 && b.avgTimeToFull == 65535);
 
+    // Full on the charger publishes the same
+    (void)b.updateAndPublishTimeTelemetry(true, true, false, true, 0);
+    checkCounts();
+    assert(!b.warnLevel && b.timeRemaining == 65535 && b.avgTimeToEmpty == 65535 && b.avgTimeToFull == 65535);
+
     // 2. Raw vals[2] centi-percent SOC boundaries (< 1%, 10%/11%, out-of-range -1 / 10001)
     resetRegs(b);
     b.validMask = (1u << 2) | (1u << 4) | (1u << 6) | (1u << 9);
@@ -2318,7 +2428,13 @@ static void testGpuPair() {
     d.thermalCapOpp=2;
     assert(step(17)==2);
     d.init(1);
+    // Without a retired fence, the 195 MHz tick does not count toward active render.
     for (uint32_t expected : {2u,3u,5u,17u})
+        assert(gpuDcvsStep(mhz,d,16*ms,16*ms,false,false,500,false,0,16,85)==expected);
+    // With a fence the first tick counts. At 301 MHz the 55% target now
+    // applies, so the +2 OPP limit binds until fullRunMs reaches 50 ms.
+    d.init(1);
+    for (uint32_t expected : {2u,4u,6u,17u})
         assert(gpuDcvsStep(mhz,d,16*ms,16*ms,true,false,500,false,0,16,85)==expected);
     assert(!gpuPairRamp(false,100,16,1225) && !gpuPairRamp(true,84,0,1225));
     assert(gpuPairRamp(true,85,0,1225)==714 && gpuPairRamp(true,94,16,1225)==714);
@@ -2487,6 +2603,590 @@ static void testGpuWait() {
     printf("PASS: overlapping GPU idle constraints, wake stamps and slot reuse\n");
 }
 
+static void testAndroidDvfsAlignment() {
+    // 1. RC1: Balanced profile aligns with Stock Android .310 (86/90/94 C < Perf 88/92/95 C < Free 90/93/96 C)
+    //    At steady 83 C (L1/L2 normal active range), Balanced MUST stay uncapped (no premature 78 C drop!).
+    const auto &leg = thermalPolicyParams(kThermalProfileLegacy);
+    const auto &bal = thermalPolicyParams(kThermalProfileBalanced);
+    const auto &prf = thermalPolicyParams(kThermalProfilePerf);
+    const auto &fre = thermalPolicyParams(kThermalProfileFree);
+    assert(leg.dieSoftDeciC < bal.dieSoftDeciC && bal.dieSoftDeciC < prf.dieSoftDeciC && prf.dieSoftDeciC < fre.dieSoftDeciC);
+    assert(leg.dieCoolDeciC < bal.dieCoolDeciC && bal.dieCoolDeciC < prf.dieCoolDeciC && prf.dieCoolDeciC < fre.dieCoolDeciC);
+    assert(leg.dieHotDeciC  < bal.dieHotDeciC  && bal.dieHotDeciC  < prf.dieHotDeciC  && prf.dieHotDeciC  < fre.dieHotDeciC);
+    assert(bal.dieSoftDeciC == 860 && bal.dieCoolDeciC == 900 && bal.dieHotDeciC == 940);
+    assert(prf.dieSoftDeciC == 880 && prf.dieCoolDeciC == 920 && prf.dieHotDeciC == 950);
+    assert(thermalCeilFloorKhz(kThermalProfileBalanced, 0u) == 2361600u &&
+           thermalCeilFloorKhz(kThermalProfileBalanced, 1u) == 2227200u &&
+           thermalCeilFloorKhz(kThermalProfilePerf, 0u) == 2361600u &&
+           thermalCeilFloorKhz(kThermalProfileFree, 1u) == 2227200u &&
+           thermalCeilFloorKhz(kThermalProfileLegacy, 0u) == kThermalCeilFloorKhz &&
+           thermalCeilFloorKhz(kThermalProfileLegacy, 1u) == kThermalCeilFloorKhz &&
+           thermalCeilFloorKhz(kThermalProfileBalanced, kScmiMaxDomains) == kThermalCeilFloorKhz);
+
+    ThermalDomainCap tcBal = {};
+    tcBal.init(23u, 16u);
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        tcBal.step20ms(830, (i % 8u) == 0u, i * 12ULL, bal.dieSoftDeciC, bal.dieCoolDeciC, bal.dieHotDeciC, true);
+    }
+    assert(tcBal.pceilIdx == 23u && tcBal.capIdx == 23u);
+
+    // 2. RC2: Unfiltered 12 ms TSENS jitter (90 C mean + single-tick +/-6 C spikes to 96 C > dieHot 94 C)
+    //    MUST NOT ratchet capIdx down to 384-1267 MHz when averaged=true, while genuine sustained overheat
+    //    (mean 96 C > 94 C) MUST still step capIdx down cleanly, and instantaneous 105/112/114 C trips remain immediate.
+    ThermalDomainCap tcJit = {};
+    tcJit.init(23u, 16u);
+    for (uint32_t i = 0u; i < 500u; ++i) {
+        const int32_t t = ((i % 4u) == 0u) ? 960 : ((i % 4u) == 2u) ? 840 : 900; // 48 ms mean == 90.0 C
+        tcJit.step20ms(t, (i % 8u) == 0u, i * 12ULL, bal.dieSoftDeciC, bal.dieCoolDeciC, bal.dieHotDeciC, true);
+    }
+    assert(tcJit.capIdx >= 22u); // Zero spike ratchet avalanche!
+
+    // Genuine sustained overheat (mean = 96.0 C > 94.0 C for 2 seconds): MUST step capIdx down
+    uint64_t nowMs = 6000ULL;
+    for (uint32_t i = 0u; i < 168u; ++i) {
+        tcJit.step20ms(960, (i % 8u) == 0u, nowMs, bal.dieSoftDeciC, bal.dieCoolDeciC, bal.dieHotDeciC, true);
+        nowMs += 12ULL;
+    }
+    const uint32_t hotCap = tcJit.capIdx;
+    assert(hotCap <= 12u); // Full software overheat step-down authority retained!
+
+    // Recovery below coolDeciC (88.0 C < 90.0 C for 1.5s): MUST recover >= 4 levels (faster than +1/1000ms)
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        tcJit.step20ms(880, (i % 8u) == 0u, nowMs, bal.dieSoftDeciC, bal.dieCoolDeciC, bal.dieHotDeciC, true);
+        nowMs += 12ULL;
+    }
+    assert(tcJit.capIdx >= hotCap + 4u);
+
+    // Instantaneous emergency trips (>= 105 / 112 / 114 C): MUST fire on tick 1 even when averaged=true!
+    ThermalDomainCap tcEmerg = {};
+    tcEmerg.init(23u, 16u);
+    for (uint32_t i = 0u; i < 8u; ++i) tcEmerg.step20ms(600, (i % 8u) == 0u, i * 12ULL, bal.dieSoftDeciC, bal.dieCoolDeciC, bal.dieHotDeciC, true);
+    tcEmerg.step20ms(1050, false, 100ULL, bal.dieSoftDeciC, bal.dieCoolDeciC, bal.dieHotDeciC, true);
+    assert(tcEmerg.capIdx == 21u);
+    tcEmerg.step20ms(1120, false, 112ULL, bal.dieSoftDeciC, bal.dieCoolDeciC, bal.dieHotDeciC, true);
+    assert(tcEmerg.capIdx <= 9u);
+    tcEmerg.step20ms(1140, false, 124ULL, bal.dieSoftDeciC, bal.dieCoolDeciC, bal.dieHotDeciC, true);
+    assert(tcEmerg.capIdx == 0u);
+
+    // 3. RC3: Clock-invariant GPU workMhz active-render tier (no starvation on glass_blur_compose,
+    //    no extra heat on CPU-bound 140 MHz-eq workloads, zero OPP oscillation, clean idle drop to 195 MHz).
+    static constexpr uint32_t kOppMhz[18] = {
+        0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225
+    };
+    // 3a. Heavy active rendering (~490 MHz-eq work, e.g. glass_blur_compose) at non-touch targetUtilPct=85:
+    //     MUST ramp to >= 925 MHz (<= 55% busy) and hold steady with ZERO oscillation across 100 ticks!
+    GpuDcvsState gHeavy = {};
+    gHeavy.init(8u, 17u, 5u); // start at 732 MHz
+    uint32_t opp = 8u;
+    uint32_t oscChanges = 0u;
+    for (uint32_t i = 0u; i < 100u; ++i) {
+        const uint64_t curMhz = kOppMhz[opp];
+        const uint64_t busyNs = (490ULL * 16000000ULL) / curMhz; // constant 490 MHz-eq GPU work
+        const uint32_t next = gpuDcvsStep(kOppMhz, gHeavy, busyNs, 16000000ULL, true, false, 600, false, 0u, i * 16ULL, 85u);
+        if (i >= 20u && next != opp) oscChanges++;
+        opp = next;
+    }
+    assert(kOppMhz[opp] >= 925u && oscChanges == 0u);
+
+    // 3b. CPU-bound light GPU (~140 MHz-eq work, e.g. A1/A5 scroll_list) at targetUtilPct=85:
+    //     MUST NOT enter activeRender or over-clock GPU above 301 MHz!
+    GpuDcvsState gLight = {};
+    gLight.init(2u, 17u, 5u); // 301 MHz
+    opp = 2u;
+    for (uint32_t i = 0u; i < 60u; ++i) {
+        const uint64_t curMhz = kOppMhz[opp];
+        const uint64_t busyNs = (140ULL * 16000000ULL) / curMhz; // constant 140 MHz-eq (< 280 MHz)
+        opp = gpuDcvsStep(kOppMhz, gLight, busyNs, 16000000ULL, true, false, 600, false, 0u, i * 16ULL, 85u);
+    }
+    assert(kOppMhz[opp] <= 301u);
+
+    // 3c. Hysteresis drop-off: dropping below 180 MHz-eq holds activeRender for 7 ticks and exits on tick 8 (128 ms).
+    assert(gHeavy.activeRender);
+    opp = gHeavy.curOpp;
+    for (uint32_t i = 0u; i < 7u; ++i) {
+        const uint64_t curMhz = kOppMhz[opp];
+        const uint64_t busyNs = (100ULL * 16000000ULL) / curMhz;
+        opp = gpuDcvsStep(kOppMhz, gHeavy, busyNs, 16000000ULL, true, false, 500, false, 0u, 1700ULL + i * 16ULL, 85u);
+        assert(gHeavy.activeRender);
+    }
+    {
+        const uint64_t curMhz = kOppMhz[opp];
+        const uint64_t busyNs = (100ULL * 16000000ULL) / curMhz;
+        opp = gpuDcvsStep(kOppMhz, gHeavy, busyNs, 16000000ULL, true, false, 500, false, 0u, 1812ULL, 85u);
+        assert(!gHeavy.activeRender);
+    }
+
+    // 3d. Idle >= 80 ms clear directly from activeRender == true (64 ms holds, 80 ms clears + drops to OPP 1).
+    GpuDcvsState gIdleClear = {};
+    gIdleClear.init(8u, 17u, 5u);
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint64_t curMhz = kOppMhz[gIdleClear.curOpp];
+        const uint64_t busyNs = (490ULL * 16000000ULL) / curMhz;
+        (void)gpuDcvsStep(kOppMhz, gIdleClear, busyNs, 16000000ULL, true, false, 500, false, 0u, i * 16ULL, 85u);
+    }
+    assert(gIdleClear.activeRender);
+    for (uint32_t i = 0u; i < 4u; ++i) { // 16..64 ms idle -> still activeRender
+        (void)gpuDcvsStep(kOppMhz, gIdleClear, 0ULL, 16000000ULL, false, false, 500, false, 0u, 100ULL + i * 16ULL, 85u);
+        assert(gIdleClear.activeRender);
+    }
+    opp = gpuDcvsStep(kOppMhz, gIdleClear, 0ULL, 16000000ULL, false, false, 500, false, 0u, 164ULL, 85u); // 80 ms idle
+    assert(opp == 1u && !gIdleClear.activeRender && gIdleClear.activeRenderStreak == 0u && gIdleClear.quietRenderStreak == 0u);
+
+    // 3e. Single-tick spike debounce & time-advance invariance: isolated >= 280 MHz-eq spikes separated by
+    //     quiet ticks MUST NOT accumulate across gaps or latch activeRender.
+    GpuDcvsState gSpike = {};
+    gSpike.init(8u, 17u, 5u);
+    (void)gpuDcvsStep(kOppMhz, gSpike, (490ULL * 16000000ULL) / kOppMhz[gSpike.curOpp], 16000000ULL, true, false, 500, false, 0u, 0ULL, 85u);
+    assert(!gSpike.activeRender && gSpike.activeRenderStreak == 1u);
+    (void)gpuDcvsStep(kOppMhz, gSpike, (100ULL * 16000000ULL) / kOppMhz[gSpike.curOpp], 16000000ULL, true, false, 500, false, 0u, 16ULL, 85u);
+    assert(!gSpike.activeRender && gSpike.activeRenderStreak == 0u);
+    (void)gpuDcvsStep(kOppMhz, gSpike, (490ULL * 16000000ULL) / kOppMhz[gSpike.curOpp], 16000000ULL, true, false, 500, false, 0u, 32ULL, 85u);
+    assert(!gSpike.activeRender && gSpike.activeRenderStreak == 1u);
+
+    // 3f. Deadband [180, 280) MHz-eq (230 MHz-eq): neither enters from false nor exits from true across 16 ticks.
+    GpuDcvsState gDead = {};
+    gDead.init(8u, 17u, 5u);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        (void)gpuDcvsStep(kOppMhz, gDead, (230ULL * 16000000ULL) / kOppMhz[gDead.curOpp], 16000000ULL, true, false, 500, false, 0u, i * 16ULL, 85u);
+        assert(!gDead.activeRender);
+    }
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        (void)gpuDcvsStep(kOppMhz, gDead, (490ULL * 16000000ULL) / kOppMhz[gDead.curOpp], 16000000ULL, true, false, 500, false, 0u, 300ULL + i * 16ULL, 85u);
+    }
+    assert(gDead.activeRender);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        (void)gpuDcvsStep(kOppMhz, gDead, (230ULL * 16000000ULL) / kOppMhz[gDead.curOpp], 16000000ULL, true, false, 500, false, 0u, 400ULL + i * 16ULL, 85u);
+        assert(gDead.activeRender);
+    }
+
+    // 3g. Cold-start ramp from lit-idle OPP 1 (195 MHz) under 490 MHz-eq load: MUST climb cleanly to >= 925 MHz with 0 post-settle oscillation.
+    GpuDcvsState gCold = {};
+    gCold.init(1u, 17u, 5u);
+    opp = 1u;
+    uint32_t coldOsc = 0u;
+    for (uint32_t i = 0u; i < 80u; ++i) {
+        const uint64_t curMhz = kOppMhz[opp];
+        uint64_t busyNs = (490ULL * 16000000ULL) / curMhz;
+        if (busyNs > 16000000ULL) busyNs = 16000000ULL;
+        const uint32_t next = gpuDcvsStep(kOppMhz, gCold, busyNs, 16000000ULL, true, false, 600, false, 0u, i * 16ULL, 85u);
+        if (i >= 25u && next != opp) coldOsc++;
+        opp = next;
+    }
+    assert(gCold.activeRender && kOppMhz[opp] >= 925u && coldOsc == 0u);
+
+    // 3h. Monotonicity: activeRender NEVER loosens targetUtilPct <= 55 (50% stays 50%) and NEVER relaxes
+    //     on touch (uiActive == true with targetUtilPct == 85 still enforces 55%, never relaxing to 85%).
+    GpuDcvsState gTight = {};
+    gTight.init(10u, 17u, 5u); // 826 MHz
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        (void)gpuDcvsStep(kOppMhz, gTight, (430ULL * 16000000ULL) / kOppMhz[gTight.curOpp], 16000000ULL, true, false, 500, false, 0u, i * 16ULL, 50u);
+    }
+    assert(gTight.activeRender && gTight.activeRenderStreak == 0u);
+    // At 925 MHz (OPP 12) & 450 MHz-eq (48.6% busy): @50% need=900*1.1=990 -> OPP 14 (1025), @55% need=818*1.1=899 (holds 925).
+    gTight.curOpp = 12u; // 925 MHz
+    assert(gpuDcvsStep(kOppMhz, gTight, (450ULL * 16000000ULL) / 925ULL, 16000000ULL, true, false, 500, false, 0u, 100ULL, 50u) > 12u);
+    gTight.curOpp = 12u;
+    assert(gpuDcvsStep(kOppMhz, gTight, (450ULL * 16000000ULL) / 925ULL, 16000000ULL, true, true, 500, false, 0u, 116ULL, 50u) > 12u);
+    // At 732 MHz (OPP 8) & 490 MHz-eq (66.9% busy) with uiActive == true and targetUtilPct == 85:
+    // @55% need=890*1.1=979 -> ramps to OPP 10 (826 MHz, +2 cap bypassed on uiActive -> OPP 14 = 1025 MHz);
+    // @85% need=576*1.1=633 -> would NOT ramp!
+    gTight.curOpp = 8u;
+    assert(gpuDcvsStep(kOppMhz, gTight, (490ULL * 16000000ULL) / 732ULL, 16000000ULL, true, true, 500, false, 0u, 132ULL, 85u) > 8u);
+}
+
+static void testPhase2M2WakeBurstAndMultiTierDdr() {
+    // 1. M2-P0: pm-sleep wake hardware reconciliation prevents stale curIdx from leaving Prime at 384 MHz
+    CpuGovDomainState dom = {};
+    dom.curIdx = 13u;
+    dom.quietTicks = 5u;
+    // Pre-fix bug: prev==next (13==13) skipped scmiFastSet even though hwCurLevel was 384 MHz (level 0)!
+    assert(cpuGovShouldWriteScmi(13u, 13u, 2227200u, 384000u, false));
+    assert(!cpuGovShouldWriteScmi(13u, 13u, 2227200u, 2227200u, false));
+    assert(cpuGovShouldWriteScmi(13u, 13u, 2227200u, 2227200u, true)); // forceSync always writes
+    cpuGovSyncDomainIdx(dom, 8u);
+    assert(dom.curIdx == 8u && dom.quietTicks == 0u);
+
+    // 2. M2-A: Bounded dual-loop elastic burst (die < 95C && shell < 41C, 2.0s max, 600ms rearm)
+    InteractiveBurstConfig bcfg = {};
+    InteractiveBurstState bst = {};
+    bst.init(bcfg.maxBurstMs);
+    // 2a. Lit idle: NEVER activates (0% IFPC/idle regression)
+    for (int i = 0; i < 100; ++i) {
+        assert(!interactiveBurstStep(bcfg, bst, 12u, true, false, false, 450, 320, false, false, false));
+    }
+    assert(bst.activations == 0u && bst.burstTicks == 0u && bst.budgetMs == bcfg.maxBurstMs);
+    // 2b. Thermally gated off when die >= 95.0 C or shell >= 41.0 C or hardCapTripped
+    assert(!interactiveBurstStep(bcfg, bst, 12u, true, false, false, 950, 350, false, true, true));
+    assert(!interactiveBurstStep(bcfg, bst, 12u, true, false, false, 820, 410, false, true, true));
+    assert(!interactiveBurstStep(bcfg, bst, 12u, true, false, false, 820, 350, true, true, true));
+    assert(!interactiveBurstStep(bcfg, bst, 12u, true, true, false, 820, 350, false, true, true)); // screenOff
+    // 2c. Valid interactive burst at die=88C (<95C), shell=37C (<41C): stays active for ~2000ms, then cools down!
+    uint32_t activeMs = 0u;
+    uint32_t trueTicks = 0u;
+    bool hitZero = false;
+    for (int i = 0; i < 200; ++i) {
+        if (interactiveBurstStep(bcfg, bst, 12u, true, false, false, 880, 370, false, true, true)) {
+            activeMs += 12u;
+            ++trueTicks;
+            if (bst.coolingDown && bst.budgetMs == 0u) hitZero = true;
+        }
+    }
+    assert(hitZero && activeMs >= 1980u && activeMs <= 2016u);
+    assert(bst.burstTicks == trueTicks);
+    assert(bst.coolingDown && !bst.active && bst.budgetMs < bcfg.rearmMs);
+    // Must stay off during cooldown until budget recovers >= 600 ms (~900 ms total at 2/3 refill)
+    for (int i = 0; i < 35; ++i) {
+        assert(!interactiveBurstStep(bcfg, bst, 12u, true, false, false, 880, 370, false, true, true));
+    }
+    assert(bst.coolingDown);
+    for (int i = 0; i < 25; ++i) {
+        (void)interactiveBurstStep(bcfg, bst, 12u, true, false, false, 880, 370, false, false, false);
+    }
+    assert(!bst.coolingDown && bst.budgetMs >= bcfg.rearmMs);
+    assert(interactiveBurstStep(bcfg, bst, 12u, true, false, false, 880, 370, false, true, true));
+
+    // 2d. cpuGovStep elastic burst allows Prime 3.80 GHz at die=88C (<95C) even from 2227 MHz in <=3 ticks
+    ScmiPerfLevel primeLvls[25] = {};
+    const uint32_t kPrimeKhz[25] = {
+        384000, 556800, 691200, 825600, 960000, 1094400, 1228800, 1363200, 1497600, 1651200,
+        1862400, 1996800, 2112000, 2227200, 2361600, 2476800, 2688000, 2841600, 2995200,
+        3091200, 3436800, 3532800, 3628800, 3724800, 3801600
+    };
+    for (uint32_t i = 0u; i < 25u; ++i) { primeLvls[i].khz = kPrimeKhz[i]; primeLvls[i].level = i; }
+    CpuGovConfig pcfg = {};
+    pcfg.headroomPct = 145u; pcfg.uiFloorIdx = 9u; pcfg.yieldFloorIdx = 6u;
+    pcfg.topSustainedIdx = 20u; pcfg.maxBoostIdx = 24u; pcfg.allowBoost = true; pcfg.boostMaxTempDeciC = 900;
+    CpuGovDomainState pst = {};
+    pst.curIdx = 13u; // 2227 MHz
+    for (int t = 0; t < 3; ++t) {
+        (void)cpuGovStep(primeLvls, 25u, pcfg, pst, 780u, 880, 20u, 20u, 0u, true, false, true);
+    }
+    assert(primeLvls[pst.curIdx].khz == 3801600u); // reached 3.80 GHz in 3 ticks (+4/tick slew during burst)
+
+    // 2e. G0 continuous-render floor: 1-3 tick cursor blinks NEVER fire; >=4 ticks (48ms) holds 1996.8 MHz for 150ms
+    ActiveRenderFloorState rst = {};
+    rst.init();
+    assert(activeRenderFloorKhz(rst, 12u, true, false, 0u, false, true) == 0u);
+    assert(activeRenderFloorKhz(rst, 12u, true, false, 0u, false, true) == 0u);
+    assert(activeRenderFloorKhz(rst, 12u, true, false, 0u, false, true) == 0u);
+    assert(activeRenderFloorKhz(rst, 12u, true, false, 0u, false, false) == 0u); // blink gap resets streak!
+    for (int i = 0; i < 4; ++i) {
+        uint32_t khz = activeRenderFloorKhz(rst, 12u, true, false, 0u, false, true);
+        if (i < 3) assert(khz == 0u);
+        else assert(khz == 1996800u);
+    }
+    // Holds 150ms after flips stop, then exits cleanly
+    assert(activeRenderFloorKhz(rst, 12u, true, false, 0u, false, false) == 1996800u);
+    for (int i = 0; i < 14; ++i) (void)activeRenderFloorKhz(rst, 12u, true, false, 0u, false, false);
+    assert(activeRenderFloorKhz(rst, 12u, true, false, 0u, false, false) == 0u);
+    // Yields immediately on pressure >= 2 or screenOff
+    for (int i = 0; i < 4; ++i) (void)activeRenderFloorKhz(rst, 12u, true, false, 0u, false, true);
+    assert(activeRenderFloorKhz(rst, 12u, true, false, 2u, false, true) == 0u);
+
+    // 3. M2-B: 4-tier DDR/LLCC scaling (4.8 / 9.6 / 12.8 / 16.5 GB/s) + UFS >= 9.6 GB/s P0 invariant
+    DdrMultiTierConfig dcfg = {};
+    DdrAutoState dst = { 0, 0u, 0u };
+    // 3a. Lit idle stays at 4.8 GB/s, ACV=0
+    for (int i = 0; i < 20; ++i) {
+        assert(ddrAutoStepMultiTier(dcfg, dst, 150u, 100u, 300u, 5u, false, false, false) == 0u);
+    }
+    assert(ddrMultiTierAcvMask(dst.state, dcfg.acvPerfMask) == 0u);
+    // 3b. Medium load (~2 cores busy = 1800) rises to Tier 1 (9.6 GB/s, ACV=0 — NOT 16.5G!)
+    uint32_t vote = 0u;
+    for (int i = 0; i < 5; ++i) vote = ddrAutoStepMultiTier(dcfg, dst, 700u, 500u, 1800u, 10u, false, false, false);
+    assert(vote == 9600000u);
+    ddrMultiTierSyncState(dcfg, dst, vote);
+    assert(dst.state == 1 && ddrMultiTierAcvMask(dst.state, dcfg.acvPerfMask) == 0u);
+    // 3c. Heavy load (3.6 cores busy) rises to Tier 2 (12.8 GB/s, ACV=0)
+    vote = 0u;
+    for (int i = 0; i < 5; ++i) vote = ddrAutoStepMultiTier(dcfg, dst, 900u, 850u, 3600u, 15u, false, false, false);
+    assert(vote == 12800000u);
+    ddrMultiTierSyncState(dcfg, dst, vote);
+    assert(dst.state == 2 && ddrMultiTierAcvMask(dst.state, dcfg.acvPerfMask) == 0u);
+    // 3d. Extreme saturation (6.0 cores busy) rises to Tier 3 (16.5 GB/s, ACV=0x4)
+    vote = 0u;
+    for (int i = 0; i < 5; ++i) vote = ddrAutoStepMultiTier(dcfg, dst, 980u, 980u, 6000u, 10u, false, false, false);
+    assert(vote == 16500000u);
+    ddrMultiTierSyncState(dcfg, dst, vote);
+    assert(dst.state == 3 && ddrMultiTierAcvMask(dst.state, dcfg.acvPerfMask) == 4u);
+    // 3e. Idle steps down 1 tier at a time (16.5 -> 12.8 -> 9.6 -> 4.8 GB/s) and drops ACV as soon as leaving Tier 3
+    for (int expectedTier = 2; expectedTier >= 0; --expectedTier) {
+        vote = 0u;
+        for (int i = 0; i < 40; ++i) vote = ddrAutoStepMultiTier(dcfg, dst, 50u, 50u, 100u, 0u, false, false, false);
+        assert(vote == dcfg.tierKbps[expectedTier]);
+        ddrMultiTierSyncState(dcfg, dst, vote);
+        assert(dst.state == expectedTier && ddrMultiTierAcvMask(dst.state, dcfg.acvPerfMask) == 0u);
+    }
+    // 3f. UFS 4.0 Gear 5 P0 Guard: from Tier 0 (4.8 GB/s), ufsActive IMMEDIATELY jumps to >= 9.6 GB/s in 1 tick
+    //     and NEVER downshifts below 9.6 GB/s while ufsActive remains true!
+    vote = ddrAutoStepMultiTier(dcfg, dst, 50u, 50u, 100u, 0u, false, true, false);
+    assert(vote == 9600000u);
+    ddrMultiTierSyncState(dcfg, dst, vote);
+    for (int i = 0; i < 100; ++i) {
+        assert(ddrAutoStepMultiTier(dcfg, dst, 0u, 0u, 0u, 0u, false, true, false) == 0u);
+    }
+    assert(dst.state == 1);
+
+    // 3g. Cold-Diff regression fix (S1/S3 glass_blur & S5 4K60 VPU):
+    //     gpuBusyPct=40% (gpuActive=true) + CPU sumBusyPm=2200 or 1100 MUST reach Tier 1 (9.6 GB/s, ACV=0),
+    //     NEVER starve at Tier 0 (4.8 GB/s) or cliff-jump 4.8 -> 12.8 GB/s!
+    DdrAutoState gst = { 0, 0u, 0u };
+    vote = 0u;
+    for (int i = 0; i < 5; ++i) {
+        vote = ddrAutoStepMultiTier(dcfg, gst, 700u, 600u, 2200u, 40u, true, false, false);
+    }
+    assert(vote == 9600000u);
+    ddrMultiTierSyncState(dcfg, gst, vote);
+    assert(gst.state == 1 && ddrMultiTierAcvMask(gst.state, dcfg.acvPerfMask) == 0u);
+    // And stays at Tier 1 (never drops to 4.8 GB/s) under gpuBusyPct=40% + sumBusyPm=1100
+    for (int i = 0; i < 60; ++i) {
+        assert(ddrAutoStepMultiTier(dcfg, gst, 500u, 400u, 1100u, 40u, true, false, false) == 0u);
+    }
+    assert(gst.state == 1);
+    // Still drops cleanly back to Tier 0 (4.8 GB/s) at lit-idle (gpu=5%, sumBusy=300)
+    vote = 0u;
+    for (int i = 0; i < 40; ++i) {
+        vote = ddrAutoStepMultiTier(dcfg, gst, 100u, 100u, 300u, 5u, false, false, false);
+    }
+    assert(vote == 4800000u);
+
+    // 3h. Live-hardware bug regression: periodic UFS I/O while sitting at Tier 3 (16.5 GB/s) MUST NOT
+    //     trap DDR at 16.5 GB/s forever — it MUST step down cleanly 16.5 -> 12.8 -> 9.6 GB/s and stop at Tier 1!
+    DdrAutoState ust = { 3, 0u, 0u };
+    vote = 0u;
+    for (int i = 0; i < 40; ++i) {
+        const bool ufsPulse = ((i % 10) == 0);
+        vote = ddrAutoStepMultiTier(dcfg, ust, 200u, 200u, 400u, 5u, false, ufsPulse, false);
+    }
+    assert(vote == 12800000u);
+    ddrMultiTierSyncState(dcfg, ust, vote);
+    assert(ust.state == 2 && ddrMultiTierAcvMask(ust.state, dcfg.acvPerfMask) == 0u);
+    vote = 0u;
+    for (int i = 0; i < 40; ++i) {
+        const bool ufsPulse = ((i % 10) == 0);
+        vote = ddrAutoStepMultiTier(dcfg, ust, 200u, 200u, 400u, 5u, false, ufsPulse, false);
+    }
+    assert(vote == 9600000u);
+    ddrMultiTierSyncState(dcfg, ust, vote);
+    assert(ust.state == 1);
+    // And NEVER steps below 9.6 GB/s while UFS remains continuously active!
+    for (int i = 0; i < 100; ++i) {
+        assert(ddrAutoStepMultiTier(dcfg, ust, 50u, 50u, 100u, 0u, false, true, false) == 0u);
+    }
+    assert(ust.state == 1);
+
+    // 4. Live-hardware bug regression (M2-P0 post-wake GPU 195 MHz 40 Hz starvation trap):
+    //    Starting cold at opp=1 (195 MHz) with non-touch 50% busy continuous rendering MUST escape
+    //    to opp=2 (301 MHz) after 3 ticks (48 ms), while lit-idle (5% busy) stays at opp=1 (195 MHz)!
+    static constexpr uint32_t kGpuOpp[18] = {
+        0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225
+    };
+    GpuDcvsState gWake = {};
+    gWake.init(1u, 17u, 5u);
+    for (int i = 0; i < 20; ++i) {
+        assert(gpuDcvsStep(kGpuOpp, gWake, 800000ULL, 16000000ULL, false, false, 500, false, 0u, i * 16ULL, 85u) == 1u);
+    }
+    uint32_t wOpp = 1u;
+    for (int i = 0; i < 3; ++i) {
+        wOpp = gpuDcvsStep(kGpuOpp, gWake, 8000000ULL, 16000000ULL, true, false, 600, false, 0u, 400ULL + i * 16ULL, 85u);
+    }
+    assert(wOpp == 2u && kGpuOpp[wOpp] == 301u);
+    // 4b. Anti-ping-pong regression (caught in M3 15-min soak post-wake s5_post_wake_native_120hz):
+    //     Once at opp=2 (301 MHz), sustained ~110 MHz-eq work (~36.5% busy at 301 MHz, 56% busy at 195 MHz)
+    //     MUST stay rock-solid at opp=2 for 30 consecutive ticks (never drop back to 195 MHz in 32 ms!),
+    //     and still drop cleanly to opp=1 after >= 80 ms true idle.
+    for (int i = 0; i < 30; ++i) {
+        wOpp = gpuDcvsStep(kGpuOpp, gWake, 5850000ULL, 16000000ULL, true, false, 650, false, 0u, 500ULL + i * 16ULL, 85u);
+        assert(wOpp == 2u);
+    }
+    for (int i = 0; i < 8; ++i) {
+        wOpp = gpuDcvsStep(kGpuOpp, gWake, 0ULL, 16000000ULL, false, false, 500, false, 0u, 1100ULL + i * 16ULL, 85u);
+    }
+    assert(wOpp == 1u);
+
+    // 5. M3-1 rev2: Hardware-UI-Gated Prime UI hint (0 during headless compute & screen-off; 1 on active UI)
+    assert(computePrimeUiHint(false, false, false, false) == 0u); // headless 8c compute / lit-idle -> 0
+    assert(computePrimeUiHint(true,  true,  true,  true)  == 0u); // screen-off -> always 0
+    assert(computePrimeUiHint(false, true,  false, false) == 1u); // continuous 120Hz flips -> 1
+    assert(computePrimeUiHint(false, false, true,  false) == 1u); // interactive burst -> 1
+    assert(computePrimeUiHint(false, false, false, true)  == 1u); // touch/HID input -> 1
+
+    // 6. Cold-Diff Red->Green regression tests (OPEN-1..OPEN-7):
+    // 6a. OPEN-1: Burst MUST NEVER bypass user cap (2000 MHz), thermal hard cap (capIdx=16), or custom cpu.temp!
+    {
+        CpuGovDomainState capSt = {};
+        capSt.curIdx = 11u; // 1996.8 MHz
+        const uint32_t userCapIdx = scmiLevelAtMostKhz(primeLvls, 25u, 2000000u); // idx 11 (1996.8 MHz)
+        for (int t = 0; t < 10; ++t) {
+            (void)cpuGovStep(primeLvls, 25u, pcfg, capSt, 900u, 800, 20u, userCapIdx, 0u, true, false, true, 950);
+            assert(primeLvls[capSt.curIdx].khz <= 2000000u);
+        }
+        // Thermal hard cap capIdx=16 (2688 MHz) at die 94.5 C: MUST stay <= 2688 MHz even during burst!
+        CpuGovDomainState thSt = {};
+        thSt.curIdx = 16u;
+        for (int t = 0; t < 10; ++t) {
+            (void)cpuGovStep(primeLvls, 25u, pcfg, thSt, 900u, 945, 16u, 20u, 0u, true, false, true, 950);
+            assert(primeLvls[thSt.curIdx].khz <= 2688000u);
+        }
+        // Custom cpu.temp=75 C lowers burst die ceiling to 76.0 C (pol.boostMaxTempDeciC)
+        const ThermalPolicyParams tunedPol = thermalPolicyTuned(thermalPolicyParams(kThermalProfileBalanced), 75u, 0u, 0u);
+        const int32_t burstDieLim = interactiveBurstMaxDieDeciC(tunedPol, 75u);
+        assert(burstDieLim == 760);
+        InteractiveBurstConfig customCfg = {};
+        customCfg.maxDieDeciC = burstDieLim;
+        InteractiveBurstState cbst = {};
+        cbst.init(customCfg.maxBurstMs);
+        assert(!interactiveBurstStep(customCfg, cbst, 12u, true, false, false, 760, 350, false, true, true));
+        assert(interactiveBurstStep(customCfg, cbst, 12u, true, false, false, 755, 350, false, true, true));
+        // Even if burstActive is manually passed at die=76.5 C with tuned policy (boostMaxTemp=760), Prime stays <= topSustained
+        CpuGovConfig ctCfg = pcfg;
+        ctCfg.boostMaxTempDeciC = tunedPol.boostMaxTempDeciC;
+        CpuGovDomainState ctSt = {};
+        ctSt.curIdx = 20u;
+        (void)cpuGovStep(primeLvls, 25u, ctCfg, ctSt, 900u, 765, 20u, 20u, 0u, true, false, true, burstDieLim);
+        assert(ctSt.curIdx == 20u);
+    }
+
+    // 6b. OPEN-2: Charging shell thermal guard MUST remain conservative max(board, oled), NOT 60/40 blend!
+    {
+        for (int32_t boardD : { 420, 450, 469, 475 }) {
+            const int32_t oledD = 360;
+            const int32_t chgShell = selectChargeShellTempDeciC(true, true, boardD, true, oledD, true, 3400);
+            assert(chgShell == boardD);
+            ChargeHeat chNew{}, chOld{};
+            chNew.init(); chOld.init();
+            chNew.stepCase(chgShell);
+            chOld.stepCase(boardD);
+            assert(chNew.pressure() == chOld.pressure());
+            if (boardD == 420) assert(chNew.pressure() == 1u);
+            if (boardD >= 450) assert(chNew.pressure() == 2u);
+        }
+    }
+
+    // 6c. OPEN-3: mem.high (forceHigh=true) under Multi-Tier DDR MUST immediately reach & hold 16.5 GB/s even at light load!
+    {
+        DdrAutoState mh = { 0, 0u, 0u };
+        assert(ddrAutoStepMultiTier(dcfg, mh, 50u, 50u, 100u, 0u, false, false, false, true) == 16500000u);
+        ddrMultiTierSyncState(dcfg, mh, 16500000u);
+        assert(mh.state == 3 && ddrMultiTierAcvMask(mh.state, dcfg.acvPerfMask) == 4u);
+        for (int i = 0; i < 100; ++i) {
+            assert(ddrAutoStepMultiTier(dcfg, mh, 20u, 20u, 40u, 0u, false, false, false, true) == 0u);
+        }
+        assert(mh.state == 3);
+    }
+
+    // 6d. OPEN-4: GPU opp=1<->2 steady-state sweep 60..190 MHz-eq MUST exhibit ZERO post-settle oscillation!
+    {
+        for (uint64_t work = 60ULL; work <= 190ULL; work += 5ULL) {
+            GpuDcvsState gSw = {};
+            gSw.init(1u, 17u, 5u);
+            uint32_t cur = 1u;
+            uint32_t osc = 0u;
+            for (uint32_t i = 0u; i < 200u; ++i) {
+                uint64_t busyNs = (work * 16000000ULL) / kGpuOpp[cur];
+                if (busyNs > 16000000ULL) busyNs = 16000000ULL;
+                const uint32_t nxt = gpuDcvsStep(kGpuOpp, gSw, busyNs, 16000000ULL, true, false, 600, false, 0u, i * 16ULL, 85u);
+                if (i >= 40u && nxt != cur) osc++;
+                cur = nxt;
+            }
+            assert(osc == 0u);
+        }
+    }
+
+    // 6e. OPEN-5: Burst budget MUST recharge during screenOff so first touch on wake gets burst!
+    {
+        InteractiveBurstState sbst = {};
+        sbst.init(bcfg.maxBurstMs);
+        sbst.budgetMs = 0u;
+        sbst.coolingDown = true;
+        for (int i = 0; i < 100; ++i) {
+            assert(!interactiveBurstStep(bcfg, sbst, 12u, true, true, false, 500, 320, false, false, false));
+        }
+        assert(!sbst.coolingDown && sbst.budgetMs >= bcfg.rearmMs);
+        assert(interactiveBurstStep(bcfg, sbst, 12u, true, false, false, 500, 320, false, true, true));
+    }
+
+    // 6f. OPEN-7: Toggling multiTier off while at 9.6 GB/s MUST upshift to 16.5 GB/s under heavy load AND cool to 4.8 GB/s on idle!
+    {
+        DdrCpuAutoConfig bincfg = {};
+        DdrAutoState binSt = { 1, 0u, 0u };
+        ddrAutoSyncState(bincfg, binSt, 9600000u);
+        assert(binSt.state == 2);
+        uint32_t v = 0u;
+        for (int i = 0; i < 10; ++i) {
+            v = ddrAutoStepCpuOnly(bincfg, binSt, 950u, 950u, 4500u, 5u, false, false, false);
+            if (v != 0u) break;
+        }
+        assert(v == 16500000u);
+        // And under idle from 9.6 GB/s, cools cleanly to 4.8 GB/s after downStreakTicks
+        ddrAutoSyncState(bincfg, binSt, 9600000u);
+        assert(binSt.state == 2);
+        v = 0u;
+        for (int i = 0; i < 45; ++i) {
+            v = ddrAutoStepCpuOnly(bincfg, binSt, 50u, 50u, 100u, 0u, false, false, false);
+            if (v != 0u) break;
+        }
+        assert(v == 4800000u);
+    }
+
+    // 6g. Rev2 Cold-Diff Red->Green: OPEN-A (gear 8 hysteresis 41.2 -> 40.5 C), OPEN-B (mcapUserOverride & ownHold),
+    //     D7 (ddrOffShouldRelease for 9.6/12.8/16.5G & OPEN-6 fb perf split line lengths < 384B).
+    {
+        // OPEN-A: shell rises to 41.2 C (enters gear 8, pressure=1) then cools to 40.5 C (still gear 8, pressure=1):
+        // burst MUST remain OFF until gear 8 hysteresis exits (< 40.0 C)!
+        int32_t sg = shellGearStep(-1, 412);
+        assert(sg == 8 && shellGearPressure(sg) == 1u);
+        sg = shellGearStep(sg, 405);
+        assert(sg == 8 && shellGearPressure(sg) == 1u);
+        InteractiveBurstState g8st = {};
+        g8st.init(bcfg.maxBurstMs);
+        assert(!interactiveBurstStep(bcfg, g8st, 12u, true, false, false, 700, 405, false, true, true,
+                                     (shellGearPressure(sg) > 0u) || (sg >= 8)));
+        sg = shellGearStep(sg, 398);
+        assert(sg < 8 && shellGearPressure(sg) == 0u);
+        assert(interactiveBurstStep(bcfg, g8st, 12u, true, false, false, 700, 398, false, true, true,
+                                    (shellGearPressure(sg) > 0u) || (sg >= 8)));
+
+        // OPEN-B: explicit user `freq mcap 1500 1500` (mcHotCapUserOverride=true) MUST stay enforced during burst,
+        // and explicit `ownHold` (`cpu.hold`/`cpu.holdms`) MUST NOT be lifted by non-touch burst!
+        const uint32_t m1500 = scmiLevelAtMostKhz(primeLvls, 25u, 1500000u);
+        const CpuDomainBurstCaps mcUserCaps = computeCpuDomainBurstCaps(
+            primeLvls, 25u, 1u, 20u, 20u, 0u, 0u, 24u, 1500000u, true,
+            true, false, true, true, false, 450);
+        assert(mcUserCaps.effShellCap == m1500 && mcUserCaps.maxBoostIdx == m1500 && !mcUserCaps.allowBoost);
+        const CpuDomainBurstCaps uCap3500 = computeCpuDomainBurstCaps(
+            primeLvls, 25u, 1u, 20u, 20u, 3500000u, 0u, 24u, 0u, false,
+            false, false, true, true, false, 450);
+        assert(primeLvls[uCap3500.maxBoostIdx].khz <= 3500000u);
+        assert(!burstLiftsCpuBounce(false, true, true));  // non-touch burst does NOT lift ownHold
+        assert(burstLiftsCpuBounce(true, true, true));    // real touch/HID input still lifts
+        assert(burstLiftsCpuBounce(false, true, false));  // without ownHold, burst lifts normally
+
+        // D7: gov-off ddr auto off releases 9.6/12.8/16.5G, ignores 4.8G
+        assert(ddrOffShouldRelease(9600000u));
+        assert(ddrOffShouldRelease(12800000u));
+        assert(ddrOffShouldRelease(16500000u));
+        assert(!ddrOffShouldRelease(4800000u));
+
+        // OPEN-6: verify both halves of fbPerfDump stay comfortably below sm8845_usbcon_printf 384B buffer even on 120s+ extreme counts
+        char p1[384], p2[384];
+        const int n1 = std::snprintf(
+            p1, sizeof(p1),
+            "\r\n[fb] perf: active=%u win=%llums flips=%u distinct=%u distinct_fps=%u.%u intf=%u fps=%u.%u "
+            "active_fps=%u.%u active_ms=%llu frame_p50_ms=%u.%02u frame_p95_ms=%u.%02u fps_p99_ms=%u.%02u "
+            "dt_max_ms=%u.%02u idle_gaps=%u ",
+            2u, 999999ULL, 999999u, 999999u, 120u, 9u, 999999u, 120u, 9u,
+            120u, 9u, 999999ULL, 999u, 99u, 999u, 99u, 999u, 99u, 999u, 99u, 9999u);
+        const int n2 = std::snprintf(
+            p2, sizeof(p2),
+            "jank12ms=%u jank16ms=%u jank33ms=%u "
+            "lag_late=%u fence_max_us=%u latch_max_us=%u in2photon_p50_ms=%u.%02u in2photon_p95_ms=%u.%02u "
+            "scan_ovl=%u drop=%u cb3_fsr=0x%x\r\n",
+            99999u, 99999u, 99999u, 99999u, 9999999u, 9999999u, 999u, 99u, 999u, 99u, 9999u, 9999u, 0xffffffffu);
+        assert(n1 > 0 && n1 < 350 && n2 > 0 && n2 < 350);
+    }
+}
+
 int main() {
     testGpuBoostSamples();
     testGpuPair();
@@ -2521,6 +3221,7 @@ int main() {
     testBatteryTimeEstimate();
     testThermalProtectionAndShellGears();
     testCpuGovernorAndBoost();
+    testNoHigherClocksWithoutTemp();
     testGov12msTickTimingContracts();
     testGpuDcvs();
     testDdrBcmVoting();
@@ -2533,6 +3234,8 @@ int main() {
     testWave3BAlorLlccEncoding();
     testWave3BGen8BwDcvs();
     testWave4BBgCapPolicy();
-    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
+    testAndroidDvfsAlignment();
+    testPhase2M2WakeBurstAndMultiTierDdr();
+    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp + Android DVFS Align + M2 Wake/Burst/MultiTierDDR ASan+UBSan 100%% OK)\n");
     return 0;
 }

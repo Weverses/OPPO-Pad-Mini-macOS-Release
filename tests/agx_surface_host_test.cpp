@@ -550,6 +550,14 @@ void threads() {
     CHECK(s.refs == 1 && gTable.used == 0);
 }
 
+void nameImportOutcomeReportsRefusals() {
+    CHECK(classifyNameImportOutcome(false, 4096, 1, true) == NameImportOutcome::kDisabled);
+    CHECK(classifyNameImportOutcome(true, 0, 1, true) == NameImportOutcome::kBadImport);
+    CHECK(classifyNameImportOutcome(true, 4096, 0, true) == NameImportOutcome::kWatchRefused);
+    CHECK(classifyNameImportOutcome(true, 4096, 7, false) == NameImportOutcome::kBoGone);
+    CHECK(classifyNameImportOutcome(true, 4096, 7, true) == NameImportOutcome::kOk);
+}
+
 }  // namespace
 
 int main() {
@@ -567,6 +575,7 @@ int main() {
     fencesWrapAndComeOutOfOrder();
     theTableAgainstAMap();
     threads();
+    nameImportOutcomeReportsRefusals();
     if (failures) return std::printf("agx_surface_host_test: %d failure(s)\n", failures), 1;
     std::puts("agx_surface_host_test: all passed (a CPU lock waits for the last writer, and for nobody else)");
     return 0;

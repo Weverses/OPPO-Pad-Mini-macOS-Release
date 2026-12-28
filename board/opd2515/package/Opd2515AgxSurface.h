@@ -409,6 +409,28 @@ struct Writes {
     }
 };
 
+// Outcome of naming an imported BO with "IOSurfID" metadata so mSetMetadata never silently
+// returns success when the watch could not be installed (cpulock off, 1024-slot table full,
+// missing surface, page-span mismatch, or BO closed concurrently).
+enum class NameImportOutcome : uint8_t {
+    kOk = 0,
+    kDisabled,
+    kBadImport,
+    kWatchRefused,
+    kBoGone,
+};
+
+constexpr NameImportOutcome classifyNameImportOutcome(bool cpulockEnabled,
+                                                      uint64_t importBytes,
+                                                      uint32_t watchSlot,
+                                                      bool boStillLive) {
+    if (!cpulockEnabled) return NameImportOutcome::kDisabled;
+    if (importBytes == 0) return NameImportOutcome::kBadImport;
+    if (watchSlot == 0) return NameImportOutcome::kWatchRefused;
+    if (!boStillLive) return NameImportOutcome::kBoGone;
+    return NameImportOutcome::kOk;
+}
+
 }  // namespace opd2515_surface
 
 #endif  // OPD2515_AGX_SURFACE_H

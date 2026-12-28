@@ -19,7 +19,7 @@ The following upstream components and derived works are licensed under
   (`https://github.com/UniXNU/UniXNU`, `https://github.com/UniXNU/UniXNU-sheng`)
   - `Copyright (c) 2026, UniXNU contributors. All rights reserved.`
   - Used in: `releases/efi/UniXNU.efi`, `board/opd2515/package/qcom/*`,
-    `board/opd2515/package/qcom_iris/kernel/{VtHost.cpp,VtParavirt.cpp,VtWire.h}`,
+    `board/opd2515/package/qcom_iris/kernel/{VtHost.cpp,VtKeep.h,VtParavirt.cpp,VtPieces.h,VtRoom.h,VtWire.h}`,
     build/prelink pipeline, and board helpers.
 - **NativeMetal** ([UniXNU](https://github.com/UniXNU/NativeMetal), [A829 fork and per-file notices](https://github.com/Weverses/NativeMetal-A829/blob/e7742eadb36e5265527a0b6e1645ee2b67c8d452/A829.md#source-and-licence))
   - `Copyright (c) 2026, UniXNU contributors. All rights reserved.`

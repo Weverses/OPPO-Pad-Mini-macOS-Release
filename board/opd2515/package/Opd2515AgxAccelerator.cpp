@@ -224,6 +224,9 @@ AGXAccelerator::start(IOService * provider)
 	}
 	setProperty("NativeAdrenoRenderServer", kRenderServer);
 	setProperty("model", "Qualcomm Adreno 829");
+	/* Read without a look whether it is there (PyTorch crashed: yzddmr6's OnePlus Pad port, fafeaa676). Four colour caches in two
+	 * slices (Mesa, freedreno_devices.py), and as many shader processors as colour caches (freedreno_dev_info.py). */
+	setProperty("gpu-core-count", 4, 32);
 	plugin = OSDynamicCast(OSString, getProperty("MetalPluginName"));
 	pluginClass = OSDynamicCast(OSString, getProperty("MetalPluginClassName"));
 	registerService();
@@ -3602,8 +3605,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		break;
 	}
 	IOLockUnlock(lock_);
-	if (named != 0 && __atomic_load_n(&agx_cpulock, __ATOMIC_ACQUIRE)) {
-		(void)nameImport(named, surface, false);   /* advisory: the metadata itself was stored */
+	if (named != 0 && r == kIOReturnSuccess) {
+		/* A refused IOSurfID requires synchronous completion in the client. */
+		r = nameImport(named, surface, false);
 	}
 	agx_surface_unwatch(freedWatch);
 	if (drop != NULL) {
@@ -3626,10 +3630,12 @@ AGXDeviceUserClient::nameImport(uint64_t handle, uint32_t id, bool bind)
 	IOReturn r = kIOReturnBadArgument;
 	IOLockLock(lock_);
 	AGXBo *bo = closed_ || stopped_ ? NULL : find(handle);
-	if (bo == NULL) {
-		if (closed_ || stopped_) r = kIOReturnNotReady;
-	} else if (bind && (!__atomic_load_n(&agx_cpulock, __ATOMIC_ACQUIRE) ||
-	    !canBind(bo->imported, bo->iova != 0, !bo->read_only, bo->snooped))) {
+	if (!__atomic_load_n(&agx_cpulock, __ATOMIC_ACQUIRE)) {
+		r = kIOReturnUnsupported;
+	} else if (bo == NULL) {
+		if (!bind) r = kIOReturnNotFound;
+		else if (closed_ || stopped_) r = kIOReturnNotReady;
+	} else if (bind && !canBind(bo->imported, bo->iova != 0, !bo->read_only, bo->snooped)) {
 		r = kIOReturnUnsupported;
 	} else if (bo->binding.boundId) {
 		if (bo->binding.boundId == id) r = kIOReturnSuccess;
@@ -3640,21 +3646,21 @@ AGXDeviceUserClient::nameImport(uint64_t handle, uint32_t id, bool bind)
 
 	if (pages.bytes != 0) {
 		const uint32_t watch = agx_surface_watch(getProvider(), id, task_, pages);
-		if (watch != 0) {
-			uint32_t release = 0;
-			IOLockLock(lock_);
-			bo = closed_ || stopped_ ? NULL : find(handle);
-			const bool accepting = __atomic_load_n(&agx_cpulock, __ATOMIC_ACQUIRE) != 0;
-			if (install(bo ? &bo->binding : NULL, watch, id, bind, watching_, bound_, release, accepting)) {
-				r = kIOReturnSuccess;
-			} else if (!bo) {
-				r = kIOReturnNotReady;
-			} else if (!accepting) {
-				r = kIOReturnUnsupported;
-			}
-			IOLockUnlock(lock_);
-			agx_surface_unwatch(release);
+		uint32_t release = watch;
+		IOLockLock(lock_);
+		bo = closed_ || stopped_ ? NULL : find(handle);
+		const bool accepting = __atomic_load_n(&agx_cpulock, __ATOMIC_ACQUIRE) != 0;
+		switch (classifyNameImportOutcome(accepting, pages.bytes, watch, bo != NULL)) {
+		case NameImportOutcome::kOk:
+			if (install(&bo->binding, watch, id, bind, watching_, bound_, release)) r = kIOReturnSuccess;
+			break;
+		case NameImportOutcome::kDisabled:     r = kIOReturnUnsupported; break;
+		case NameImportOutcome::kBadImport:    r = kIOReturnBadArgument; break;
+		case NameImportOutcome::kWatchRefused: r = bind ? kIOReturnBadArgument : kIOReturnNoResources; break;
+		case NameImportOutcome::kBoGone:       r = bind ? kIOReturnNotReady : kIOReturnNotFound; break;
 		}
+		IOLockUnlock(lock_);
+		agx_surface_unwatch(release);
 	}
 	if (r != kIOReturnSuccess) {
 		__atomic_add_fetch(&agx_watch_stats.refused, 1u, __ATOMIC_RELAXED);

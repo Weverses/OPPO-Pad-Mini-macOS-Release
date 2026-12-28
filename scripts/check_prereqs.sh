@@ -138,39 +138,73 @@ echo ""
 echo "[2/3] 实机连接状态探测（只读，不阻塞）"
 DETECTED_MODE="none"
 DATA_STATE="unchecked"
+SLOT_POISON_PILL=0
 
-# 2A. Check Fastboot
+# 2A. Check Fastboot (strictly distinguish GBL SuperFb from Android ABL / fastbootd)
 if command -v fastboot >/dev/null 2>&1; then
-    if ! FB_DEVS=$(run_with_timeout 4 fastboot devices 2>/dev/null | awk 'NF >= 2'); then
-        fail "fastboot devices 执行失败或超时，请检查 USB 连接和访问权限"
-    elif [[ -n "$FB_DEVS" ]]; then
-        DETECTED_MODE="fastboot"
-        info "Fastboot 设备列表: ${FB_DEVS}"
-        if ! FB_PROD=$(run_with_timeout 4 fastboot getvar product 2>&1 | awk '
-            sub(/^[[:space:]]*(\(bootloader\)[[:space:]]+)?product:[[:space:]]*/, "") {
-                sub(/[[:space:]]+$/, ""); print
-            }'); then
-            fail "fastboot getvar product 执行失败或超时，请检查 USB 连接和访问权限"
-        elif [[ "$FB_PROD" != "canoe" ]]; then
-            fail "Fastboot product = '${FB_PROD:-unknown}'（请确认已部署 GBL 并用「电源键 + 音量上键」进入 GBL Fastboot）"
-        else
-            ok "Fastboot product = canoe（确认为 GBL/SuperFb Fastboot）"
-            # GBL may omit this variable. A timeout or a failed partial value is not proof of unlock.
-            FB_UNLOCK_STATUS=0
-            FB_UNLOCK=$(run_with_timeout 4 fastboot getvar unlocked 2>&1 | awk '
-                sub(/^[[:space:]]*(\(bootloader\)[[:space:]]+)?unlocked:[[:space:]]*/, "") {
-                    sub(/[[:space:]]+$/, ""); print
-                }') || FB_UNLOCK_STATUS=$?
-            if [[ "$FB_UNLOCK_STATUS" -eq 124 || ( "$FB_UNLOCK_STATUS" -ne 0 && -n "$FB_UNLOCK" ) ]]; then
-                fail "fastboot getvar unlocked 超时或未完整返回，请检查连接后重试"
-            elif [[ "$FB_UNLOCK" == "yes" ]]; then
-                ok "Bootloader 解锁状态: unlocked = yes"
-            elif [[ -n "$FB_UNLOCK" ]]; then
-                fail "Bootloader 状态 unlocked = ${FB_UNLOCK}（必须先解锁 Bootloader）"
-            else
-                info "GBL Fastboot 未返回 unlocked 字段，未确认解锁状态"
+    FB_OK="0"
+    FB_STATUS="no_device"
+    FB_DEVS=""
+    FB_PROD=""
+    FB_MARKERS=""
+    FB_MSG=""
+    if command -v python3 >/dev/null 2>&1; then
+        FB_PROBE_JSON=$(python3 "${REPO_DIR}/scripts/fastboot_guard.py" probe --timeout 4.0 --json) || true
+        eval "$(python3 - "$FB_PROBE_JSON" <<'PY'
+import json, shlex, sys
+try:
+    data = json.loads(sys.argv[1])
+    if not isinstance(data, dict):
+        raise TypeError("expected JSON object")
+except Exception:
+    data = {"ok": False, "status": "probe_error", "devices": [], "product": "", "abl_markers": {}, "message": "fastboot_guard 探测返回异常"}
+devs = " | ".join(data.get("devices") or [])
+markers = ", ".join(f"{k}={v}" for k, v in (data.get("abl_markers") or {}).items())
+for k, v in (
+    ("FB_OK", "1" if data.get("ok") else "0"),
+    ("FB_STATUS", str(data.get("status") or "probe_error")),
+    ("FB_DEVS", devs),
+    ("FB_PROD", str(data.get("product") or "")),
+    ("FB_MARKERS", markers),
+    ("FB_MSG", str(data.get("message") or "")),
+):
+    print(f"{k}={shlex.quote(v)}")
+PY
+        )"
+    else
+        # Without python3, avoid falsely setting DETECTED_MODE="fastboot" when no Fastboot device is attached.
+        if FB_DEVS_RAW=$(fastboot devices 2>/dev/null | awk 'NF >= 2'); then
+            if [[ -n "$FB_DEVS_RAW" ]]; then
+                FB_STATUS="probe_error"
+                FB_DEVS="$FB_DEVS_RAW"
+                FB_MSG="缺少 python3，无法运行 fastboot_guard.py 鉴别 GBL / ABL Fastboot"
             fi
         fi
+    fi
+    if [[ "$FB_STATUS" != "no_device" ]]; then
+        DETECTED_MODE="fastboot"
+        if [[ -n "$FB_DEVS" ]]; then
+            info "Fastboot 设备列表: ${FB_DEVS}"
+        fi
+        case "$FB_STATUS" in
+            gbl_ok)
+                ok "Fastboot product = canoe，且未检测到 Android ABL / fastbootd 特征变量（确认为 GBL/SuperFb Fastboot）"
+                ;;
+            abl_fastboot)
+                fail "Fastboot 虽然返回 product=${FB_PROD}，但检测到 Android ABL 特征变量（${FB_MARKERS}），不是 GBL SuperFb Fastboot！"
+                info "说明：abl-original-signed.img 的原厂 ABL Fastboot 也会返回 product=canoe，但 GBL SuperFb (BDS.efi) 绝不会返回 current-slot / unlocked / is-userspace。"
+                info "严禁在此状态下执行 fastboot boot（易导致 A/B 切槽掉入 900E 变砖，见 #118）；请关机后按住「音量上键 + 电源键」看到 Entering Boot Menu 松手，选 Enter Fastboot。"
+                ;;
+            fastbootd)
+                fail "检测到 Android userspace fastbootd（${FB_MARKERS}），不是 GBL SuperFb Fastboot！请关机后按住「音量上键 + 电源键」进 Boot Menu -> Enter Fastboot。"
+                ;;
+            wrong_product)
+                fail "Fastboot product = '${FB_PROD:-unknown}'（请确认已部署 GBL 并用「电源键 + 音量上键」进入 GBL Fastboot）"
+                ;;
+            *)
+                fail "Fastboot 探测失败或超时：${FB_MSG}"
+                ;;
+        esac
     fi
 fi
 
@@ -184,8 +218,9 @@ if [[ "$DETECTED_MODE" == "none" ]] && command -v adb >/dev/null 2>&1; then
         DEVICE=$(adb shell getprop ro.product.device 2>/dev/null | tr -d '\r' || true)
         BUILD=$(adb shell getprop ro.build.display.id 2>/dev/null | tr -d '\r' || true)
         LOCKED=$(adb shell getprop ro.boot.flash.locked 2>/dev/null | tr -d '\r' || true)
+        SLOT_SUFFIX=$(adb shell getprop ro.boot.slot_suffix 2>/dev/null | tr -d '\r' || true)
         SOC=$(adb shell getprop ro.board.platform 2>/dev/null | tr -d '\r' || true)
-        info "机型信息: model=${MODEL:-?} device=${DEVICE:-?} platform=${SOC:-?} build=${BUILD:-?}"
+        info "机型信息: model=${MODEL:-?} device=${DEVICE:-?} platform=${SOC:-?} slot=${SLOT_SUFFIX:-?} build=${BUILD:-?}"
 
         if [[ "$MODEL" == *"OPD2515"* || "$DEVICE" == *"OP6548L1"* || "$DEVICE" == *"OPD2515"* ]]; then
             ok "机型核验通过：确认为 OPPO Pad Mini (OPD2515 / OP6548L1)"
@@ -204,6 +239,44 @@ if [[ "$DETECTED_MODE" == "none" ]] && command -v adb >/dev/null 2>&1; then
         # Optional pure read-only root inspection
         if adb shell su -c "id" 2>/dev/null | grep -q "uid=0"; then
             ok "Root 权限可用（仅执行只读分区与 efisp 检查）"
+            if [[ "$SLOT_SUFFIX" == "_a" || "$SLOT_SUFFIX" == "_b" ]]; then
+                if command -v python3 >/dev/null 2>&1; then
+                    SLOT_TABLE=$(run_with_timeout 6 adb shell -T \
+                        "su -c 'for p in abl_a abl_b vbmeta_a vbmeta_b; do sz=\$(blockdev --getsize64 /dev/block/by-name/\$p 2>/dev/null || echo 0); h=\"\"; if [ \"\$sz\" -gt 0 ] 2>/dev/null && [ \"\$sz\" -le 4194304 ] 2>/dev/null; then h=\$(sha256sum /dev/block/by-name/\$p 2>/dev/null); h=\${h%% *}; fi; echo \"\$p \$sz \$h\"; done'" \
+                        2>/dev/null | tr -d '\r') || SLOT_TABLE=""
+                    SLOT_AUDIT_STATUS="unreadable"
+                    SLOT_AUDIT_SEV="warn"
+                    SLOT_AUDIT_MSG="双槽 GBL 校验脚本解析异常"
+                    SLOT_JSON=$(printf '%s\n' "$SLOT_TABLE" | python3 "${REPO_DIR}/scripts/fastboot_guard.py" audit-slots --slot "$SLOT_SUFFIX" --json) || true
+                    eval "$(python3 - "$SLOT_JSON" <<'PY'
+import json, shlex, sys
+try:
+    data = json.loads(sys.argv[1])
+    if not isinstance(data, dict):
+        raise TypeError("expected JSON object")
+except Exception:
+    data = {"status": "unreadable", "severity": "warn", "message": "双槽 GBL 校验脚本解析异常"}
+for k, v in (
+    ("SLOT_AUDIT_STATUS", str(data.get("status") or "unreadable")),
+    ("SLOT_AUDIT_SEV", str(data.get("severity") or "warn")),
+    ("SLOT_AUDIT_MSG", str(data.get("message") or "")),
+):
+    print(f"{k}={shlex.quote(v)}")
+PY
+                    )"
+                    case "$SLOT_AUDIT_SEV" in
+                        pass) ok "$SLOT_AUDIT_MSG" ;;
+                        fail) fail "$SLOT_AUDIT_MSG" ;;
+                        info) info "$SLOT_AUDIT_MSG" ;;
+                        *)    warn "$SLOT_AUDIT_MSG" ;;
+                    esac
+                    if [[ "$SLOT_AUDIT_STATUS" == "single_slot_poison_pill" || "$SLOT_AUDIT_STATUS" == "single_slot_abl_only" ]]; then
+                        SLOT_POISON_PILL=1
+                    fi
+                else
+                    warn "缺少 python3，已跳过双槽 GBL 保底核验。"
+                fi
+            fi
             EFISP_LS=$(adb shell su -c "ls /mnt/vendor/persist/efisp/BOOTENTRIES 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
             if [[ -n "$EFISP_LS" ]]; then
                 ok "检测到 GBL/SuperFb 配置: /mnt/vendor/persist/efisp/BOOTENTRIES"
@@ -257,11 +330,25 @@ PY
                         fail "unixnu 容量仅 ${P16_GIB} GiB（${DATA_GIB} GiB 种子要求 >= ${MIN_GIB} GiB / 建议 $((DATA_GIB + 22)) GiB；详见 docs/FIRST_TIME_INSTALL.md）"
                     fi
                 fi
-                ROOT_MAGIC=$(adb shell su -c "dd if=/dev/block/by-name/unixnu bs=8 count=1 2>/dev/null | tr -cd 'A-Za-z0-9'" 2>/dev/null | tr -d '\r' || true)
-                if [[ "$ROOT_MAGIC" == "SHNGROOT" ]]; then
-                    ok "unixnu 前端已写入 SHNGROOT v2 macOS 27.3 根系统镜像"
+                # Match the direct SHNGROOT header checks in Opd2515RootWindows.cpp.
+                # Keep dd as the only remote command so pipefail also catches late errors.
+                if ! ROOT_VERSION=$(run_with_timeout 6 adb shell -T \
+                    "su -c 'dd if=/dev/block/by-name/unixnu bs=4096 count=1 2>/dev/null'" \
+                    2>/dev/null | python3 -c '
+import hashlib, struct, sys
+block = sys.stdin.buffer.read(4097)
+if len(block) != 4096:
+    sys.exit(1)
+magic, version, count = struct.unpack_from("<8sII", block)
+if (magic == b"SHNGROOT" and version in (1, 2) and 1 <= count <= 8
+        and hashlib.sha256(block[:4064]).digest() == block[4064:]):
+    print(version)
+'); then
+                    fail "无法完整读取 unixnu 前端 SHNGROOT 头块。请检查 ADB、Root 权限和存储状态。"
+                elif [[ -n "$ROOT_VERSION" ]]; then
+                    ok "unixnu 前端 SHNGROOT v${ROOT_VERSION} 头部魔数、条目数范围与摘要检查通过（未校验完整镜像）"
                 else
-                    fail "unixnu 前端未检测到 SHNGROOT 镜像（当前魔数: '${ROOT_MAGIC:-empty}'）！请先按 docs/FIRST_TIME_INSTALL.md 第 4 步用 scripts/build_shngroot.py 构建并写入 16.4 GiB macOS 根镜像"
+                    fail "无法确认 unixnu 前端的 SHNGROOT 直置头。请核对分区布局、镜像版本与头块摘要。"
                 fi
                 # Read one block at 20 GiB. Keep dd as the only remote command so
                 # pipefail sees its exit status. Never put raw bytes in a shell variable.
@@ -319,6 +406,9 @@ echo "[3/3] 体检结果汇总"
 echo "------------------------------------------------------------------------"
 printf "  PASS: %d  |  WARN: %d  |  FAIL: %d\n" "$PASS_CNT" "$WARN_CNT" "$FAIL_CNT"
 echo "------------------------------------------------------------------------"
+if [[ "$SLOT_POISON_PILL" -eq 1 && "$FAIL_CNT" -eq 0 ]]; then
+    echo "  安全提醒：检测到非活动槽尚未部署 GBL 旧签名 ABL（单槽毒丸风险）。强烈建议先按 docs/UNLOCK_AND_ROOT_GUIDE.md「阶段 5.4：双槽 GBL 保底」加固！"
+fi
 if [[ "$FAIL_CNT" -gt 0 ]]; then
     echo "  结论：存在未满足的硬性前置条件（FAIL），请先解决上述 [FAIL] 项后再执行引导！"
     exit 1
@@ -339,6 +429,6 @@ elif [[ "$DETECTED_MODE" == "macos" ]]; then
     echo "  结论：平板已在运行 macOS 27.3，无需重复引导。"
     exit 0
 else
-    echo "  结论：宿主机环境与镜像校验正常。请按上述提示连接设备或进入 GBL Fastboot 后执行 bash scripts/boot_macos.sh。"
+    echo "  结论：宿主机工具与 releases/ 文件校验正常。请按上述提示连接设备或进入 GBL Fastboot 后执行 bash scripts/boot_macos.sh。"
     exit 0
 fi

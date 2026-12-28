@@ -34,13 +34,22 @@ def render_summary_md(report: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append(f"# OPD2515 日常负载自动化监控摘要 — `{meta.get('tag', 'run')}`")
     lines.append("")
+    prof_s = meta.get("profile") or "idle_power"
     lines.append(
-        f"- **模式/场景**: `{meta.get('mode', '-')}` / `{meta.get('scenario', '-')}` | "
+        f"- **模式/场景/画像**: `{meta.get('mode', '-')}` / `{meta.get('scenario', '-')}` / `{prof_s}` | "
         f"**开始**: `{meta.get('started_utc', '-')}` | "
         f"**时长**: `{meta.get('duration_s', 0)}s` | "
         f"**采样**: `{meta.get('sample_count', 0)}` (interval `{meta.get('interval_s', '-')}s`)"
     )
     lines.append(f"- **构建基线**: `{meta.get('build_info', 'unknown')}`")
+    slo_res = report.get("slo_result") or meta.get("slo_result") or {}
+    if slo_res.get("enabled"):
+        slo_lbl = "PASS" if slo_res.get("passed") else f"FAIL ({slo_res.get('failed_count', 0)}/{slo_res.get('total_checks', 0)})"
+        lines.append(f"- **SLO 门禁总判定**: `{slo_lbl}`")
+    bg_noise = meta.get("bg_noise_audit") or {}
+    if bg_noise:
+        bg_lbl = "CLEAN" if bg_noise.get("clean", True) else f"DIRTY ({bg_noise.get('total_noise_cpu_pct', 0)}% CPU)"
+        lines.append(f"- **环境背景噪声**: `{bg_lbl}`")
     if meta.get("preconditions"):
         pre_s = " ".join(f"{k}={v}" for k, v in sorted(meta["preconditions"].items()))
         lines.append(f"- **前置条件**: `{pre_s}`")
@@ -117,6 +126,75 @@ def render_summary_md(report: dict[str, Any]) -> str:
             f"{_fmt((p.get('swaps_per_s') or {}).get('mean'))} | "
             f"{_fmt((p.get('mem_free_pct') or {}).get('min'), '%', 0)} |"
         )
+
+    # SLO gate breakdown (if enabled)
+    if slo_res.get("enabled") and slo_res.get("checks"):
+        lines.append("")
+        lines.append("## SLO 门禁检查明细")
+        lines.append("| 检查项 | 阶段 | 实测值 | 阈值 | 级别 | 结果 |")
+        lines.append("|---|---|---:|---:|---|---|")
+        for ck in slo_res["checks"]:
+            st = "PASS" if ck["passed"] else "FAIL"
+            lines.append(
+                f"| `{ck['name']}` | `{ck['phase']}` | `{ck['actual']}` | `{ck['threshold']}` | `{ck['severity']}` | **{st}** |"
+            )
+
+    # 120Hz / 60Hz dual-track fluency & latency breakdown
+    fl_phases = [
+        p for p in phases
+        if p.get("fluency") or (p.get("extra") or {}).get("fb_perf") or p.get("jank_bench") or p.get("switch_latency_ms") or p.get("ui_hangs")
+    ]
+    if fl_phases:
+        lines.append("")
+        lines.append("## 60/120 Hz 流畅度与交互延迟 (fb perf / Native / Watchdog)")
+        lines.append(
+            "| 阶段 | 轨 | FPS | ActFPS | Native | P50/P95/P99 ms | dtMax ms | Jank12/16/33% | T2Flip P50/95 ms | Fence/Latch us | Drop | Switch P50/95/99 | Hangs |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---|---:|---|---|---|---:|---|---:|")
+        for p in fl_phases:
+            fl = p.get("fluency") or {}
+            jb = p.get("jank_bench") or (p.get("extra") or {}).get("jank_bench") or {}
+            sw = p.get("switch_latency_ms") or {}
+            hz = int(p.get("target_hz") or (p.get("extra") or {}).get("target_hz") or 120)
+            p_triple = f"{_fmt(fl.get('frame_p50_ms'), digits=2)}/{_fmt(fl.get('frame_p95_ms'), digits=2)}/{_fmt(fl.get('fps_p99_ms'), digits=2)}" if fl else "-"
+            j_triple = f"{_fmt(fl.get('jank12_pct'), '', 1)}/{_fmt(fl.get('jank16_pct'), '', 1)}/{_fmt(fl.get('jank33_pct'), '', 1)}%" if fl else "-"
+            in2p_s = f"{_fmt(fl.get('in2photon_p50_ms'), digits=1)}/{_fmt(fl.get('in2photon_p95_ms'), digits=1)}" if fl else "-"
+            fence_s = f"{fl.get('fence_max_us', '-')}/{fl.get('latch_max_us', '-')}" if fl else "-"
+            sw_s = (
+                f"{_fmt(sw.get('p50'), '', 0)}/{_fmt(sw.get('p95'), '', 0)}/{_fmt(sw.get('p99'), 'ms', 0)}"
+                if sw
+                else "-"
+            )
+            nat_s = f"{_fmt(jb.get('avg_fps'))}" if jb else "-"
+            lines.append(
+                f"| `{p['name']}` | {hz}Hz | {_fmt(fl.get('fps'))} | {_fmt(fl.get('active_fps'))} | {nat_s} | "
+                f"{p_triple} | {_fmt(fl.get('dt_max_ms'), digits=1)} | {j_triple} | {in2p_s} | "
+                f"{fence_s} | {_fmt(fl.get('drop'), digits=0)} | {sw_s} | "
+                f"{int(p.get('ui_hangs') or 0)} |"
+            )
+
+    # Soak trend slices (if computed)
+    soak = meta.get("soak_trend") or {}
+    if soak.get("slices"):
+        lines.append("")
+        lines.append("## 长稳切片与退化/泄漏趋势 (Soak Trend)")
+        lines.append(
+            f"- **总跨度**: `{soak.get('duration_s')}s` ({soak.get('slice_count')} slices × ~{soak.get('slice_s')}s) | "
+            f"**Perf 退化**: `{_fmt(soak.get('perf_mhz_degradation_pct'), '%')}` | "
+            f"**Wired 斜率**: `{_fmt(soak.get('wired_mb_slope_per_min'), ' MB/min')}` | "
+            f"**WindowServer RSS 斜率**: `{_fmt(soak.get('windowserver_rss_slope_per_min'), ' MB/min')}`"
+        )
+        lines.append("| 切片 | 时间窗 | TSENS 均/峰 °C | Perf MHz | Prime MHz | GPU MHz | 功耗 mW | Wired MB | WS RSS MB | MemFree min | Swapin/s max |")
+        lines.append("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for sl in soak["slices"]:
+            lines.append(
+                f"| #{sl['slice']} | {sl['start_rel_s']:.0f}–{sl['end_rel_s']:.0f}s | "
+                f"{_fmt(sl.get('tsens_mean_c'))}/{_fmt(sl.get('tsens_max_c'))} | "
+                f"{_fmt(sl.get('cpu_perf_mhz_mean'), digits=0)} | {_fmt(sl.get('cpu_prime_mhz_mean'), digits=0)} | "
+                f"{_fmt(sl.get('gpu_mhz_mean'), digits=0)} | {_fmt(sl.get('est_total_mw_mean'), digits=0)} | "
+                f"{_fmt(sl.get('mem_wired_mb_mean'), digits=0)} | {_fmt(sl.get('windowserver_rss_mb_mean'), digits=0)} | "
+                f"{_fmt(sl.get('mem_free_pct_min'), '%', 0)} | {_fmt(sl.get('swapins_per_s_max'))} |"
+            )
 
     # App launch breakdown (if any)
     launches = [p for p in phases if (p.get("extra") or {}).get("launch")]
@@ -264,6 +342,46 @@ def render_kernel_profile_md(profile: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def render_abba_md(abba: dict[str, Any]) -> str:
+    """Render interleaved ABBA statistical comparison report."""
+    status = "COMPARABLE" if abba.get("comparable", True) else "NOT COMPARABLE (前置状态或热漂移污染)"
+    a_name = abba.get("a_name", "A")
+    b_name = abba.get("b_name", "B")
+    lines = [
+        f"# OPD2515 ABBA 交叉压测统计报告: `{a_name}` vs `{b_name}`",
+        "",
+        f"- **执行顺序**: `{' → '.join(abba.get('order') or [])}` (`A={abba.get('a_count')}`, `B={abba.get('b_count')}`)",
+        f"- **可比性门禁**: `{status}` | **前后半程壳温漂移**: `{_fmt(abba.get('thermal_drift_c'), '°C', 2)}`",
+        "",
+    ]
+    warnings = abba.get("warnings") or []
+    if warnings:
+        lines.append("## 告警与污染检查")
+        for w in warnings:
+            lines.append(f"- **[{w['severity']}]** (`{w['code']}`) {w['message']}")
+        lines.append("")
+
+    for ph in abba.get("phases") or []:
+        metrics = ph.get("metrics") or {}
+        if not metrics:
+            continue
+        lines.append(f"## 阶段 `{ph['phase']}` (中位数 / 区间)")
+        lines.append(f"| 指标 | `{a_name}` median (min..max) | `{b_name}` median (min..max) | Delta (`B-A`) | Delta% |")
+        lines.append("|---|---:|---:|---:|---:|")
+        for k, v in metrics.items():
+            sa = v["a"]
+            sb = v["b"]
+            a_s = f"{_fmt(sa['median'])} ({_fmt(sa['min'])}..{_fmt(sa['max'])})" if sa["n"] > 0 else "-"
+            b_s = f"{_fmt(sb['median'])} ({_fmt(sb['min'])}..{_fmt(sb['max'])})" if sb["n"] > 0 else "-"
+            dm = v.get("delta_median")
+            dp = v.get("delta_pct")
+            dm_s = f"{dm:+.2f}" if dm is not None else "-"
+            dp_s = f"{dp:+.1f}%" if dp is not None else "-"
+            lines.append(f"| `{k}` | {a_s} | {b_s} | `{dm_s}` | `{dp_s}` |")
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
 def _compact_chart_payload(ticks: list[dict[str, Any]], report: dict[str, Any]) -> dict[str, Any]:
     if not ticks:
         return {"t": [], "phase": [], "series": {}, "apps": {}, "spikes": [], "phases": []}
@@ -306,8 +424,10 @@ def _compact_chart_payload(ticks: list[dict[str, Any]], report: dict[str, Any]) 
         "c4": col(lambda x: (x.get("cpu") or {}).get("c4_pct")),
         "kt_cpu": col(lambda x: (x.get("kernel_task") or {}).get("cpu_pct")),
         "swaps_s": col(lambda x: (x.get("deltas") or {}).get("swaps_per_s")),
+        "swapins_s": col(lambda x: (x.get("deltas") or {}).get("swapins_per_s")),
         "mem_free": col(lambda x: x.get("mem_free_pct")),
         "cmprs_mb": col(lambda x: (x.get("top_header") or {}).get("mem_compressor_mb")),
+        "wired_mb": col(lambda x: (x.get("top_header") or {}).get("mem_wired_mb")),
         "frontmost": col(lambda x: x.get("frontmost", "")),
     }
 
@@ -344,8 +464,15 @@ def render_report_html(report: dict[str, Any], ticks: list[dict[str, Any]]) -> s
     payload_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
 
     title = html.escape(f"OPD2515 Workload Report — {meta.get('tag', 'run')}")
-    ok_cls = "ok" if inv.get("ok", True) else "bad"
-    ok_txt = "PASS" if inv.get("ok", True) else "FAIL"
+    slo_res = report.get("slo_result") or meta.get("slo_result") or {}
+    overall_ok = bool(inv.get("ok", True)) and bool(slo_res.get("passed", True))
+    ok_cls = "ok" if overall_ok else "bad"
+    ok_txt = "PASS" if overall_ok else "FAIL"
+    slo_pill = ""
+    if slo_res.get("enabled"):
+        s_cls = "ok" if slo_res.get("passed") else "bad"
+        s_txt = "SLO PASS" if slo_res.get("passed") else f"SLO FAIL ({slo_res.get('failed_count', 0)})"
+        slo_pill = f'<span class="pill {s_cls}">{html.escape(s_txt)}</span>'
 
     findings_html = ""
     if not findings:
@@ -425,6 +552,7 @@ def render_report_html(report: dict[str, Any], ticks: list[dict[str, Any]]) -> s
 <header>
   <h1>{title}</h1>
   <span class="pill {ok_cls}">{ok_txt}</span>
+  {slo_pill}
   <span class="pill">{html.escape(str(meta.get('mode','-')))} / {html.escape(str(meta.get('scenario','-')))}</span>
   <span class="pill">{meta.get('duration_s',0)}s · {meta.get('sample_count',0)} ticks</span>
   <span class="pill">spikes: {len(report.get('spikes') or [])}</span>
@@ -588,6 +716,8 @@ function drawAll() {{
   renderChart('cMem', 'lMem', [
     {{name:'MemFree %', color:'#2ecc71', data:S.mem_free}},
     {{name:'Compressor MB/10', color:'#e67e22', data:S.cmprs_mb.map(v => v===null?null:Math.round(v/10))}},
+    {{name:'Wired MB/100', color:'#9b59b6', data:(S.wired_mb||[]).map(v => v===null||v===undefined?null:Math.round(v/100))}},
+    {{name:'Swapins/s', color:'#e74c3c', data:S.swapins_s || []}},
   ]);
 }}
 window.addEventListener('resize', drawAll);

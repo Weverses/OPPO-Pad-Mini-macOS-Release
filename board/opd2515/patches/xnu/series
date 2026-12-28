@@ -49,6 +49,7 @@
 0051-opd2515-usbcon-frames-stopped.patch
 0052-opd2515-sleep-late-clients.patch
 0060-opd2515-busy-threads-to-prime.patch
+0061-opd2515-prime-ui-guard.patch
 0070-opd2515-ufs-send-and-wait-apart.patch
 0071-opd2515-ufs-send-again.patch
 0072-opd2515-ufs-link-snapshot.patch
@@ -62,6 +63,7 @@
 0080-opd2515-ufs-page-lists.patch
 0081-opd2515-ufs-coherent-after-sleep.patch
 0082-upstream-owner-compat-inject.patch
+0083-opd2515-ufs-write-ddr-guard.patch
 0099-opd2515-gpu-wait-idle.patch
 0100-opd2515-gpu-run-cookie.patch
 0101-opd2515-ane-client-profile.patch

@@ -114,7 +114,8 @@ bash scripts/extract_vendor_fw.sh --for-build
 # 方式 1：从你的 p17 unixnu_esp 512 MiB 备份镜像导入（最推荐）
 python3 scripts/prepare_runtime_inputs.py import-from-esp --esp-img esp-backup/unixnu_esp-backup.img
 
-# 方式 2：或者从已挂载的 p17 ESP 目录导入
+# 方式 2：或者从已挂载的 p17 ESP 目录导入（macOS 不会自动挂载它，先在 `diskutil list` 里找到 "OPD2515 unixnu_esp (p17)" 对应的 diskN 只读挂上）
+diskutil mount readOnly diskN
 python3 scripts/prepare_runtime_inputs.py import-from-esp --esp-dir /Volumes/UNIXNU_ESP
 
 # 方式 3：或者从你电脑上保留的旧版本地 boot.img / .img.zst 导入
@@ -169,7 +170,7 @@ bash scripts/build_and_audit.sh --pack-and-audit-only
 
 > 说明：公开克隆不含私有原厂 `.ko` 转储（`capture/`），`scripts/preflight_audit.py` 会自动跳过 `.ko` 汇编逐条比对（也可显式传 `--public`），仍完整执行 Gate A（栈帧/弱符号/Gunyah EL2 `ISV=1`）、Gate B（源码契约 + Layer 1 不变量 + 编译期 `.pins` + 零静默审计）、Gate C（全部 40 项同源单测）与 Gate D（镜像大小与 SHA-256）。
 
-编译通过后，进入 **GBL Fastboot**（`fastboot getvar product` 必须返回 `canoe`），纯内存临时启动测试：
+编译通过后，进入 **GBL SuperFb Fastboot**（用 `python3 scripts/fastboot_guard.py probe` 确认为 `product=canoe` 且不含 `current-slot`/`unlocked`——严禁使用 `adb reboot bootloader`，见 #118），纯内存临时启动测试：
 
 ```bash
 bash scripts/boot_macos.sh
@@ -278,7 +279,7 @@ clang -arch arm64e -O2 -Wall tools/tablet/opd-tuned/opd-tuned.c -framework CoreF
 # 在平板上：sudo sh tools/tablet/opd-tuned/install.sh install out/opd-tuned    （撤销：install.sh remove）
 ```
 
-> 签名提示：各 `build_and_install.sh` 会自动查找本机 `Developer ID Application` 或 `Apple Development` 证书，未找到时自动回退为 ad-hoc 签名（也可显式设置 `OPD_CODESIGN_ID="-"`）。
+> 签名提示：各 `build_and_install.sh` 会自动查找本机 `Developer ID Application` 或 `Apple Development` 证书，未找到时自动回退为 ad-hoc 签名（也可显式设置 `OPD_CODESIGN_ID="-"`）。这些脚本和 `scripts/package_companions.sh`（OPDCamera-kit、opd-hw-check）在钥匙串里有多个团队的 `Developer ID Application` 时，优先用 `tools/tablet/OPDUpdater/OPDUpdaterCore.swift` 中 `expectedTeamID` 那个团队的证书（顺序见 `scripts/codesign_identity.sh`）。`scripts/package_companions.sh` 打发布包时只用这个团队的证书或显式设置的 `OPD_CODESIGN_ID`（`"-"` 为 ad-hoc），找不到就报错停下，因为 opd-updater 拒收别的团队签名或 ad-hoc 签名的包。
 
 ---
 
