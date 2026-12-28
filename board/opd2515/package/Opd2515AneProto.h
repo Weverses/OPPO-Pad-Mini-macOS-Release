@@ -5,6 +5,7 @@
 // See tools/tablet/OPDNativeNPU/LICENSE.sqlsec.
 #pragma once
 #include "Opd2515AneAbi.h"
+#include "Opd2515AneCompiled.h"
 
 namespace opd_ane {
 constexpr unsigned Slots = 16;
@@ -65,7 +66,8 @@ inline uint64_t u64(const uint8_t *p) {
 // keeps its own copy until its wakeup port receives that frame.
 struct FrameTarget {
     uint64_t function, context;
-    void update(const X1ECdspAneReq &r) {
+    void update(const X1ECdspAneReq &r, int32_t result) {
+        if (result) return;
         if (r.selector == 0 && r.structInSz >= 24)
             *this = {u64(r.structIn + 8), u64(r.structIn + 16)};
         else if (r.selector == 0 || r.selector == 1)
@@ -78,24 +80,54 @@ struct FrameTarget {
 // Its ID does not alias a new request after a timeout or worker reconnect.
 struct Queue {
     enum Stage : uint8_t { Free, Preparing, Ready, Running, Done, Aborted };
+    struct Delivery { bool done, ok; };
     struct Item {
         Stage stage;
         uint64_t id;
         FrameTarget target;
+        FrameTarget *registration;
+        Delivery *delivery;
     } entries[Slots];
     uint64_t sequence;
     uint32_t controllers;
 
     // Never alias handles from a closed control connection on a later
     // connection, even if both were opened by the very same daemon.
-    uint32_t controller() {
-        return controllers == UINT32_MAX ? 0 : ++controllers;
+    // A physical close cannot depend on a vacant request slot or on the
+    // process sending DeviceClose. Keep a notice until the provider reads it.
+    struct Controller { uint32_t token, pid; bool closing; } owners[64];
+    uint32_t controller(uint32_t pid) {
+        if (controllers == UINT32_MAX) return 0;
+        for (auto &owner : owners) {
+            if (owner.token) continue;
+            owner = {++controllers, pid, false};
+            return owner.token;
+        }
+        return 0;
+    }
+    void closeController(uint32_t token) {
+        for (auto &owner : owners)
+            if (owner.token == token) { owner.closing = true; return; }
+    }
+    bool takeClose(X1ECdspAneReq &r) {
+        for (auto &owner : owners) {
+            if (!owner.closing) continue;
+            // ID zero is reserved for one-way retirement; never a user ticket.
+            __builtin_memset(&r, 0, sizeof(r));
+            r.pid = owner.pid;
+            r.reserved = owner.token;
+            r.ucType = NativeControl;
+            r.selector = 1;
+            owner = {};
+            return true;
+        }
+        return false;
     }
 
-    unsigned reserve(FrameTarget target = {}) {
+    unsigned reserve(FrameTarget target = {}, FrameTarget *registration = nullptr) {
         for (unsigned i = 0; i < Slots; ++i) {
             if (entries[i].stage == Free) {
-                entries[i] = {Preparing, 0, target};
+                entries[i] = {Preparing, 0, target, registration, nullptr};
                 return i;
             }
         }
@@ -120,6 +152,15 @@ struct Queue {
         for (unsigned i = 0; i < Slots; ++i)
             if (entries[i].stage == Running && entries[i].id == id) return i;
         return NoSlot;
+    }
+    bool live(unsigned i, uint64_t id, uint64_t now, const uint64_t &until) const {
+        return i < Slots && entries[i].stage == Running && entries[i].id == id && now < until;
+    }
+    Delivery *acknowledge(unsigned i, bool ok) {
+        auto *ack = entries[i].delivery;
+        entries[i].delivery = nullptr;
+        if (ack) *ack = {true, ok};
+        return ack;
     }
     bool abort(unsigned i) {
         auto &s = entries[i].stage;

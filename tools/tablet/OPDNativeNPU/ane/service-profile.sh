@@ -5,6 +5,16 @@ ane_build_id_valid() {
     [[ $1 =~ ^[0-9a-f]+-(clean|[0-9a-f]+)$ ]]
 }
 
+# bootout can return while launchd still reports the departing service.
+wait_unloaded() {
+    local i
+    for ((i = 0; i < 100; ++i)); do
+        loaded "$1" || return 0
+        sleep 0.1
+    done
+    ! loaded "$1"
+}
+
 # Selection uses live registration, not PID or a string from csrutil.
 ane_profile() {
     case "$1:$2" in

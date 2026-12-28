@@ -281,7 +281,7 @@ IOReturn transfer(IOUserClient *worker, const OpdAneTransferIn &in, OpdAneTransf
     if (i != NoSlot) {
         Packet &p = b.packets[i];
         const unsigned j = p.surfaces.index(in.surfaceId, in.op);
-        if (j != MaxSurfaces) {
+        if (j != MaxSurfaces && mach_absolute_time() < p.until) {
             surface = p.retained[j];
             surface->retain();
         }
@@ -319,7 +319,8 @@ IOReturn transfer(IOUserClient *worker, const OpdAneTransferIn &in, OpdAneTransf
                     break;
                 }
                 IOLockLock(b.lock);
-                if (b.worker != worker || b.queue.find(in.reqId) != i) rc = kIOReturnAborted;
+                if (b.worker != worker || !b.queue.live(i, in.reqId, mach_absolute_time(), b.packets[i].until))
+                    rc = kIOReturnAborted;
                 else if (write) memcpy(ptr + offset + at, scratch, len);
                 else memcpy(scratch, ptr + offset + at, len);
                 IOLockUnlock(b.lock);
@@ -382,6 +383,10 @@ class Opd2515AneWorker : public IOUserClient {
         IOLockLock(b.lock);
         IOReturn rc = kIOReturnAborted;
         while (b.worker == this) {
+            if (provider_ && b.queue.takeClose(out)) {
+                rc = kIOReturnSuccess;
+                break;
+            }
             const unsigned i = b.queue.take();
             if (i != NoSlot) {
                 out = b.packets[i].req;
@@ -411,7 +416,13 @@ class Opd2515AneWorker : public IOUserClient {
         Packet &p = b.packets[i];
         const bool valid = validResponse(in, p.req, p.scalarCap) && p.native.accepts(in) &&
                            mach_absolute_time() < p.until;
+        Queue::Delivery ack{};
+        const bool needsAck = valid && !in.kr && p.native.output;
+        const auto until = p.until;
+        auto &entry = b.queue.entries[i];
         if (valid) {
+            if (needsAck) entry.delivery = &ack;
+            if (entry.registration) entry.registration->update(p.req, in.kr);
             p.resp = in;
             b.queue.finish(i);
             add(stats.done);
@@ -419,6 +430,19 @@ class Opd2515AneWorker : public IOUserClient {
             b.queue.abort(i);
         }
         IOLockWakeup(b.lock, &p, false);
+        // Only the submitting task can copy out ProgramCreate metadata. The
+        // provider must roll back the binding if that final write fails.
+        if (needsAck) {
+            while (!ack.done && mach_absolute_time() < until) {
+                if (IOLockSleepDeadline(b.lock, &ack, until, THREAD_INTERRUPTIBLE) == THREAD_INTERRUPTED)
+                    break;
+            }
+            if (!ack.done) b.queue.acknowledge(i, false);
+            if (!ack.ok) {
+                IOLockUnlock(b.lock);
+                return kIOReturnAborted;
+            }
+        }
         IOLockUnlock(b.lock);
         return valid ? kIOReturnSuccess : reject(BadReply, kIOReturnBadArgument);
     }
@@ -507,6 +531,7 @@ class H11ANEInUserClient : public IOUserClient {
     void cancelCalls() {
         Bridge &b = *bridge();
         IOLockLock(b.lock);
+        if (!closed_ && controller_) b.queue.closeController(controller_);
         closed_ = true;
         b.cancel(this);
         IOLockUnlock(b.lock);
@@ -617,11 +642,11 @@ public:
             IOLockUnlock(b.lock);
             return reject(Invalid, kIOReturnBadArgument);
         }
-        if (control && !controller_ && !(controller_ = b.queue.controller())) {
+        if (control && !controller_ && !(controller_ = b.queue.controller(pid_))) {
             IOLockUnlock(b.lock);
             return reject(Busy, kIOReturnNoResources);
         }
-        const unsigned i = b.queue.reserve(frame_);
+        const unsigned i = b.queue.reserve(frame_, &frame_);
         if (i == NoSlot) {
             IOLockUnlock(b.lock);
             return reject(Busy, kIOReturnNoResources);
@@ -653,7 +678,6 @@ public:
             if (mach_absolute_time() >= until) rc = kIOReturnTimeout;
             else if (!(req.reqId = b.queue.submit(i))) rc = kIOReturnAborted;
             if (!rc) {
-                frame_.update(req);
                 add(stats.sent);
                 IOLockWakeup(b.lock, &b.queue, true);
                 while (b.queue.active(i)) {
@@ -667,8 +691,16 @@ public:
             }
             const auto target = b.queue.entries[i].target;
             IOLockUnlock(b.lock);
-            if (!rc) rc = deliver(*a, p, target);
-            else reject(rc == kIOReturnAborted ? Cancelled : Expired, rc);
+            if (!rc) {
+                rc = deliver(*a, p, target);
+                if (p.native.output && !p.resp.kr) {
+                    IOLockLock(b.lock);
+                    auto *ack = b.queue.acknowledge(i, !rc);
+                    if (ack) IOLockWakeup(b.lock, ack, false);
+                    else if (!rc) rc = kIOReturnAborted;
+                    IOLockUnlock(b.lock);
+                }
+            } else reject(rc == kIOReturnAborted ? Cancelled : Expired, rc);
         }
         p.retire();
         IOLockLock(b.lock);

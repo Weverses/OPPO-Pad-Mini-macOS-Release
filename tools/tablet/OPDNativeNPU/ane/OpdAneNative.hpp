@@ -305,7 +305,8 @@ public:
         out.reqId = q.reqId;
         uint64_t changed = 0;
         out.kr = process(q, out, install, changed);
-        const bool delivered = finish(out);
+        // A physical controller disconnect is a one-way close, not an RPC.
+        const bool delivered = (!q.reqId && q.ucType == opd_ane::NativeControl && q.selector == 1) || finish(out);
         if (changed && (out.kr || !delivered)) remove(changed);
         if (changed && !out.kr && delivered)
             fprintf(stderr, "[opd-aned] bound request=%llu selector=%u model=%s loader=%u owner=%u\n",

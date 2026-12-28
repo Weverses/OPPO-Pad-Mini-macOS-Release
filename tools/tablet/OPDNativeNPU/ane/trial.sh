@@ -3,6 +3,7 @@
 # A one-shot experiment. No launchd disable overrides or automatic boot jobs.
 set -euo pipefail
 cd "$(dirname "$0")"
+source ./service-profile.sh
 fail() { echo "ANE: $*" >&2; exit 1; }
 loaded() { launchctl print "system/$1" >/dev/null 2>&1; }
 [[ $EUID == 0 ]] || fail "run with sudo on the tablet"
@@ -41,7 +42,7 @@ restore() {
     trap - EXIT HUP TERM INT
     set +e
     if loaded "$label"; then launchctl bootout "system/$label"; fi
-    if loaded "$label"; then
+    if ! wait_unloaded "$label"; then
         echo "RESTORE FAILED: $label still registered; reboot the tablet" >&2
         exit 2
     fi
@@ -62,7 +63,10 @@ install -o root -g wheel -m 644 "$label.plist" "$target/"
 offset=0
 if [[ -f $log ]]; then offset=$(stat -f %z "$log"); fi
 report() { tail -c "+$((offset + 1))" "$log"; }
-for job in ${before[@]+"${before[@]}"}; do launchctl bootout "system/$job"; done
+for job in ${before[@]+"${before[@]}"}; do
+    launchctl bootout "system/$job"
+    wait_unloaded "$job" || fail "timed out waiting for $job to exit"
+done
 launchctl bootstrap system "$target/$label.plist"
 for ((i = 0; i < 100; ++i)); do
     if [[ -f $log ]] && report | grep 'XPC listeners active bridge=Opd2515AneBridge' >/dev/null; then break; fi

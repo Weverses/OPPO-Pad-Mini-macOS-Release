@@ -96,10 +96,7 @@ restore() {
         launchctl bootout "system/$label"
         # bootout may return while the exiting provider is still listed.
         # Keep its directory until launchd has finished the removal.
-        for ((i=0; i<100; ++i)); do
-            loaded "$label" || break
-            sleep 0.1
-        done
+        wait_unloaded "$label"
     fi
     if (( staged )) && loaded "$label"; then
         echo "CLEANUP FAILED: $label still registered; keep $target and reboot the RAM test." >&2

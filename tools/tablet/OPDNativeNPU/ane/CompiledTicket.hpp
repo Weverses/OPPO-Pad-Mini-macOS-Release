@@ -166,7 +166,10 @@ static void finishCompiled(uint64_t h, uint32_t owner) {
     auto next = findProgram(fresh, owner, TestVersion, NativeDirect);
     CHECK(next && next->gates.count(0) && next->gates.at(0).promoted());
     next.reset();
-    invoke(controlRequest(1, 0, 0));
+    auto disconnect = controlRequest(1, 0, 0);
+    disconnect.reqId = 0;
+    CHECK(controls.handle(disconnect, [](uint8_t *, size_t) { return false; },
+                          [](const X1ECdspAneResp &) { CHECK(false); return false; }));
     CHECK(!findProgram(fresh, owner, TestVersion, NativeDirect));
     puts("HWX PASS: two-stage create, prepare, cross-process evaluation, unprepare and destroy");
 }

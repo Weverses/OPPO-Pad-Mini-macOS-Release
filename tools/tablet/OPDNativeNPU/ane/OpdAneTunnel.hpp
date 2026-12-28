@@ -259,8 +259,10 @@ static bool evaluate(Program &p, const Request &r, uint64_t request, bool *usedN
         std::vector<ane::RawOutputLayout> dl(r.nout), cl(r.nout);
         const char *error = nullptr;
         uint64_t copied = 0;
+        int failure = 0;
         bool ran = ane::run_plan_with_surface_ids(p.npu_plan, r.inputs, r.nin, r.outputs, r.nout,
-                                                  &copied, &error, proc, dl.data());
+                                                  &copied, &error, proc, dl.data(), &failure);
+        if (!ran) gate.failure(failure);
         if (ran && gate.promoted()) {
             npuServed = true;
             ++p.servedByNpu;

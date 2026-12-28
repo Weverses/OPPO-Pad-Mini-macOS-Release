@@ -109,5 +109,12 @@ int main() {
     assert(detector.promoted());
     for (int i = 0; i < 5; ++i) recognition.compare(true);
     assert(recognition.demoted && !recognition.promoted());
+    detector.failure(EAGAIN);
+    assert(detector.promoted());
+    detector.failure(EIO);
+    assert(detector.demoted && !detector.promoted());
+    opd_ane::Gate rejected;
+    rejected.failure(ENOTSUP);
+    assert(rejected.demoted);
     puts("ANE service: symbols, bounds, callbacks and independent gates passed");
 }

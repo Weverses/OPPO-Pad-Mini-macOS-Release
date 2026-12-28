@@ -20,6 +20,12 @@ static void fifoAndLateCompletion() {
     const auto idB = q.submit(b), idA = q.submit(a);
     assert(idA && idB && !q.submit(a) && q.find(idB) == NoSlot);
     assert(q.take() == b && q.find(idB) == b);
+    assert(q.live(b, idB, 99, 100) && !q.live(b, idB, 100, 100));
+    assert(!q.live(b, idA, 90, 100));
+    Queue::Delivery ack{};
+    q.entries[b].delivery = &ack;
+    assert(q.acknowledge(b, false) == &ack && ack.done && !ack.ok);
+    assert(!q.acknowledge(b, true));
     q.finish(b);
     assert(q.find(idB) == NoSlot && !q.abort(b));
     q.release(b);
@@ -55,11 +61,13 @@ static void callbacksAndEvents() {
     const uint64_t newTarget[] = {0, 0x7788990011223344ULL, 0x20002};
     FrameTarget registered{};
     std::memcpy(open.structIn, oldTarget, sizeof(oldTarget));
-    registered.update(open);
+    registered.update(open, 0);
     const unsigned submitted = q.reserve(registered);
     assert(q.submit(submitted) && q.take() == submitted);
     std::memcpy(open.structIn, newTarget, sizeof(newTarget));
-    registered.update(open);
+    registered.update(open, -1);
+    assert(registered.function == oldTarget[1]);
+    registered.update(open, 0);
     unsigned waiting = q.reserve(registered);
     assert(q.entries[waiting].target.context == newTarget[2]);
     q.finish(submitted);
@@ -76,7 +84,7 @@ static void callbacksAndEvents() {
     assert(!q.submit(waiting));
     q.release(submitted);
     open.selector = 1; // DeviceClose must clear any saved callback.
-    registered.update(open);
+    registered.update(open, 0);
     const auto next = q.reserve(registered);
     assert(next == submitted && !q.entries[next].target.function && !q.entries[next].target.context);
 }
@@ -125,9 +133,22 @@ static void nativeProgram() {
     using Error = NativeEnvelope::Error;
     static_assert(NativeOutputBytes == 232 && NativeExtraBytes == 8160);
     Queue q{};
-    assert(q.controller() == 1 && q.controller() == 2);
+    assert(q.controller(45) == 1 && q.controller(45) == 2);
+    X1ECdspAneReq close{};
+    assert(!q.takeClose(close));
+    q.closeController(1);
+    q.closeController(1);
+    assert(q.takeClose(close) && close.pid == 45 && close.reserved == 1 &&
+           close.ucType == NativeControl && close.selector == 1 && !close.reqId);
+    assert(!q.takeClose(close));
+    for (int j = 0; j < 100; ++j) {
+        auto token = q.controller(46);
+        assert(token && token > 2);
+        q.closeController(token);
+        assert(q.takeClose(close) && close.reserved == token && close.pid == 46);
+    }
     q.controllers = UINT32_MAX - 1;
-    assert(q.controller() == UINT32_MAX && !q.controller() && !q.controller());
+    assert(q.controller(45) == UINT32_MAX && !q.controller(45) && !q.controller(45));
     for (unsigned s = 0; s <= 6; ++s) assert(permittedCall(false, 2, false, s, false));
     assert(!permittedCall(false, 2, true, 7, false));
     for (unsigned s : {2u, 3u, 7u}) {

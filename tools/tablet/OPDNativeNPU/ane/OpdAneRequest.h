@@ -6,6 +6,7 @@
 #include "Opd2515AneAbi.h"
 #include "Opd2515AneCompiled.h"
 #include <cstring>
+#include <cerrno>
 
 namespace opd_ane {
 
@@ -96,6 +97,9 @@ struct Gate {
     unsigned matches = 0;
     bool demoted = false;
     bool promoted() const { return !demoted && matches >= required; }
+    void failure(int rc) {
+        if (rc == EIO || rc == ENOTSUP) demoted = true;
+    }
     void compare(bool matched) {
         if (!matched) demoted = true;
         else if (!demoted && matches < required) ++matches;

@@ -26,6 +26,18 @@ class NativeNpuPackageTest(unittest.TestCase):
                                          "check", str(profile), value])
                 self.assertEqual(result.returncode, 0 if valid else 1)
 
+    def test_wait_for_job_removal(self):
+        profile = Path(__file__).resolve().parents[1] / "tools/tablet/OPDNativeNPU/ane/service-profile.sh"
+        subprocess.run(["bash", "-c", """
+            source "$1" || exit 1
+            sleep() { :; }
+            polls=0
+            loaded() { (( ++polls < 3 )); }
+            wait_unloaded example && [[ $polls == 3 ]] || exit 1
+            loaded() { return 0; }
+            ! wait_unloaded example
+        """, "check", str(profile)], check=True)
+
     def test_shell_and_module(self):
         check_elf(self.elf, shell=False)
         self.elf[16] = 2

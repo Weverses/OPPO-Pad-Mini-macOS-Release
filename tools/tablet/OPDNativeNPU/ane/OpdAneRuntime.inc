@@ -142,13 +142,15 @@ static bool run_plan_with_surface_ids(std::shared_ptr<CompiledModelPlan> &plan,
                                       const uint32_t *inputs, size_t nin,
                                       const uint32_t *outputs, size_t nout,
                                       uint64_t *copied, const char **err,
-                                      int proc_idx = -1, RawOutputLayout *layouts = nullptr) {
+                                      int proc_idx = -1, RawOutputLayout *layouts = nullptr,
+                                      int *failure = nullptr) {
     if (copied) *copied = 0;
     if (err) *err = nullptr;
     auto &st = g_state();
     std::lock_guard<std::mutex> guard(st.mu);
     auto fail = [&](const char *why, int rc = 0) {
         if (err) *err = why;
+        if (failure) *failure = rc;
         fprintf(stderr, "OPD_ANE rejected model=%s proc=%d stage=%s rc=%d\n",
                 plan ? plan->label.c_str() : "-", proc_idx, why, rc);
         if (rc == EPIPE || rc == ETIMEDOUT) st.close();
