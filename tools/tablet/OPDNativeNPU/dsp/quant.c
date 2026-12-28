@@ -64,6 +64,7 @@ int w8a8Buffers(Buffer a, Buffer weights, Buffer scale, Buffer offset, Buffer ou
     const Half *bias = offset.ptr;
     Half *dst = out.ptr;
     for (uint32_t r = 0; r < m; ++r) {
+        if (graphExpired()) return OPD_NPU_GRAPH_BUDGET;
         float rowScale = 1.0f, inv = 0;
         if (!u8) {
             float max = 0;
@@ -77,6 +78,8 @@ int w8a8Buffers(Buffer a, Buffer weights, Buffer scale, Buffer offset, Buffer ou
             if (max) inv = 127.0f / max;
         }
         for (uint32_t j = 0; j < n; ++j) {
+            // Bound even a one-row graph. K is at most 65536.
+            if (j && !(j & 7u) && graphExpired()) return OPD_NPU_GRAPH_BUDGET;
             int32_t sum = 0;
             for (uint32_t i = 0; i < k; ++i) {
                 int32_t q = u8 ? a8[r * k + i] :

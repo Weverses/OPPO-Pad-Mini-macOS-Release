@@ -106,6 +106,16 @@ static void testGraphJob() {
 }
 
 int main() {
+    OpdNpuInfo link{};
+    assert(linkPaused(link));
+    link.poisoned = 1;
+    assert(!linkPaused(link));
+    link = {};
+    link.linked = 1;
+    assert(!linkPaused(link));
+    for (int code = -9; code < 0; ++code)
+        assert(listenerFailure({OPD_NPU_DSP, code}).domain == OPD_NPU_PROTOCOL);
+    assert(listenerFailure({OPD_NPU_IOKIT, 42}).domain == OPD_NPU_IOKIT);
     assert(graphRefused(OPD_NPU_GRAPH_BUDGET) && graphRefused(OPD_NPU_UNSUPPORTED));
     assert(!graphRefused(-8) && !graphRefused(OPD_NPU_VTCM_UNAVAILABLE));
     testGraphJob();

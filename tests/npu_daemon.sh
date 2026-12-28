@@ -30,6 +30,7 @@ for sanitizer in address,undefined thread; do
     flags=(-std=c++17 -DOPD_NPU_SIMULATOR=1 -I"$src" -iquote board/opd2515/package -fno-exceptions
            -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer "-fsanitize=$sanitizer")
     clang++ "${flags[@]}" tests/npu_daemon_test.cpp -o "$tmp/test"
+    clang++ "${flags[@]}" "$src/daemon/job_test.cpp" "$src/client/opd_npu_client.cpp" -o "$tmp/job"
     echo 'int opd_npu_stress(); int main() { return opd_npu_stress(); }' >"$tmp/main.cpp"
     clang++ "${flags[@]}" "$tmp/main.cpp" "$src/Stress.cpp" -o "$tmp/stress"
     for phase in cold paused1s; do
@@ -52,7 +53,7 @@ for sanitizer in address,undefined thread; do
     if grep -Ei 'sanitizer|runtime error:' "$tmp/log"; then exit 1; fi
     export OPD_NPU_SERVICE="org.opd2515.npud.test.$$.$RANDOM"
     start ""
-    "$tmp/test" && "$tmp/stress" && kill -0 "$pid" || { cat "$tmp/log"; exit 1; }
+    "$tmp/test" && "$tmp/stress" && "$tmp/job" && kill -0 "$pid" || { cat "$tmp/log"; exit 1; }
     stop
     if grep -Ei 'sanitizer|runtime error:' "$tmp/log"; then exit 1; fi
     export OPD_NPU_SERVICE="org.opd2515.npud.retry.$$.$RANDOM"

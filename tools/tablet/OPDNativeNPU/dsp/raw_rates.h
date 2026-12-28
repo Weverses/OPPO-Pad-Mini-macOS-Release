@@ -5,7 +5,7 @@
 #include "../opd_npu.h"
 #include <algorithm>
 #include <cstdio>
-#include <ctime>
+#include <chrono>
 #include <vector>
 
 namespace opd_rates {
@@ -27,9 +27,10 @@ inline int emptyCall(opd_npu_session *session, const char *state) {
     uint64_t elapsed[31]{};
     uint32_t submit[31]{}, wake[31]{}, combined[31]{};
     for (unsigned i = 0; i < 32; ++i) {
-        auto start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        auto start = std::chrono::steady_clock::now();
         auto rc = opd_npu_invoke(session, OPD_NPU_METHOD_RAW, &input, 1, nullptr, 0);
-        auto ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+        auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
         if (rc.domain) return failure("empty", rc);
         OpdNpuResult last{};
         rc = opd_npu_last_call(session, &last);

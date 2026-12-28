@@ -912,7 +912,7 @@ def gate_c_host_unit_test(
         # The simulator uses native arm64 Mach services, not the tablet's firmware.
         src = NPU_RUNTIME_HOST_TEST_CPP.parent
         sources = [ROOT / "tests/npu_daemon_test.cpp", src / "Stress.cpp",
-                   src / "daemon/opd-npud.cpp", src / "daemon/Simulator.cpp",
+                   src / "daemon/opd-npud.cpp", src / "daemon/Simulator.cpp", src / "daemon/job_test.cpp",
                    *sorted((src / "dsp").glob("*.c"))]
         deps = _collect_local_includes(sources, [src, PKG_DIR])
         deps.extend([src / "daemon/build-sim.sh", src / "dsp/build-host.sh"])

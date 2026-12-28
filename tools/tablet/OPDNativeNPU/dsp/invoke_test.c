@@ -474,6 +474,15 @@ static void scratchCascade(void) {
 }
 
 int main(void) {
+    // A single quantized op can outlast the entire job.
+    uint8_t qa = 2, qb = 3;
+    Half result = 0;
+    const uint32_t shape[] = {1, 1, 1, OPD_NPU_W8A8_A_IS_U8};
+    graphDeadline = 1;
+    assert(w8a8Buffers((Buffer){&qa, 1}, (Buffer){&qb, 1}, (Buffer){0}, (Buffer){0},
+                       (Buffer){&result, 2}, shape) == OPD_NPU_GRAPH_BUDGET);
+    assert(!result);
+    graphDeadline = 0;
     tiledGemmGrid();
     scratchCascade();
     paddedPointwiseDispatch();

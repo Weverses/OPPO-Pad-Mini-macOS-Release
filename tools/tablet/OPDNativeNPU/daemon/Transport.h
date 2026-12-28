@@ -2,6 +2,17 @@
 #pragma once
 #include "../opd_npu.h"
 #include <cstdio>
+#include <cerrno>
+
+inline bool linkPaused(const OpdNpuInfo &info) {
+    return !info.linked && !info.poisoned && !info.created;
+}
+
+// A stopped listener cannot service any further RPC. Never classify its
+// exit status as a recoverable per-graph DSP rejection.
+inline opd_npu_status listenerFailure(opd_npu_status rc) {
+    return rc.domain == OPD_NPU_DSP ? opd_npu_status{OPD_NPU_PROTOCOL, EPIPE} : rc;
+}
 
 inline bool graphRefused(int code) {
     return code == OPD_NPU_UNSUPPORTED || code == OPD_NPU_GRAPH_BUDGET;

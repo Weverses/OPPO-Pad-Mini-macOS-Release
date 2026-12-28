@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Portable execution for the arm64 simulator and CPU comparison tests.
+#define _POSIX_C_SOURCE 200809L
 #include "matrix.h"
 #include <stdlib.h>
 #include <time.h>
 
 uint64_t readCycles(void) {
-    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) abort();
+    return (uint64_t)now.tv_sec * 1000000000u + now.tv_nsec;
 }
 uint64_t HAP_perf_get_time_us(void) {
     return readCycles() / 1000;

@@ -171,7 +171,7 @@ struct opd_npu_session {
             rc = command(OpdNpuInvoke, &req, sizeof(req));
             if (closing.load()) break;
             if (rc.domain) {
-                setListenerState(rc);
+                setListenerState(listenerFailure(rc));
                 break;
             }
             // The producer can mutate shared memory; parse a bounded local snapshot.
@@ -240,7 +240,8 @@ struct opd_npu_session {
         OpdNpuInfo info{};
         auto rc = connectDriver(conn, info);
         if (rc.domain) return rc;
-        if (!info.linked || info.poisoned || info.created) return {OPD_NPU_PROTOCOL, EBUSY};
+        if (linkPaused(info)) return {OPD_NPU_IOKIT, int(kIOReturnNotReady)};
+        if (info.poisoned || info.created) return {OPD_NPU_PROTOCOL, EBUSY};
 
         mach_vm_address_t base = 0;
         mach_vm_size_t mapped = 0;
