@@ -238,6 +238,10 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 '[pm] no answer (%s %u->%lu, %s): %s',
                 "getNotificationPhaseString(context->notifyType), clientName);",
             ],
+            "0102-opd2515-relative-xnu-paths.patch": [
+                "makedefs/MakeInc.def",
+                "-fmacro-prefix-map=$(SRCROOT)/=xnu/",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")

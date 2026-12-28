@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: APSL-2.0
+# Keep __FILE__ diagnostics independent of checkout depth. Absolute source
+# paths repeated in __TEXT can overflow the 26C5035r prelink hole.
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -413,7 +413,7 @@
+ # We must not use -fno-keep-inline-functions, or it will remove the dtrace
+ # probes from the kernel.
+ #
+-CFLAGS_GEN = $(DEBUG_CFLAGS) -nostdlibinc \
++CFLAGS_GEN = $(DEBUG_CFLAGS) -nostdlibinc -fmacro-prefix-map=$(SRCROOT)/=xnu/ \
+ 	-ferror-limit=10000 \
+ 	-fno-builtin \
+ 	-fno-common \
