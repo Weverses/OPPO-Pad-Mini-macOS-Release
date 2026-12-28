@@ -30,27 +30,30 @@ def reserve(adt: bytes) -> bytes:
     return adt[:at] + struct.pack("<I", size + len(extra)) + adt[start:end] + extra + adt[end:]
 
 
-def route(config: str) -> str:
+def route(config: str, *, ane: bool = False) -> str:
     entries = [e for e in tomllib.loads(config).get("entry", []) if "args" in e]
     if len(entries) != 1 or entries[0].get("path") != "Payloads/kernel.macho":
         raise ValueError("Expected a single RAM kernel entry")
-    updated = patch_toml_args(config, ["opd-npu=1"], [])
+    options = ["opd-npu=1"]
+    if ane:
+        options.append("opd-ane=1")
+    updated = patch_toml_args(config, options, [])
     args = next(e["args"] for e in tomllib.loads(updated)["entry"] if "args" in e)
     if len(args.encode()) > 1019:
         raise ValueError("NPU boot arguments exceed 1019 bytes")
     return updated
 
 
-def inject(payload: Path) -> None:
+def inject(payload: Path, *, ane: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="opd-npu-") as tmp:
         for name in ("Payloads/kernel.macho.adt", "unixnu.toml"):
             dest = "::/EFI/UniXNU/" + name
             read = ["mcopy", "-i", payload, dest, "-"]
             raw = subprocess.check_output(read)
-            data = reserve(raw) if name.endswith(".adt") else route(raw.decode()).encode()
+            data = reserve(raw) if name.endswith(".adt") else route(raw.decode(), ane=ane).encode()
             path = Path(tmp) / Path(name).name
             path.write_bytes(data)
             subprocess.run(["mcopy", "-o", "-i", payload, path, dest], check=True)
             if subprocess.check_output(read) != data:
                 raise RuntimeError(f"NPU readback mismatch: {name}")
-    print("CDSP: PAS 18/37 reserved, opd-npu=1")
+    print("CDSP: PAS 18/37 reserved, opd-npu=1" + (", opd-ane=1" if ane else ""))

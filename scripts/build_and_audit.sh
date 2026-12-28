@@ -14,7 +14,7 @@
 #   bash scripts/build_and_audit.sh --gpu-backend turnipmetal  # prebuilt TurnipMetal, RAM only; default: turnip
 #   bash scripts/build_and_audit.sh --gpu-backend nativemetal  # experimental A829 RAM image
 #   Add --nativemetal-bundle PATH --output out/trial.img to use a signed local bundle in a NativeMetal test image
-#   bash scripts/build_and_audit.sh --npu --output out/foo.img # CDSP reservations + opd-npu=1, RAM only
+#   bash scripts/build_and_audit.sh --npu [--ane] --output out/foo.img # opt-in CDSP and optional ANE, RAM only
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -43,7 +43,7 @@ while [[ $# -gt 0 ]]; do
     --no-fast-gate-c)      FAST_GATE_C=0; shift ;;
     --skip-gate-c)         SKIP_GATE_C=1; shift ;;
     --skip-companion-sync) SKIP_COMPANION_SYNC=1; shift ;;
-    --npu) NPU_ARGS=(--npu); shift ;;
+    --npu|--ane) NPU_ARGS+=("$1"); shift ;;
     --nativemetal-bundle)
       [[ -n "${2:-}" ]] || { echo "ERROR: --nativemetal-bundle expects a bundle path" >&2; exit 2; }
       NM_ARGS=(--nativemetal-bundle "$2"); shift 2 ;;
@@ -77,6 +77,11 @@ fi
 
 if [[ "$GPU_BACKEND" != turnip && ( "$BUILD_ONLY" -eq 1 || "$AUDIT_ONLY" -eq 1 ) ]]; then
   echo "ERROR: --gpu-backend $GPU_BACKEND requires packing a RAM image" >&2
+  exit 2
+fi
+
+if [[ ${#NPU_ARGS[@]} -gt 0 && " ${NPU_ARGS[*]} " != *" --npu "* ]]; then
+  echo "ERROR: --ane requires --npu" >&2
   exit 2
 fi
 

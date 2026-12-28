@@ -80,3 +80,4 @@
 0098-opd2515-zero-fill-around.patch
 0099-opd2515-gpu-wait-idle.patch
 0100-opd2515-gpu-run-cookie.patch
+0101-opd2515-ane-client-profile.patch

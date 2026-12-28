@@ -2390,6 +2390,7 @@ flash_src = KITS / 'Opd2515Flash.cpp'
 camera_src = KITS / 'Opd2515Camera.cpp'
 camera_svc_src = KITS / 'Opd2515CameraService.cpp'
 npu_svc_src = KITS / 'Opd2515NpuService.cpp'
+ane_svc_src = KITS / 'Opd2515AneService.cpp'
 npu_dma_src = KITS / 'Opd2515NpuDma.cpp'
 smc_src = KITS / 'Opd2515Smc.cpp'
 
@@ -2427,6 +2428,7 @@ board_tasks = [
     (compile_cpp, camera_src, BOARD_OUT / 'Opd2515Camera.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, camera_svc_src, BOARD_OUT / 'Opd2515CameraService.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, npu_svc_src, BOARD_OUT / 'Opd2515NpuService.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, ane_svc_src, BOARD_OUT / 'Opd2515AneService.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, npu_dma_src, BOARD_OUT / 'Opd2515NpuDma.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, smc_src, BOARD_OUT / 'Opd2515Smc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
 ]
@@ -2649,6 +2651,7 @@ agx_accel_late = BOARD_OUT / 'Opd2515AgxAccelerator.late.o'
 battery_late = BOARD_OUT / 'Opd2515Battery.late.o'
 camera_svc_late = BOARD_OUT / 'Opd2515CameraService.late.o'
 npu_svc_late = BOARD_OUT / 'Opd2515NpuService.late.o'
+ane_svc_late = BOARD_OUT / 'Opd2515AneService.late.o'
 smc_late = BOARD_OUT / 'Opd2515Smc.late.o'
 audio_dev_late = BOARD_OUT / 'Opd2515AudioDevice.late.o'
 vt_paravirt_late = BOARD_OUT / 'iris_VtParavirt.late.o'
@@ -2666,6 +2669,9 @@ run_parallel([
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515NpuService.cpp',
            BOARD_OUT / 'Opd2515NpuService.o', npu_svc_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+           '--globalize-symbol=__GLOBAL__sub_I_Opd2515AneService.cpp',
+           BOARD_OUT / 'Opd2515AneService.o', ane_svc_late]),
+    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515Smc.cpp',
            BOARD_OUT / 'Opd2515Smc.o', smc_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -2682,7 +2688,8 @@ def build_surface_bindings():
     require(surface['kernelcache_sha256'] == abi['kernelcache_sha256'] and int(surface['collection_slide'], 16) == slide,
             'IOSurface bindings do not match the collection')
     imports = surface['bindings']
-    used = {n for n, _, k in object_symbols((BOARD_OUT / 'Opd2515AgxAccelerator.o').read_bytes())
+    used = {n for driver in ('Opd2515AgxAccelerator.o', 'Opd2515AneService.o')
+            for n, _, k in object_symbols((BOARD_OUT / driver).read_bytes())
             if k == 1 and 'IOSurface' in n}
     require(used == set(imports), f'IOSurface import mismatch: {sorted(used ^ set(imports))}')
     text, addresses = '.text\n.p2align 2\n', ''
@@ -3221,7 +3228,7 @@ objects = [
     BOARD_OUT / 'Opd2515Flash.o',
     BOARD_OUT / 'Opd2515Camera.o',
     camera_svc_late,
-    npu_svc_late,
+    npu_svc_late, ane_svc_late,
     BOARD_OUT / 'Opd2515NpuDma.o',
     smc_late,
     *qcom_objs,
@@ -3384,7 +3391,9 @@ sources = [
     KITS / 'Opd2515Rproc.h',
     KITS / 'Opd2515CdspProto.h', KITS / 'Opd2515CdspStart.h', KITS / 'Opd2515NpuReserve.h',
     KITS / 'Opd2515CdspRpc.h', KITS / 'Opd2515Cdsp.inc', KITS / 'Opd2515NpuPower.h',
-    npu_svc_src, npu_dma_src,
+    npu_svc_src, npu_dma_src, ane_svc_src,
+    KITS / 'Opd2515AneService.h', KITS / 'Opd2515AneAbi.h', KITS / 'Opd2515AneProto.h',
+    KITS / 'Opd2515AneCompiled.h', KITS / 'Opd2515AneIdentity.h', KITS / 'Opd2515AneEnvelope.h',
     KITS / 'Opd2515NpuService.h', KITS / 'Opd2515NpuAbi.h',
     KITS / 'Opd2515NpuProto.h', KITS / 'Opd2515NpuDma.h', KITS / 'Opd2515NpuDmaProto.h',
     KITS / 'Opd2515WpssProto.h',

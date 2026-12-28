@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Build the standalone client in this TU so diagnostics can query the same
 // Mach service directly, even while its serial DSP queue is busy.
-#include "client/opd_npu_client.cpp"
-#include "daemon/Counters.h"
+#include "client/Diagnostics.h"
 #include "dsp/opd_npu_ops.h"
 #include <atomic>
 #include <cstdio>
@@ -13,17 +12,6 @@
 
 namespace {
 using npud::Counters;
-
-bool counters(Counters &out) {
-    mach_port_t service = 0;
-    if (bootstrap_look_up(bootstrap_port, serviceName(), &service)) return false;
-    Request q{};
-    Response r{};
-    int e = exchange(service, Info, q, sizeof(q), r, now() + NSEC_PER_SEC);
-    mach_port_deallocate(mach_task_self(), service);
-    if (!e) memcpy(&out, &r.info, sizeof(out));
-    return !e;
-}
 
 struct Client {
     opd_npu_client *c = nullptr;

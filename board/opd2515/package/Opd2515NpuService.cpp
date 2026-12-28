@@ -2,6 +2,7 @@
 // OPD2515 NativeNPU. IOKit owns the User PD and its arena. GLINK remains
 // single-threaded on opd2515-rproc, including while the listener is blocked.
 #include "Opd2515NpuService.h"
+#include "Opd2515AneService.h"
 #include "Opd2515NpuPower.h"
 #include "Opd2515NpuReserve.h"
 #include "Opd2515NpuDma.h"
@@ -276,6 +277,7 @@ bool opd_npu_receive(const uint8_t *data, uint32_t len) {
 }
 
 void opd_npu_status() {
+    opd_ane_status();
     if (!bus.lock) return;
     IOLockLock(bus.lock);
     sm8845_usbcon_printf("[npu] published=%u online=%u quarantine=%u fenced=%u sent=%u done=%u early=%u stale=%u unsolicited=%u size=%u version=%u flags=%u timeout=%u cancelled=%u\r\n",
@@ -549,6 +551,7 @@ void opd_npu_platform_sleep(bool sleeping) {
     IOLock *transition = __atomic_load_n(&bus.transition, __ATOMIC_ACQUIRE);
     if (!transition) return; // boot switch off, or no service yet
     IOLockLock(transition);
+    opd_ane_sleep(sleeping);
     IOLockLock(bus.lock);
     if (!sleeping) {
         const uint32_t ticket = bus.power.resume();
@@ -717,6 +720,7 @@ void opd_npu_publish(const opd2515_cdsp::Caps &caps) {
     bool attached = false;
     if (svc && svc->init() && (attached = svc->attach(parent)) && svc->start(parent)) {
         bus.published = true;
+        opd_ane_publish(parent);
         sm8845_usbcon_printf("[npu] published " OPD_NPU_SERVICE " abi=%u\r\n", OPD_NPU_ABI);
     } else {
         if (attached) svc->detach(parent);

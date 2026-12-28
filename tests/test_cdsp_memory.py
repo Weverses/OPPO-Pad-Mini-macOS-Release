@@ -15,6 +15,7 @@ class CdspMemoryTest(unittest.TestCase):
     def test_outside_kept(self):
         payload = tomllib.loads((ROOT / "board/opd2515/board.toml").read_text())["payload"]
         self.assertNotIn("opd-npu=1", payload["kernel_args"])
+        self.assertNotIn("opd-ane=1", payload["kernel_args"])
         self.assertGreater(payload["adt"]["owned_memory_outside_ranges"], 0)
         kept = [tuple(int(v, 0) for v in item.split(":"))
                 for item in payload["adt"]["owned_memory_outside_reserved"]]
@@ -37,6 +38,13 @@ class CdspMemoryTest(unittest.TestCase):
         config = '[[entry]]\npath="Payloads/kernel.macho"\nargs = "opd-dog=1 agx-nmv2=/"\n'
         args = tomllib.loads(route(config))["entry"][0]["args"].split()
         self.assertCountEqual(args, ["opd-dog=1", "agx-nmv2=/", "opd-npu=1"])
+        with_ane = tomllib.loads(route(config, ane=True))["entry"][0]["args"].split()
+        self.assertCountEqual(with_ane, args + ["opd-ane=1"])
+        # NPU alone fits; ANE would cross the 1020-byte safe limit.
+        long_config = config.replace("opd-dog=1 agx-nmv2=/", "a" * 1005)
+        route(long_config)
+        with self.assertRaises(ValueError):
+            route(long_config, ane=True)
         for bad in [config * 2, config.replace("opd-dog=1", "a" * 1016)]:
             with self.assertRaises(ValueError):
                 route(bad)

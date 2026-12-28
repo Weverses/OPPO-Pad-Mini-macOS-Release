@@ -208,6 +208,7 @@ def main() -> None:
     ap.add_argument("--payload", type=Path, required=True)
     ap.add_argument("--darwinboot-efi", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
+    ap.add_argument("--ane", action="store_true", help="also publish the experimental ANE bridge (requires --npu)")
     ap.add_argument("--npu", action="store_true", help="reserve CDSP memory and opt into the NPU on this RAM image")
     ap.add_argument("--gpu-backend", choices=("turnip", "turnipmetal", "nativemetal"), default="turnip")
     ap.add_argument("--nativemetal-bundle", type=Path,
@@ -220,6 +221,8 @@ def main() -> None:
     ap.add_argument("--tags-offset", type=lambda s: int(s, 0), default=0x100)
     ap.add_argument("--cmdline", default="")
     args = ap.parse_args()
+    if args.ane and not args.npu:
+        ap.error("--ane requires --npu")
     if args.nativemetal_bundle and args.gpu_backend != "nativemetal":
         ap.error("--nativemetal-bundle requires --gpu-backend nativemetal")
 
@@ -239,7 +242,7 @@ def main() -> None:
             inject(patched)
         if args.npu:
             from npu_payload import inject as inject_npu
-            inject_npu(patched)
+            inject_npu(patched, ane=args.ane)
         pack_and_verify(args.unixnu_efi, patched, args.output,
                         args.base, args.kernel_offset, args.ramdisk_offset, args.tags_offset, args.cmdline)
 

@@ -77,6 +77,8 @@ STYLUS_HOST_TEST_CPP = ROOT / "tests/stylus_host_test.cpp"
 TELEMETRY_HOST_TEST_CPP = ROOT / "tests/telemetry_host_test.cpp"
 CDSP_RPC_HOST_TEST_CPP = ROOT / "tests/cdsp_rpc_host_test.cpp"
 NPU_HOST_TEST_CPP = ROOT / "tests/npu_host_test.cpp"
+ANE_BRIDGE_HOST_TEST_CPP = ROOT / "tests/ane_bridge_host_test.cpp"
+ANE_SERVICE_HOST_TEST_CPP = ROOT / "tests/ane_service_host_test.cpp"
 NPU_SLEEP_HOST_TEST_CPP = ROOT / "tests/npu_sleep_host_test.cpp"
 NPU_DMA_HOST_TEST_CPP = ROOT / "tests/npu_dma_host_test.cpp"
 NPU_RUNTIME_HOST_TEST_CPP = ROOT / "tools/tablet/OPDNativeNPU/host_test.cpp"
@@ -831,6 +833,8 @@ def gate_c_host_unit_test(
         ("telemetry_host_test", TELEMETRY_HOST_TEST_CPP),
         ("cdsp_rpc_host_test", CDSP_RPC_HOST_TEST_CPP),
         ("npu_host_test", NPU_HOST_TEST_CPP),
+        ("ane_bridge_host_test", ANE_BRIDGE_HOST_TEST_CPP),
+        ("ane_service_host_test", ANE_SERVICE_HOST_TEST_CPP),
         ("npu_sleep_host_test", NPU_SLEEP_HOST_TEST_CPP),
         ("npu_dma_host_test", NPU_DMA_HOST_TEST_CPP),
         ("npu_runtime_host_test", NPU_RUNTIME_HOST_TEST_CPP),
