@@ -53,6 +53,10 @@ class CdspMemoryTest(unittest.TestCase):
             alias = Path(tmp) / "alias"
             alias.hardlink_to(src)
             patched = Path(tmp) / "patched"
+            # Once the private copy exists, the filesystem may expose two
+            # spellings of it (e.g. case-insensitive APFS). No write may start.
+            with self.assertRaisesRegex(ValueError, "ramdisk"):
+                pack_bootimg.pack_and_verify(Path(tmp) / "stub", src, alias, 0, 0, 0, 0, "")
             for output in (src, alias, patched):
                 argv = ["pack", "--payload", str(src), "--output", str(output),
                         "--patched-payload", str(patched), "--npu",

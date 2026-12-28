@@ -239,7 +239,7 @@ def remove(unixnu: Path = DEFAULT_UNIXNU) -> None:
 
 def status(unixnu: Path = DEFAULT_UNIXNU) -> None:
     print(f"pinned   {SOURCE} {REVISION}")
-    for facts in sorted(WORK.glob("build-*/build.txt")):
+    for facts in sorted([*WORK.glob("build-*/build.txt"), *WORK.glob("local-*/build.txt")]):
         print(f"built    {facts.parent.name}: " + ", ".join(facts.read_text(encoding="utf-8").splitlines()))
     gpu, trust = runtime_files(unixnu)
     validate_gpu_addon(gpu)

@@ -1924,6 +1924,7 @@ bool gpuVoteOppBwLocked(uint32_t opp, uint32_t bwIdx, uint32_t measuredAbMbps, b
 }
 
 bool gpuVoteOppBw(uint32_t opp, uint32_t bwIdx, uint32_t measuredAbMbps, bool quiet, bool minBw = false) {
+    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) return false;
     if (gHfiLock) IOLockLock(gHfiLock);
     const bool ok = gpuVoteOppBwLocked(opp, bwIdx, measuredAbMbps, quiet, minBw);
     if (gHfiLock) IOLockUnlock(gHfiLock);
@@ -2671,6 +2672,7 @@ bool submitLockAwake() {
 }
 // Diagnostics must never wake a parked GPU or race an OOB release.
 static bool tryLockGx() {
+    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) return false;
     if (!gSubmitLock || !IOLockTryLock(gSubmitLock)) return false;
     if (gApiUp && !gParkWant && gGpu && gCoreOob && gmuReadable() &&
         (rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) return true;
@@ -4775,13 +4777,25 @@ void runGpuProbe(void *arg, wait_result_t) {
             }
             if (ok && mode >= 7) {
                 gFixedGpuOpp = oppSpeed;
-                gSubmitLock = IOLockAlloc();
-                gSpaceLock = IOLockAlloc();
-                gHfiLock = IOLockAlloc();
-                gSpaces = static_cast<GpuSpace *>(IOMallocZero(sizeof(GpuSpace) * kMaxSpaces));
-                if (gSubmitLock && gSpaceLock && gHfiLock && gSpaces) {
-                    gLatRows = static_cast<OpdGpuLat *>(IOMallocZero(sizeof(OpdGpuLat) * kLatRows));
-                    gWakeRows = static_cast<opd2515_power::GpuWakeSlot *>(IOMallocZero(sizeof(*gWakeRows) * kLatRows));
+                auto *submit = IOLockAlloc();
+                auto *space = IOLockAlloc();
+                auto *hfi = IOLockAlloc();
+                auto *spaces = static_cast<GpuSpace *>(IOMallocZero(sizeof(GpuSpace) * kMaxSpaces));
+                if (submit && space && hfi && spaces) {
+                    gSubmitLock = submit;
+                    gSpaceLock = space;
+                    gHfiLock = hfi;
+                    gSpaces = spaces;
+                    auto *lat = static_cast<OpdGpuLat *>(IOMallocZero(sizeof(*gLatRows) * kLatRows));
+                    auto *wake = static_cast<opd2515_power::GpuWakeSlot *>(IOMallocZero(sizeof(*gWakeRows) * kLatRows));
+                    if (lat && wake) {
+                        gLatRows = lat;
+                        gWakeRows = wake;
+                    } else {
+                        if (lat) IOFree(lat, sizeof(*lat) * kLatRows);
+                        if (wake) IOFree(wake, sizeof(*wake) * kLatRows);
+                        sm8845_usbcon_printf("[gpu] latency tracking allocation failed\r\n");
+                    }
                     if (gPairLock) gPairExpiry = thread_call_allocate(pairExpire, nullptr);
                     gHoldCall = thread_call_allocate(holdExpire, nullptr);
                     if (!gHoldCall) {
@@ -4899,10 +4913,10 @@ void runGpuProbe(void *arg, wait_result_t) {
                         }
                     }
                 } else {
-                    if (gSpaces) { IOFree(gSpaces, sizeof(GpuSpace) * kMaxSpaces); gSpaces = nullptr; }
-                    if (gHfiLock) { IOLockFree(gHfiLock); gHfiLock = nullptr; }
-                    if (gSpaceLock) { IOLockFree(gSpaceLock); gSpaceLock = nullptr; }
-                    if (gSubmitLock) { IOLockFree(gSubmitLock); gSubmitLock = nullptr; }
+                    if (spaces) IOFree(spaces, sizeof(GpuSpace) * kMaxSpaces);
+                    if (hfi) IOLockFree(hfi);
+                    if (space) IOLockFree(space);
+                    if (submit) IOLockFree(submit);
                     ok = false;
                     sm8845_usbcon_printf("[gpu] persistent service allocation failed\r\n");
                 }
@@ -5753,7 +5767,7 @@ static int opd2515GpuUsbconCmd(const char *line) {
     const char *arg = line + 3;
     while (*arg == ' ') ++arg;
     if (!strcmp(arg, "lat on") || !strcmp(arg, "lat off") || !strcmp(arg, "lat")) {
-        if (!gSubmitLock || !gLatRows || !gWakeRows) { sm8845_usbcon_printf("\r\n[gpu] lat unavailable\r\n"); return 1; }
+        if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) || !gLatRows || !gWakeRows) { sm8845_usbcon_printf("\r\n[gpu] lat unavailable\r\n"); return 1; }
         submitLock();
         if (gLatPrinting) {
             IOLockUnlock(gSubmitLock);

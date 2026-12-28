@@ -102,6 +102,10 @@ def inject_darwinboot(payload_src: Path, payload_out: Path, darwinboot_efi: Path
 
 def pack_and_verify(kernel_path: Path, ramdisk_path: Path, output_path: Path,
                     base: int, kernel_offset: int, ramdisk_offset: int, tags_offset: int, cmdline: str) -> None:
+    # Recheck after materializing the private copy: formerly nonexistent
+    # paths can now refer to the same file on case-insensitive volumes.
+    if output_path.exists() and output_path.samefile(ramdisk_path):
+        raise ValueError("boot image output must not overwrite the ramdisk")
     kernel = kernel_path.read_bytes()
     verify_aarch64_pe(kernel, str(kernel_path))
     ramdisk_size = ramdisk_path.stat().st_size
