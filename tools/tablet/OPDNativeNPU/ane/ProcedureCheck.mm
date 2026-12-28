@@ -75,6 +75,17 @@ bool check(Program &program, NSURL *url, unsigned id, unsigned width, unsigned o
                     {{outputWidth * rows, outputWidth, rows, false, rowBytes}}).ok) return false;
         }
     }
+    if (map == opd_ane::SymbolMap::CJ && id == 0) {
+        auto &plan = *program.npu_plan;
+        std::string why;
+        int index = ane::ensure_espresso_proc_for_width(program.esp_dyn, plan, width, why);
+        if (index < 0) return false;
+        plan.procs[index].execution.record(ENOTSUP);
+        // Public 0@default and 2 both use W100. ID 2 must serve CPU without
+        // starting a numerical promotion for the retired internal graph.
+        r.proc = 2;
+        if (!evaluate(program, r, 0, &used, map) || used || program.gates.at(2).matches) return false;
+    }
     printf("OK %s id=%u width=%u frames=%u\n", program.name.c_str(), id, width, frames);
     return true;
 }

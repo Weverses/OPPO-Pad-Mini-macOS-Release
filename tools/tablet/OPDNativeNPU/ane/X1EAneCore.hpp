@@ -7,7 +7,7 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <IOKit/IOKitLib.h>
-#include "Opd2515AneAbi.h"
+#include "OpdAneRequest.h"
 #include "CardMarker.h"
 #include <sys/stat.h>
 #import <objc/message.h>
@@ -120,6 +120,7 @@ struct SubProc {
     uint32_t total_out_bytes = 0;
     uint32_t total_ext_scratch_bytes = 4096u;
     std::vector<uint8_t> exec_plan;
+    opd_ane::GraphStatus execution;
 
 };
 
@@ -150,6 +151,7 @@ struct CompiledModelPlan {
     };
     std::vector<PrepackJob> prepacks;
     std::vector<uint8_t> exec_plan;
+    opd_ane::GraphStatus execution;
 
     /* Multi-procedure plans (e.g. FlexibleShapeInformation EnumeratedShapes); shares host_wt_init/prepacks/buf_wt */
     std::deque<SubProc> procs;

@@ -35,7 +35,13 @@ class NativeNpuPackageTest(unittest.TestCase):
             loaded() { (( ++polls < 3 )); }
             wait_unloaded example && [[ $polls == 3 ]] || exit 1
             loaded() { return 0; }
-            ! wait_unloaded example
+            if wait_unloaded example; then exit 1; fi
+            if restore_ane_job example example; then exit 1; fi
+            polls=0
+            restored=0
+            loaded() { (( restored || ++polls < 3 )); }
+            launchctl() { [[ $1 == bootstrap ]] && restored=1; }
+            restore_ane_job example example && [[ $restored == 1 ]]
         """, "check", str(profile)], check=True)
 
     def test_shell_and_module(self):

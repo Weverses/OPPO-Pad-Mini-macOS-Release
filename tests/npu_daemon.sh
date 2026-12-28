@@ -23,6 +23,8 @@ start() {
     done
 }
 trap 'stop; rm -rf "$tmp"' EXIT
+# job_test checks the default hardware budget, not the OCR simulator override.
+unset OPD_NPU_SIM_BUDGET_MS
 export UBSAN_OPTIONS=halt_on_error=1 TSAN_OPTIONS=halt_on_error=1 ASAN_OPTIONS=abort_on_error=1
 for sanitizer in address,undefined thread; do
     echo "Testing $sanitizer"

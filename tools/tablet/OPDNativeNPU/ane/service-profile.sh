@@ -15,6 +15,14 @@ wait_unloaded() {
     ! loaded "$1"
 }
 
+# A bootout interrupted while waiting can still complete after the trap runs.
+restore_ane_job() {
+    local job=$1 pending=$2
+    if [[ $job == "$pending" ]]; then wait_unloaded "$job" || return 1; fi
+    if ! loaded "$job"; then launchctl bootstrap system "/System/Library/LaunchDaemons/$job.plist" || return 1; fi
+    loaded "$job"
+}
+
 # Selection uses live registration, not PID or a string from csrutil.
 ane_profile() {
     case "$1:$2" in

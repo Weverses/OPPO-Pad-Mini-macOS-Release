@@ -28,6 +28,7 @@ loaded "$label" && fail "another bridge is running"
 loaded org.opd2515.npud || fail "install OPDNativeNPU first"
 for file in opd-aned opd-live-text opd-ane-count; do codesign --verify --strict "$file"; done
 plutil -lint "$label.plist"
+pending=""
 before=()
 for job in com.apple.aned com.apple.aneuserd; do
     if loaded "$job"; then
@@ -47,8 +48,7 @@ restore() {
         exit 2
     fi
     for job in ${before[@]+"${before[@]}"}; do
-        if ! loaded "$job"; then launchctl bootstrap system "/System/Library/LaunchDaemons/$job.plist"; fi
-        loaded "$job" || { echo "RESTORE FAILED: $job; reboot the tablet" >&2; rc=2; }
+        restore_ane_job "$job" "$pending" || { echo "RESTORE FAILED: $job; reboot the tablet" >&2; rc=2; }
     done
     if [[ $rc != 2 ]]; then echo "Original ANE job registrations restored"; fi
     rm -f "$target/$label.plist" "$target/opd-aned"
@@ -64,8 +64,10 @@ offset=0
 if [[ -f $log ]]; then offset=$(stat -f %z "$log"); fi
 report() { tail -c "+$((offset + 1))" "$log"; }
 for job in ${before[@]+"${before[@]}"}; do
+    pending=$job
     launchctl bootout "system/$job"
     wait_unloaded "$job" || fail "timed out waiting for $job to exit"
+    pending=""
 done
 launchctl bootstrap system "$target/$label.plist"
 for ((i = 0; i < 100; ++i)); do

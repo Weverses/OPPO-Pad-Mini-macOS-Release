@@ -142,15 +142,13 @@ static bool run_plan_with_surface_ids(std::shared_ptr<CompiledModelPlan> &plan,
                                       const uint32_t *inputs, size_t nin,
                                       const uint32_t *outputs, size_t nout,
                                       uint64_t *copied, const char **err,
-                                      int proc_idx = -1, RawOutputLayout *layouts = nullptr,
-                                      int *failure = nullptr) {
+                                      int proc_idx = -1, RawOutputLayout *layouts = nullptr) {
     if (copied) *copied = 0;
     if (err) *err = nullptr;
     auto &st = g_state();
     std::lock_guard<std::mutex> guard(st.mu);
     auto fail = [&](const char *why, int rc = 0) {
         if (err) *err = why;
-        if (failure) *failure = rc;
         fprintf(stderr, "OPD_ANE rejected model=%s proc=%d stage=%s rc=%d\n",
                 plan ? plan->label.c_str() : "-", proc_idx, why, rc);
         if (rc == EPIPE || rc == ETIMEDOUT) st.close();
@@ -159,7 +157,9 @@ static bool run_plan_with_surface_ids(std::shared_ptr<CompiledModelPlan> &plan,
     if (!plan || !plan->supported || !AneSurfaceScope::current || !inputs || !outputs ||
         !nin || !nout || nin > 13 || nout > 13 - nin) return fail("arguments");
     if (!plan->procs.empty() && size_t(proc_idx) >= plan->procs.size()) return fail("procedure");
-    const SubProc *sp = plan->procs.empty() ? nullptr : &plan->procs[proc_idx];
+    SubProc *sp = plan->procs.empty() ? nullptr : &plan->procs[proc_idx];
+    auto &status = sp ? sp->execution : plan->execution;
+    if (status.terminal) return fail("retired-graph", status.terminal);
     const auto &program = sp ? sp->exec_plan : plan->exec_plan;
     const auto &in = sp ? sp->inputs : plan->inputs;
     const auto &out = sp ? sp->outputs : plan->outputs;
@@ -204,7 +204,7 @@ static bool run_plan_with_surface_ids(std::shared_ptr<CompiledModelPlan> &plan,
         if (!bind_weights(*plan, static_cast<uint8_t *>(st.arena.ptr), spans[0].bytes)) return fail("weights");
         for (size_t i = 0; i < nin + nout + 2; ++i) spans[i].region = st.arena.id;
         int rc = opd_npu_client_load(st.client, program.data(), program.size(), spans, nin + 2, nout, &st.graph);
-        if (rc) return fail("load", rc);
+        if (rc) { status.record(rc); return fail("load", rc); }
         st.owner = plan;
         st.proc = proc_idx;
     }
@@ -222,7 +222,7 @@ static bool run_plan_with_surface_ids(std::shared_ptr<CompiledModelPlan> &plan,
         card = opd_card::match(base + spans[2].offset, testBase);
     opd_npu_run_stats stats{};
     int rc = opd_npu_client_run(st.client, st.graph, st.info.simulated ? 30000 : 2500, &stats);
-    if (rc) return fail("run", rc);
+    if (rc) { status.record(rc); return fail("run", rc); }
     for (size_t j = 0; j < nout; ++j) {
         auto *data = base + spans[2 + nin + j].offset;
         const auto *half = reinterpret_cast<const uint16_t *>(data);

@@ -89,6 +89,15 @@ inline bool cjViews(uint32_t width, size_t image, size_t output) {
            fits(output, 4 * ((width + 3) / 4) * 384);
 }
 
+// Public procedure aliases can share one compiled graph. A failed graph
+// must not run again, even through another alias or a direct detector call.
+struct GraphStatus {
+    int terminal = 0;
+    void record(int rc) {
+        if (rc == EIO || rc == ENOTSUP) terminal = rc;
+    }
+};
+
 // Decisions apply only to one prepared model/procedure in this service lifetime.
 // A transport refusal is not a numerics verdict. The caller serves the independent
 // CPU output while checking, including on the third matching invocation.
@@ -97,9 +106,6 @@ struct Gate {
     unsigned matches = 0;
     bool demoted = false;
     bool promoted() const { return !demoted && matches >= required; }
-    void failure(int rc) {
-        if (rc == EIO || rc == ENOTSUP) demoted = true;
-    }
     void compare(bool matched) {
         if (!matched) demoted = true;
         else if (!demoted && matches < required) ++matches;

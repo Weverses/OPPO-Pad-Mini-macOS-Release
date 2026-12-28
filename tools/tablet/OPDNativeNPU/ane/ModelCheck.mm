@@ -84,6 +84,11 @@ static bool check(std::shared_ptr<CompiledModelPlan> plan, int proc,
     printf("model=%s width=%u outputs=%zu ok=%d min_cos=%.7f worst_l2=%.7f peak_error=%.6f %s\n",
            plan->label.c_str(), width, n, cmp.ok, cmp.min_cos, cmp.worst_rel_l2, cmp.worst_max_abs,
            cmp.note.c_str());
+    // A direct client has no public procedure gate to suppress retries.
+    auto &status = plan->procs.empty() ? plan->execution : plan->procs[proc].execution;
+    status.record(EIO);
+    if (run_plan_with_surface_ids(plan, &in, 1, out.data(), n, nullptr, &err, proc, dl.data()) ||
+        !err || strcmp(err, "retired-graph")) return false;
     return cmp.ok;
 }
 } // namespace

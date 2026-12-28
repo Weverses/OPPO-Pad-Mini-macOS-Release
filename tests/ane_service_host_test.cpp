@@ -109,12 +109,15 @@ int main() {
     assert(detector.promoted());
     for (int i = 0; i < 5; ++i) recognition.compare(true);
     assert(recognition.demoted && !recognition.promoted());
-    detector.failure(EAGAIN);
-    assert(detector.promoted());
-    detector.failure(EIO);
-    assert(detector.demoted && !detector.promoted());
-    opd_ane::Gate rejected;
-    rejected.failure(ENOTSUP);
-    assert(rejected.demoted);
+    // Native CJ public IDs 0 and 2 share W100. A terminal failure
+    // belongs to their compiled graph, not the caller's numerical gate.
+    opd_ane::GraphStatus w100, w350, single;
+    auto &alias = w100;
+    w100.record(EAGAIN);
+    assert(!alias.terminal);
+    w100.record(EIO);
+    assert(alias.terminal == EIO && !w350.terminal && detector.promoted());
+    single.record(ENOTSUP);
+    assert(single.terminal == ENOTSUP);
     puts("ANE service: symbols, bounds, callbacks and independent gates passed");
 }
