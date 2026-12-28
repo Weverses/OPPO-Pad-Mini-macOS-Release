@@ -98,10 +98,11 @@ bash "$a/test-models.sh"
 ## 构建系统套件
 
 ```bash
-# NM_BUNDLE 指向带上述修复的已签名 NMAdrenoMetal.bundle，旁边需有构建记录。
+# 先保留不启用 ANE 的对照镜像，再打包同一内核的实验镜像。
+bash scripts/build_and_audit.sh --npu --gpu-backend nativemetal --output out/hexagon/opd2515-npu.img
 image=out/ane-compiled/opd2515-ane.img
 bash scripts/build_and_audit.sh --npu --ane --gpu-backend nativemetal \
-    --nativemetal-bundle "${NM_BUNDLE:?请指定已修复的驱动包}" --output "$image"
+    --pack-and-audit-only --output "$image"
 bash tools/tablet/OPDNativeNPU/ane/build-system.sh "$image"
 ```
 

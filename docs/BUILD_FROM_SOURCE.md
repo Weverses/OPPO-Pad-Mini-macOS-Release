@@ -221,16 +221,24 @@ bash scripts/build_and_audit.sh
 
 **已知限制**：自动回退只针对 NativeMetal。A829 上的 2×/4× MSAA 默认按单采样处理。合并后的持续运行、睡眠唤醒和外接屏仍需验证。
 
+#### NativeMetal 和 Hexagon 的可选 RAM 镜像
+
+本分支把驱动从 `d5107da` 更新到 `e7742ea`（leap11、Core Image 运行时编译修复和 MPS 卸载）。打包时使用下面的固定提交；2026-12-28 真机记录来自 `c708ef0` 上应用相同驱动源码修改的本地签名包，非发布二进制。
+
+1. 先按[计算套件说明](CDSP_NPU.md#准备计算套件)准备自己的原厂固件和运行时。仅构建 GPU 驱动无需这些 NPU 输入。
+2. 用 `bash scripts/build_and_audit.sh --gpu-backend nativemetal --npu --output out/hexagon/opd2515-npu.img` 构建对照镜像，保留它用于结束实验。MPS 卸载默认关闭，需按[驱动说明](https://github.com/Weverses/NativeMetal-A829/blob/e7742eadb36e5265527a0b6e1645ee2b67c8d452/objc/NativeAdrenoMetalV2/npu/README.md)为应用单独启用。
+3. 测试[系统实况文本](../tools/tablet/OPDNativeNPU/ane/README.md)时另加 `--ane` 并换用独立输出目录。该接口只用于临时服务；撤回后系统可能继续引用旧模型，必须切回对照镜像。
+
 #### NativeMetal 供应链与更新规则
 
-[打包工具](../scripts/nativemetal.py)只在显式选择 NativeMetal 构建、添加或打包时才需要外部源码。默认构建和 Gate C 不运行外部构建脚本。首次构建需联网；[A829 构建入口](https://github.com/Weverses/NativeMetal-A829/blob/d5107da6d98868925295a30f7659a622cb646d9b/tools/build-bundle-a829)由 Weverses 维护，不是 UniXNU 官方发行版。脚本以当前用户权限运行，临时目录不是沙箱。建议在没有发布凭据的环境中审阅并构建。
+[打包工具](../scripts/nativemetal.py)只在显式选择 NativeMetal 构建、添加或打包时才需要外部源码。默认构建和 Gate C 不运行外部构建脚本。首次构建需联网；[A829 构建入口](https://github.com/Weverses/NativeMetal-A829/blob/e7742eadb36e5265527a0b6e1645ee2b67c8d452/tools/build-bundle-a829)由 Weverses 维护，不是 UniXNU 官方发行版。脚本以当前用户权限运行，临时目录不是沙箱。建议在没有发布凭据的环境中审阅并构建。
 
 需要完整 Xcode 和 macOS 27 SDK、Python 3.11 以上（Mako、PyYAML、packaging）、Meson、Ninja、Flex、Bison 3、llvm-objcopy 和 mtools。用 `rustup toolchain install 1.98.0 -c rust-src` 准备 Rust。工具在 `work/nativemetal/` 按提交缓存构建结果。每次使用都核对 `build.txt` 的完整源码提交和 CDHash，并执行 `codesign --verify --strict`。本地 ad hoc 签名只验证完整性，不认证发布者。`--checkout DIR` 供开发者使用本地提交，不能把它的结果当成固定提交的实测。
 
 | 输入 | 固定方式与执行范围 |
 |---|---|
-| [NativeMetal-A829](https://github.com/Weverses/NativeMetal-A829/tree/d5107da6d98868925295a30f7659a622cb646d9b) | 按 `REVISION` 检出完整提交 `d5107da6d98868925295a30f7659a622cb646d9b`，不跟随分支。入口会加载 `tools/a830-build-config` 和 `tools/a830-pac`，编译仓内 C、C++、Objective-C++ 和 Rust 源码。 |
-| Mesa | 默认从 [Chromium 镜像](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49) 获取 `1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49`，核对 Git tree `b7eb8787f9d499670539a56cf22f57748a579eae` 后应用 A829 的 `patches/0003` 至 `0006`，用 Meson/Ninja 构建。设置 `MESA_REMOTE` 仅改变来源，不取消校验。 |
+| [NativeMetal-A829](https://github.com/Weverses/NativeMetal-A829/tree/e7742eadb36e5265527a0b6e1645ee2b67c8d452) | 按 `REVISION` 检出完整提交 `e7742eadb36e5265527a0b6e1645ee2b67c8d452`，不跟随分支。入口会加载 `tools/a830-build-config` 和 `tools/a830-pac`，编译仓内 C、C++、Objective-C++ 和 Rust 源码。 |
+| Mesa | 默认从 [Chromium 镜像](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49) 获取 `1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49`，核对 Git tree `b7eb8787f9d499670539a56cf22f57748a579eae` 后应用 A829 的 `patches/0003` 至 `0011`，用 Meson/Ninja 构建。设置 `MESA_REMOTE` 仅改变来源，不取消校验。 |
 | [UniXNU 的 rust-pac-rewrite.py](https://github.com/UniXNU/UniXNU/blob/c7c6964d4ec5d4a2d7d9291b32cfa7e3ace31e3e/scripts/rust-pac-rewrite.py) | 从固定提交下载，执行前比对 SHA-256 `a138b706f0738124472322643ec55738d980bbeef5a65f2f73465e9ea21ec48a`，用于处理链接产物。 |
 | 主机工具链 | Cargo 使用 Rust 1.98.0、`--locked` 和 `-Z build-std`。标准库构建可能联网获取依赖。Xcode、SDK、Python 包、`LLVM_OBJCOPY` 等由构建者提供，未由本仓完整锁定。 |
 

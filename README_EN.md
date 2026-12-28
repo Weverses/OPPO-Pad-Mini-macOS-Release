@@ -36,6 +36,10 @@
 
 </div>
 
+**NativeMetal + Hexagon integration branch** · [Build](docs/BUILD_FROM_SOURCE.md) · [NPU results](docs/CDSP_NPU.md) · [Live Text](tools/tablet/OPDNativeNPU/ane/README.md)
+
+The default graphics backend is unchanged. Keep a RAM image built with `--npu` as a control. Use `--npu --ane` only for a single Live Text session and boot back into the control image when the temporary provider exits.
+
 ---
 
 > **Latest Release [`v0.5.2`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.2)**: Fixes Go app crashes & third-party installer blocks ([#51](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/51) / [`UniXNU#1`](https://github.com/GuangYiDing/UniXNU/pull/1) / [#66](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/66)), improves Flutter/ANGLE graphics & screen capture reliability and marks UFS storage as internal ([`AdrenoMetal#7`](https://github.com/GuangYiDing/AdrenoMetal/pull/7)/[`#8`](https://github.com/GuangYiDing/AdrenoMetal/pull/8)/[`#9`](https://github.com/GuangYiDing/AdrenoMetal/pull/9), [`RamBlock#1`](https://github.com/GuangYiDing/RamBlock/pull/1)); fixes Lock Screen settings ([#46](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/46)), lock-screen background drain & HiDPI unlock reliability ([#69](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/69) / [#48](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/48)), and indoor auto-brightness spikes ([#49](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/49)); strengthens Wi-Fi selection & 5 GHz Instant Hotspot, adds full **ColorOS `16.0.10.500` & Android A/B slot** support ([#42](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/42)/[#47](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/47)), and fixes OTA upgrades for self-built users (Closes [#64](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/64), shipping `OPDTouchControl` v2.0.1 & updated `OPDUnlock`).  

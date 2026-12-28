@@ -32,7 +32,7 @@ The following upstream components and derived works are licensed under
   - `board/opd2515/package/Opd2515BoardPower.h` follows the thermal and bandwidth rules of
     `ThermalEnvelope.h` and `Sm8750BandwidthVotes.h` at the same revision. `Opd2515FrameWatch.h`
     follows the frame timing of its GPU driver.
-- **NativeMetal** ([UniXNU](https://github.com/UniXNU/NativeMetal), [A829 fork and per-file notices](https://github.com/Weverses/NativeMetal-A829/blob/d5107da6d98868925295a30f7659a622cb646d9b/A829.md#source-and-licence))
+- **NativeMetal** ([UniXNU](https://github.com/UniXNU/NativeMetal), [A829 fork and per-file notices](https://github.com/Weverses/NativeMetal-A829/blob/e7742eadb36e5265527a0b6e1645ee2b67c8d452/A829.md#source-and-licence))
   - `Copyright (c) 2026, UniXNU contributors. All rights reserved.`
   - Optional local build of Weverses/NativeMetal-A829. The compiler is BSD-2-Clause-Patent; A829 additions carry MIT notices.
     The fork continues deanu/NativeMetal-A830. See its A830.md for Gen8 credits and individual files for Mesa header licenses.
@@ -134,6 +134,10 @@ licensed under the **MIT License**:
   - `Copyright (c) 2026 AdrenoPM4 contributors`
 - **AirNir** (`https://github.com/UniXNU/AirNir`)
   - `Copyright (c) 2026 AirNir contributors`
+- **Snapdragon-Hackintosh** ([sqlsec, eaa3489](https://github.com/sqlsec/Snapdragon-Hackintosh/tree/eaa3489/tools/cdsp-npu))
+  - OPDNativeNPU DSP and ANE adaptations. See `tools/tablet/OPDNativeNPU/LICENSE.sqlsec`.
+- **ggml** ([llama.cpp, 358311e](https://github.com/ggml-org/llama.cpp/tree/358311e))
+  - Hexagon conversion and masked stores. See `tools/tablet/OPDNativeNPU/dsp/LICENSE.ggml`.
 
 ### Full Text of MIT License
 
@@ -145,6 +149,8 @@ Copyright (c) 2026 NativeAdreno contributors
 Copyright (c) 2026 ArmSmmu4K contributors
 Copyright (c) 2026 AdrenoPM4 contributors
 Copyright (c) 2026 AirNir contributors
+Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors
+Copyright (c) 2023-2026 The ggml authors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

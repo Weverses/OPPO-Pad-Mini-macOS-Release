@@ -43,7 +43,7 @@ from prepare_runtime_inputs import (
 )
 
 SOURCE = "https://github.com/Weverses/NativeMetal-A829.git"
-REVISION = "d5107da6d98868925295a30f7659a622cb646d9b"
+REVISION = "e7742eadb36e5265527a0b6e1645ee2b67c8d452"
 WORK = ROOT / "work/nativemetal"
 GPU = "Payloads/kernel.macho.gpuaddon"
 TRUST = "Payloads/kernel.macho.trustcache"
