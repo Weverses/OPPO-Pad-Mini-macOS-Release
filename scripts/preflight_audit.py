@@ -404,7 +404,7 @@ def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
     tp_p = PKG_DIR / "Opd2515ThermalPower.cpp"
     if tp_p.is_file():
         tp_src = tp_p.read_text()
-        gt_idx = tp_src.find("static void govTickOnce()")
+        gt_idx = tp_src.find("static void govTickOnce(")
         gt_end = tp_src.find("static void govThreadMain(", gt_idx if gt_idx >= 0 else 0)
         gt_body = tp_src[gt_idx:gt_end] if (gt_idx >= 0 and gt_end > gt_idx) else ""
         fg_idx = gt_body.find("gGov.freqGovOn")

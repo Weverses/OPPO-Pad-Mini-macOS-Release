@@ -339,7 +339,9 @@ class UniXnuKernelPatchTests(unittest.TestCase):
     def test_ane_profile_keeps_photo_viewers_on_default_display_path(self) -> None:
         # These are the request owners observed on 26C5035r. The foreground
         # viewers consume VisionKit results and must retain the VM display path.
-        patch = _patch_lines("0101")
+        path, = XNU_DIR.glob("0101-*.patch")
+        patch = "\n".join(line[1:] for line in path.read_text().splitlines()
+                          if line.startswith("+") and not line.startswith("+++"))
         profile = re.search(r'ane_profile && native_vmm_present_hidden_in_list\(\s*((?:"[^"]+"\s*)+),', patch)
         self.assertIsNotNone(profile)
         clients = set("".join(re.findall(r'"([^"]+)"', profile.group(1))).split(","))

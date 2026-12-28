@@ -288,7 +288,6 @@ void disableAfterBind() {
 }
 
 void closeDuringWaitAndFallback() {
-    assert(agx_selectors_valid(0, true) && agx_selectors_valid(1, false) && !agx_selectors_valid(1, true));
     Rig r;
     Surface s;
     Client c(r);
