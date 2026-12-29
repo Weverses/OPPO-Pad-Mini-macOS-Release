@@ -41,7 +41,22 @@ int main() {
     assert(callback[0] == 0x5566778811223344ULL && callback[1] == 0x23456789abcdef01ULL);
     assert(callback[4] == 0 && callback[5] == 4);
 
+    wire.structOutCap = 0;
+    out = {};
+    r.reply(wire, out, false, -7);
+    assert(!out.kr && out.sendAsync && out.asyncStatus == -7);
+
     wire.scalarInCnt = wire.scalarIn[0] = 1;
+    const unsigned capacities[] = {0, 32, 39, 40, 48};
+    for (unsigned cap : capacities) {
+        wire.structOutCap = cap;
+        out = {};
+        r.reply(wire, out, false, -7);
+        assert(!out.sendAsync && out.kr == (cap < 40 ? -7 : 0));
+        out = {};
+        r.reply(wire, out, true, -7);
+        assert(!out.sendAsync && !out.kr);
+    }
     wire.structOutCap = 48;
     out = {};
     r.reply(wire, out, false, -7);

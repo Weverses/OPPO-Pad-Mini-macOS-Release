@@ -63,7 +63,11 @@ struct Request {
         const uint64_t cb[8] = {program, transaction, 0, 0, ok ? 0u : uint32_t(error), ok ? 4u : 0u};
         out.structOutSz = r.structOutCap < sizeof(cb) ? r.structOutCap : sizeof(cb);
         memcpy(out.structOut, cb, out.structOutSz);
-        if (!r.isAsync || (r.scalarInCnt && r.scalarIn[0] == 1)) return;
+        if (!r.isAsync || (r.scalarInCnt && r.scalarIn[0] == 1)) {
+            // Without a callback, the caller needs the complete inline status word.
+            if (!ok && out.structOutSz < 5 * sizeof(cb[0])) out.kr = error;
+            return;
+        }
         out.sendAsync = 1;
         out.asyncStatus = ok ? 0 : error;
         out.asyncRefCnt = 13;
