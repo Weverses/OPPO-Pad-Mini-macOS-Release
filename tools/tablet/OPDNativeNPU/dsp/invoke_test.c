@@ -516,7 +516,28 @@ static void scratchCascade(void) {
     }
 }
 
+// A single overlapping window operator can dominate an entire graph.
+// Enter the dispatcher with an expired deadline, not an expired graph
+// prologue: the operator itself must stop before writing its last output.
+static void testPoolDeadline(void) {
+    static Half pixels[128 * 128], result[129 * 129];
+    const View input = {.buf = {pixels, sizeof(pixels)}, .dims = {1,1,128,128},
+                        .count = 128 * 128, .type = X1E_NPU_DTYPE_FP16};
+    const View output = {.buf = {result, sizeof(result)}, .dims = {1,1,129,129},
+                         .count = 129 * 129, .type = X1E_NPU_DTYPE_FP16};
+    const View *src[4] = {&input};
+    Op op = {.opcode = X1E_NPU_GOP_POOL, .n_inputs = 1,
+             .p = {X1E_NPU_POOL_MAX, 1, 1, 128, 128, 128, 128, 1, 1, 64, 64}};
+    uint32_t backend;
+    result[output.count - 1] = 0xbeef;
+    graphDeadline = HAP_perf_get_time_us();
+    assert(auxiliaryOp(&op, src, &output, &backend) == OPD_NPU_GRAPH_BUDGET);
+    graphDeadline = 0;
+    assert(result[output.count - 1] == 0xbeef);
+}
+
 int main(void) {
+    testPoolDeadline();
     // A single quantized op can outlast the entire job.
     uint8_t qa = 2, qb = 3;
     Half result = 0;

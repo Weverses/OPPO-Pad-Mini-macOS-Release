@@ -148,6 +148,7 @@ static int pool(const Op *op, const View *src, const View *dst, uint32_t *backen
     const uint32_t h = op->p[3], w = op->p[4], oh = dst->dims[nhwc ? 1 : 2], ow = dst->dims[nhwc ? 2 : 3];
     uint32_t kh = op->p[5], kw = op->p[6], sy = one(op->p[7]), sx = one(op->p[8]);
     uint32_t py = op->p[9], px = op->p[10];
+    unsigned taps = 0;
     if (kind == X1E_NPU_POOL_GLOBAL_AVG) { kh = h; kw = w; py = px = 0; }
     if (kind > X1E_NPU_POOL_GLOBAL_AVG || !covers(h, kh, py, sy, oh) ||
         !covers(w, kw, px, sx, ow) || (kind == X1E_NPU_POOL_GLOBAL_AVG && (oh != 1 || ow != 1)) ||
@@ -156,7 +157,7 @@ static int pool(const Op *op, const View *src, const View *dst, uint32_t *backen
 #ifdef __hexagon__
     *backend = OPD_NPU_BACKEND_HVX;
     hvxPool(op,src,dst);
-    return 0;
+    return graphExpired() ? OPD_NPU_GRAPH_BUDGET : 0;
 #endif
     const Half *in = src->buf.ptr;
     Half *out = dst->buf.ptr;
@@ -170,6 +171,8 @@ static int pool(const Op *op, const View *src, const View *dst, uint32_t *backen
         uint32_t y1 = minimum(h,y*sy+kh-py), x1 = minimum(w,x*sx+kw-px);
         for (uint32_t iy = y0; iy < y1; ++iy)
         for (uint32_t ix = x0; ix < x1; ++ix) {
+            // Even a single overlapping window can outlive the graph budget.
+            if (!(taps++ & 4095u) && graphExpired()) return OPD_NPU_GRAPH_BUDGET;
             float v = halfFloat(in[imageIndex(nhwc, b, c, iy, ix, channels, h, w)]);
             if (kind == X1E_NPU_POOL_MAX) {
                 if (!count || v > value) value = v;

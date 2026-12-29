@@ -183,6 +183,7 @@ void hvxSoftmax(const Half *x, Half *y, uint32_t outer, uint32_t dim, uint32_t i
 // For small windows reduce taps, not lanes. A stride-two load first
 // separates adjacent x pairs, leaving 64 independent output pixels.
 static void pool22Band(unsigned id, unsigned nt, void *ctx) {
+    unsigned blocks = 0;
     const Image *job = ctx;
     const uint32_t *p = job->op->p;
     unsigned h = p[3], w = p[4], sy = one(p[7]), sx = one(p[8]);
@@ -193,6 +194,7 @@ static void pool22Band(unsigned id, unsigned nt, void *ctx) {
         unsigned srcRow = (row / oh * h + row % oh * sy) * w;
         for (unsigned x = 0; x < ow; x += 64) {
             unsigned n = minimum(64, ow - x);
+            if (!(blocks++ & 63u) && graphExpired()) return;
             Vec taps[4];
             for (unsigned k = 0; k < 2; ++k) {
                 const Half *a = in + srcRow + x * sx + k * w;
@@ -226,6 +228,7 @@ static void pool22Band(unsigned id, unsigned nt, void *ctx) {
 }
 
 static void poolBand(unsigned id, unsigned nt, void *ctx) {
+    unsigned blocks = 0;
     const Image *job = ctx;
     const Op *op = job->op;
     const uint32_t *p = op->p;
@@ -247,6 +250,7 @@ static void poolBand(unsigned id, unsigned nt, void *ctx) {
         Pair sum = {0};
         for (unsigned r = y0; r < y1; ++r)
             for (unsigned s = x0; s < x1; s += 64) {
+                if (!(blocks++ & 63u) && graphExpired()) return;
                 unsigned n = minimum(64, x1 - s), start = imageIndex(nhwc, b, c, r, s, channels, h, w);
                 Vec v;
                 if (nhwc) {

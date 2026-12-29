@@ -19,6 +19,8 @@ class NativeNpuPackageTest(unittest.TestCase):
                          0, 52, 0, 0, 52, 32, 1)
         struct.pack_into("<8I", self.elf, 52, 1, 0, 0, 0, 128, 128, 5, 4096)
 
+    @unittest.skipUnless(sys.platform == "darwin" and platform.machine() == "arm64",
+                         "plan replay loads the arm64 macOS simulator and the Apple SDK client")
     def test_plan_replay(self):
         root = Path(__file__).resolve().parents[1]
         dsp = root / "tools/tablet/OPDNativeNPU/dsp"
