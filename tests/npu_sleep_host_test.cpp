@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Opd2515NpuPower.h"
 #include "Opd2515CdspStart.h"
+#include "../tools/tablet/OPDNativeNPU/daemon/Policy.h"
 #include <cassert>
 #include <cstdio>
 #include <string>
@@ -131,6 +132,23 @@ static void testColdStart() {
 
 int main() {
     testColdStart();
+    Opd2515CoreTelemetryV1 t{};
+    t.abiVersion = OPD_TELEMETRY_ABI_VERSION;
+    t.structSize = sizeof(t);
+    t.flags = OPD_TELEM_FLAG_TSENS | OPD_TELEM_FLAG_BATTERY;
+    t.tsensValidCount = t.batValid = 1;
+    t.socPct = 15;
+    assert(!npud::permitted(t, false, 0)); // all-zero registers
+    t.tsensDeciC[0] = t.tsensMaxDeciC = -1;
+    assert(!npud::permitted(t, false, 0)); // all ones or all zero
+    t.tsensDeciC[0] = t.tsensMaxDeciC = 899;
+    assert(npud::permitted(t, false, 0) && npud::permitted(t, false, 3));
+    assert(!npud::permitted(t, true, 0) && !npud::permitted(t, false, 1));
+    t.tsensMaxDeciC = 900;
+    assert(!npud::permitted(t, false, 2));
+    t.tsensMaxDeciC = 500;
+    t.socPct = 14;
+    assert(!npud::permitted(t, false, 0));
     Power p{};
     std::string trace;
     auto sleep = [&] {

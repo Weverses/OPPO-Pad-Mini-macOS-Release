@@ -14,6 +14,21 @@ bash scripts/boot_and_probe.sh --probe cdsp_survey out/hexagon/npu.img out/hexag
 
 先核对 `cdsp`、`cdsp_dtb` 各自的 `placement=0` 与 `survey=PASS`。这只能证明布局与资源可用。进入桌面后保持亮屏，确认开机已满 90 秒，再依次运行 `scripts/probes/cdsp_link.steps` 和 `scripts/probes/cdsp_caps.steps` 核对链路和能力。
 
+## 准备计算套件
+
+在 Apple Silicon Mac 上使用 Xcode、带 Hexagon V81 后端的 LLVM 和 LLD。`HEXAGON_CLANG`、`HEXAGON_LD` 可指定工具路径。以下三种构建方式任选其一：
+
+```bash
+# 仅编译开源部分，输出 out/OPDNativeNPU/，不连接设备
+python3 scripts/build_native_npu.py
+# 本机已有这台 OPD2515 的原厂 shell，输出 out/OPDNativeNPU-local/
+python3 scripts/build_native_npu.py --shell capture/fastrpc_shell_unsigned_3
+# 或在 ColorOS 下用授权的 USB ADB 从同一台平板读取该文件并构建本机套件
+python3 scripts/build_native_npu.py --adb
+```
+
+若文件仅对 root 可读，需先确认平板已授权，再显式加 `--root`。若输出目录仍有旧版工具，新套件放在其下的 `npu4/`，请按构建脚本打印的目录复制。脚本只读取机型和指定文件，校验 ELF32、Hexagon 架构和可执行加载段。专有文件仅用于本机，不进入启动镜像或仓库。请在进入 GBL **之前**准备好本机套件。
+
 ## 平台休眠与唤醒
 
 系统首次通知将要休眠时就停止接收任务，取消前台调用和反向监听，用独立控制页发出 RELEASE，撤销 User PD 路由并同步 TLB。休眠时等待 RELEASE 最多一秒；未确认时保留 FAULT 路由。已取消的调用稍后返回时不能碰新会话的 DMA。CDSP 启动时借用的电源投票在交接或启动失败时归还。逐项确认，重试未确认项，不重复扣减共享的 CE0 引用。若出现 `[npu] sleep drain incomplete`，保存串口记录：`votes` 位 0/1/2/3 依次表示待撤销的 load_state、CE0、CO0/XO、供电轨；另查 `fenced` 和 `quarantine`。系统原有的 RPMh 休眠表、95 °C 硬件限制和 30 秒看门狗不变。原厂 CDSP 只定义了停止位，休眠不发停机指令。

@@ -89,6 +89,7 @@ CDSP_RPC_HOST_TEST_CPP = ROOT / "tests/cdsp_rpc_host_test.cpp"
 NPU_HOST_TEST_CPP = ROOT / "tests/npu_host_test.cpp"
 NPU_SLEEP_HOST_TEST_CPP = ROOT / "tests/npu_sleep_host_test.cpp"
 NPU_DMA_HOST_TEST_CPP = ROOT / "tests/npu_dma_host_test.cpp"
+NPU_RUNTIME_HOST_TEST_CPP = ROOT / "tools/tablet/OPDNativeNPU/host_test.cpp"
 COLOUR_HOST_TEST_CPP = ROOT / "tests/colour_host_test.cpp"
 USB_HOST_TEST_CPP = ROOT / "tests/usb_host_test.cpp"
 DP_HOST_TEST_CPP = ROOT / "tests/dp_host_test.cpp"
@@ -945,6 +946,7 @@ def gate_c_host_unit_test(
         ("npu_host_test", NPU_HOST_TEST_CPP),
         ("npu_sleep_host_test", NPU_SLEEP_HOST_TEST_CPP),
         ("npu_dma_host_test", NPU_DMA_HOST_TEST_CPP),
+        ("npu_runtime_host_test", NPU_RUNTIME_HOST_TEST_CPP),
         ("colour_host_test", COLOUR_HOST_TEST_CPP),
         ("usb_host_test", USB_HOST_TEST_CPP),
         ("dp_host_test", DP_HOST_TEST_CPP),
@@ -1000,6 +1002,37 @@ def gate_c_host_unit_test(
             if use_cache:
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
+
+    def _run_npu_script(label, script, deps, cc):
+        key = _compute_cache_key(label, [script, *deps], [cc])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        result = subprocess.run(["bash", str(script)], capture_output=True, text=True,
+                                env={**os.environ, "CC": cc, "UBSAN_OPTIONS": "halt_on_error=1"})
+        if result.returncode:
+            return label, "FAIL", f"Gate C ({label}): {result.stdout}\n{result.stderr}", False
+        out = result.stdout.strip()
+        if use_cache:
+            _write_gate_c_cache(label, key, out)
+        return label, "PASS", out, False
+
+    def _run_npu_dsp():
+        dsp = NPU_RUNTIME_HOST_TEST_CPP.parent / "dsp"
+        deps = [dsp.parent / "opd_npu.h", PKG_DIR / "Opd2515NpuAbi.h",
+                *sorted(p for p in dsp.iterdir() if p.suffix in {".h", ".c", ".cpp", ".inc"})]
+        return _run_npu_script("npu_dsp_host_test", dsp / "test-host.sh", deps, _host_cc(cxx=False))
+
+    def _run_npu_daemon():
+        # The simulator uses native arm64 Mach services, not the tablet's firmware.
+        src = NPU_RUNTIME_HOST_TEST_CPP.parent
+        sources = [ROOT / "tests/npu_daemon_test.cpp", src / "Stress.cpp",
+                   src / "daemon/opd-npud.cpp", src / "daemon/Simulator.cpp", src / "daemon/job_test.cpp",
+                   *sorted((src / "dsp").glob("*.c"))]
+        deps = _collect_local_includes(sources, [src, PKG_DIR])
+        deps.extend([src / "daemon/build-sim.sh", src / "dsp/build-host.sh"])
+        return _run_npu_script("npu_daemon_test", ROOT / "tests/npu_daemon.sh", deps, "clang")
 
     def _run_iris(label: str, test_src: Path, extra_srcs: tuple[str, ...] = ()):
         iris_dir = PKG_DIR / "qcom_iris"
@@ -1456,6 +1489,7 @@ def gate_c_host_unit_test(
             if src_path in (KEYSTORE_STATE_HOST_TEST_CPP, KEYSTORE_CONFIG_HOST_TEST_CPP):
                 jobs.append(lambda l=label, p=src_path: _run_cpp(l + "_non_macos", p, ("-DXNU_TARGET_OS_OSX=0",)))
         jobs.append(lambda: _run_cpp("own_panel_host_test", OWN_PANEL_HOST_TEST_CPP, ("-I", str(ROOT / "tests/host_shims"))))
+        jobs.append(_run_npu_dsp)
         if IRIS_SESSION_HOST_TEST_C.is_file():
             jobs.append(lambda: _run_iris("iris_session_host_test", IRIS_SESSION_HOST_TEST_C))
         if IRIS_CORE_REST_HOST_TEST_C.is_file():
@@ -1478,6 +1512,8 @@ def gate_c_host_unit_test(
 
     if run_portable and AUDIOX_TUNING_HOST_TEST_C.is_file():
         jobs.append(_run_audiox_tuning)
+    if run_macos and platform.machine() == "arm64":
+        jobs.append(_run_npu_daemon)
     if run_macos and AUDIOX_HOST_TEST_C.is_file():
         jobs.append(_run_audiox)
     if run_macos and MUSIC_BRIDGE_FAIRPLAY_HOST_TEST_MM.is_file():
@@ -1918,6 +1954,11 @@ def gate_c_host_unit_test(
 
     for py_label, test_rel, watched_rels in (
         ("test_cdsp_memory", "tests/test_cdsp_memory.py", ["tests/test_firmware_memory.py", "board/opd2515/board.toml", "scripts/npu_payload.py", "scripts/pack_bootimg.py"]),
+        ("test_npu_package", "tests/test_npu_package.py", [
+            "scripts/build_native_npu.py", "scripts/device_lease.py",
+            "tools/tablet/OPDNativeNPU/dsp/profile-plans.py", "tools/tablet/OPDNativeNPU/dsp/plan_bench.h",
+            "tools/tablet/OPDNativeNPU/dsp/build-host.sh",
+        ]),
         ("test_nativemetal", "tests/test_nativemetal.py", [
             "scripts/nativemetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
             "scripts/prepare_runtime_inputs.py", "scripts/prepare_esp_upgrade.py", "scripts/build_and_audit.sh",
