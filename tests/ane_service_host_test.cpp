@@ -120,6 +120,37 @@ int main() {
     assert(!opd_ane::cjViews(450, 98304, 147456));
     assert(!opd_ane::cjViews(350, 98304, 135167));
 
+    // Native detector uses local indices but requires a complete, zero-offset packet.
+    constexpr auto td = opd_ane::SymbolMap::Detector;
+    put(0x1c, 0); put(0x420, 0); put(0x81c, 7); put(0x82c, 0);
+    for (unsigned i = 0; i < 7; ++i) {
+        put(0x28 + i * 4, 106 - i);
+        put(0x424 + i * 4, 6 - i);
+    }
+    opd_ane::Request frame{};
+    assert(!frame.decode(wire, td));
+    for (unsigned i = 0; i < 7; ++i) assert(frame.outputs[i] == 100 + i);
+    size_t region = 122880, image = 921600;
+    auto query = [&](uint32_t sid, size_t &bytes) {
+        bytes = sid == 12 ? image : sid == 103 ? region : 276480;
+        return true;
+    };
+    assert(frame.detectorViews(query));
+    --image;
+    assert(!frame.detectorViews(query));
+    ++image;
+    --region;
+    assert(!frame.detectorViews(query));
+    region = 115200; // compact rows cannot represent the published 512-byte stride
+    assert(!frame.detectorViews(query));
+    put(0x82c, 64);
+    assert(opd_ane::Request{}.decode(wire, td));
+    assert(!opd_ane::Request{}.decode(wire)); // local XPC contract stays independent
+    put(0x82c, 0); put(0x848, 64);
+    assert(opd_ane::Request{}.decode(wire, td));
+    put(0x848, 0); wire.structInSz = 3151;
+    assert(opd_ane::Request{}.decode(wire, td));
+
     opd_ane::Gate detector, recognition;
     detector.compare(true);
     detector.compare(true);

@@ -4,13 +4,13 @@
 // Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors.
 #pragma once
 #include "Opd2515AneAbi.h"
-#include "Opd2515AneCompiled.h"
+#include "OpdAneMetadata.hpp"
 #include <cstring>
 #include <cerrno>
 
 namespace opd_ane {
 
-enum class SymbolMap { Local, Sequence, CJ };
+enum class SymbolMap { Local, Detector, Sequence, CJ };
 
 // All values are copied from the kernel request snapshot, not application memory.
 struct Request {
@@ -41,11 +41,12 @@ struct Request {
         nin = read<uint32_t>(r, 0x020);
         nout = read<uint32_t>(r, 0x81c);
         if (!nin || nin >= 255 || !nout || nout > 255 - nin) return "bad-count";
-        const bool global = map != SymbolMap::Local;
-        if (global) {
-            const bool cj = map == SymbolMap::CJ;
-            if (proc >= (cj ? CJProcedures : SequenceProcedures) || nin != (cj ? 1u : 2u) ||
-                nout != 1 || r.structInSz != 3152) return "native-interface";
+        const bool global = map == SymbolMap::Sequence || map == SymbolMap::CJ;
+        if (map != SymbolMap::Local) {
+            const bool detector = map == SymbolMap::Detector;
+            const unsigned procedures = detector ? 1 : map == SymbolMap::CJ ? CJProcedures : SequenceProcedures;
+            if (proc >= procedures || nin != (map == SymbolMap::Sequence ? 2u : 1u) ||
+                nout != (detector ? 7u : 1u) || r.structInSz != 3152) return "native-interface";
             for (unsigned i = 0; i < nin + nout; ++i)
                 if (read<uint32_t>(r, 0x82c + 4 * i)) return "native-offset";
         }
@@ -58,6 +59,15 @@ struct Request {
                 if (outputs[i] == outputs[j]) return "surface-alias";
         }
         return nullptr;
+    }
+    template <class Query> bool detectorViews(Query query) const {
+        using namespace detector_metadata;
+        size_t bytes = 0;
+        if (nin != 1 || nout != 7 || !query(inputs[0], bytes) || bytes < input[0].bytes()) return false;
+        for (unsigned i = 0; i < nout; ++i) {
+            if (!query(outputs[i], bytes) || bytes < detector_metadata::outputs[i].bytes()) return false;
+        }
+        return true;
     }
     void reply(const X1ECdspAneReq &r, X1ECdspAneResp &out, bool ok, int32_t error) const {
         const uint64_t cb[8] = {program, transaction, 0, 0, ok ? 0u : uint32_t(error), ok ? 4u : 0u};

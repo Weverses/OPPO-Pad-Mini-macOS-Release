@@ -315,8 +315,11 @@ static Answer submit(const X1ECdspAneReq &req, X1ECdspAneResp &out) {
         if (answer.program->esp_plan) map = opd_ane::SymbolMap::CJ;
         else if (answer.program->cpu_plan->procs.size() == opd_ane::SequenceProcedures)
             map = opd_ane::SymbolMap::Sequence;
+        else map = opd_ane::SymbolMap::Detector;
     }
     const char *why = r.decode(req, map);
+    if (!why && map == opd_ane::SymbolMap::Detector && !r.detectorViews(ane::dsp_query_iosurface_size))
+        why = "detector-views";
     if (why) {
         fprintf(stderr, "[opd-aned] reject request=%llu reason=%s\n", (unsigned long long)req.reqId, why);
         out.kr = kIOReturnBadArgument;
