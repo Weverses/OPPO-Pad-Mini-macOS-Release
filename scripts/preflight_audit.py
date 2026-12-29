@@ -87,6 +87,8 @@ TELEMETRY_HOST_TEST_CPP = ROOT / "tests/telemetry_host_test.cpp"
 SENSOR_LIST_HOST_TEST_CPP = ROOT / "tests/sensor_list_host_test.cpp"
 CDSP_RPC_HOST_TEST_CPP = ROOT / "tests/cdsp_rpc_host_test.cpp"
 NPU_HOST_TEST_CPP = ROOT / "tests/npu_host_test.cpp"
+ANE_BRIDGE_HOST_TEST_CPP = ROOT / "tests/ane_bridge_host_test.cpp"
+ANE_SERVICE_HOST_TEST_CPP = ROOT / "tests/ane_service_host_test.cpp"
 NPU_SLEEP_HOST_TEST_CPP = ROOT / "tests/npu_sleep_host_test.cpp"
 NPU_DMA_HOST_TEST_CPP = ROOT / "tests/npu_dma_host_test.cpp"
 NPU_RUNTIME_HOST_TEST_CPP = ROOT / "tools/tablet/OPDNativeNPU/host_test.cpp"
@@ -261,7 +263,7 @@ def gate_a_binary_audit():
     for req_obj in (
         "Opd2515Wifi.o", "Opd2515WifiNet.o", "Opd2515Ethernet.late.o", "Opd2515UsbNet.late.o", "Opd2515WifiApNet.late.o",
         "Opd2515Bluetooth.o", "Opd2515ThermalPower.o", "NativeKeyStoreEvents.late.o", "KeyStoreProbe.o",
-        "Opd2515Rproc.o", "Opd2515NpuDma.o", "Opd2515NpuService.late.o",
+        "Opd2515Rproc.o", "Opd2515NpuDma.o", "Opd2515NpuService.late.o", "Opd2515AneService.late.o",
     ):
         if req_obj not in max_by_name:
             errs.append(f"Gate A: required built object missing: {req_obj}")
@@ -944,6 +946,8 @@ def gate_c_host_unit_test(
         ("sensor_list_host_test", SENSOR_LIST_HOST_TEST_CPP),
         ("cdsp_rpc_host_test", CDSP_RPC_HOST_TEST_CPP),
         ("npu_host_test", NPU_HOST_TEST_CPP),
+        ("ane_bridge_host_test", ANE_BRIDGE_HOST_TEST_CPP),
+        ("ane_service_host_test", ANE_SERVICE_HOST_TEST_CPP),
         ("npu_sleep_host_test", NPU_SLEEP_HOST_TEST_CPP),
         ("npu_dma_host_test", NPU_DMA_HOST_TEST_CPP),
         ("npu_runtime_host_test", NPU_RUNTIME_HOST_TEST_CPP),
@@ -1955,7 +1959,7 @@ def gate_c_host_unit_test(
     for py_label, test_rel, watched_rels in (
         ("test_cdsp_memory", "tests/test_cdsp_memory.py", ["tests/test_firmware_memory.py", "board/opd2515/board.toml", "scripts/npu_payload.py", "scripts/pack_bootimg.py"]),
         ("test_npu_package", "tests/test_npu_package.py", [
-            "scripts/build_native_npu.py", "scripts/device_lease.py",
+            "scripts/build_native_npu.py", "scripts/device_lease.py", "tools/tablet/OPDNativeNPU/ane/service-profile.sh",
             "tools/tablet/OPDNativeNPU/dsp/profile-plans.py", "tools/tablet/OPDNativeNPU/dsp/plan_bench.h",
             "tools/tablet/OPDNativeNPU/dsp/build-host.sh",
         ]),

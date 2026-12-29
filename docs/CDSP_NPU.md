@@ -1,18 +1,37 @@
-# OPD2515：验证 Hexagon CDSP
+# OPD2515：在 RAM 镜像中启用 Hexagon
 
-默认构建不启用 NPU。按[编译指南](BUILD_FROM_SOURCE.md)准备工作区，然后执行：
+默认启动不启用 NPU。要让自己的程序调用 Hexagon，使用 `--npu` 构建测试镜像，再配对[本机计算套件](../tools/tablet/OPDNativeNPU/README.md)。若要验证系统实况文本，再加 `--ane`，并在平板上临时注册[文字识别服务](../tools/tablet/OPDNativeNPU/ane/README.md)。两者都需要指定独立输出文件。
+
+| 入口 | 可以验证什么 | 成功依据 |
+|---|---|---|
+| `--npu` | CDSP 固件、FastRPC、DMA、HVX/HMX 和计算图 | 真实设备返回的后端、计算计数和 CPU 对照值一致 |
+| `--npu --ane` | 系统文字检测、方向、Latin/Cyrillic 和中日文识别卷积段 | 原生请求命中已核对的 HWX，日志为 `sim=0`、`served=NPU`，能识别对应的合成文字 |
+
+ANE 兼容层只支持 26C5035r 上核验过的模型与过程。它不执行 Apple 指令，也不自动加速任意 Core ML、Metal 或 MPSGraph 程序。仅看到设备名称、GPU 正常或识别结果正确，均不足以证明使用了 Hexagon。
+
+## 构建和启动
+
+先按[编译指南](BUILD_FROM_SOURCE.md)准备 OPD2515 工作区。在项目根目录执行：
 
 ```bash
 bash scripts/build_and_audit.sh --npu --output out/hexagon/npu.img
+bash scripts/build_and_audit.sh --pack-and-audit-only --npu --ane \
+  --gpu-backend nativemetal --output out/hexagon/ane.img
+bash tools/tablet/OPDNativeNPU/ane/build-system.sh out/hexagon/ane.img
 ```
 
-打包器验证 ADT 中的两段保留区，只更新独立镜像。在独占启动租约内确认唯一目标是 OPD2515 的 GBL Fastboot，通过 `bash scripts/check_prereqs.sh` 后执行：
+第一条沿用默认图形后端。第二条复用同一内核，显式选择仓库固定的 NativeMetal。打包器核验板级 ADT 已完整保留 CDSP 和设备树的物理范围，只修改临时副本的启动参数。若缺少保留区，请重新构建载荷，不要手工改地址。
+
+在独占启动租约内确认唯一目标是 OPD2515 的 GBL Fastboot，通过 `bash scripts/check_prereqs.sh` 后，选用一条命令做纯内存启动：
 
 ```bash
 bash scripts/boot_and_probe.sh --probe cdsp_survey out/hexagon/npu.img out/hexagon/npu.log
+# 或启动系统文字识别版本
+bash scripts/boot_and_probe.sh --probe ane_ready out/hexagon/ane.img out/hexagon/ane.log
 ```
 
 先核对 `cdsp`、`cdsp_dtb` 各自的 `placement=0` 与 `survey=PASS`。这只能证明布局与资源可用。进入桌面后保持亮屏，确认开机已满 90 秒，再依次运行 `scripts/probes/cdsp_link.steps` 和 `scripts/probes/cdsp_caps.steps` 核对链路和能力。
+如需运行计算套件，请先运行直接诊断，再使用普通客户端。已经安装 `opd-npud` 且服务持有设备时，请勿同时使用独占诊断。系统识字验证须让同一 provider 贯穿测试；结束后撤销临时注册，恢复原图库和原启动环境。
 
 ## 准备计算套件
 

@@ -74,6 +74,16 @@ class CdspMemoryTest(unittest.TestCase):
         config = '[[entry]]\npath="Payloads/kernel.macho"\nargs = "opd-dog=1 agx-nmv2=/"\n'
         args = tomllib.loads(route(config))["entry"][0]["args"].split()
         self.assertCountEqual(args, ["opd-dog=1", "agx-nmv2=/", "opd-npu=1"])
+        with_ane = tomllib.loads(route(config, ane=True))["entry"][0]["args"].split()
+        self.assertCountEqual(with_ane, args + ["opd-ane=1"])
+        # A control image must not inherit the experimental provider.
+        reused = route(config, ane=True)
+        self.assertEqual(tomllib.loads(route(reused))["entry"][0]["args"].split(), args)
+        # NPU alone fits; ANE would cross the 1020-byte safe limit.
+        long_config = config.replace("opd-dog=1 agx-nmv2=/", "a" * 1005)
+        route(long_config)
+        with self.assertRaises(ValueError):
+            route(long_config, ane=True)
         for bad in [config * 2, config.replace("opd-dog=1", "a" * 1016)]:
             with self.assertRaises(ValueError):
                 route(bad)

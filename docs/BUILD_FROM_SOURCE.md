@@ -191,9 +191,9 @@ bash scripts/boot_macos.sh
 # 存量升级用户请按 docs/UPGRADE_GUIDE.md 完成双槽无损升级（严禁 --init-data）！
 ```
 
-### 可选：Hexagon CDSP（默认关闭）
+### 可选：Hexagon 计算与系统文字识别（默认关闭）
 
-使用 `--npu --output out/hexagon/npu.img` 打包 RAM 测试镜像。详见[构建、验收与恢复](CDSP_NPU.md)。
+使用 `--npu --output out/hexagon/npu.img` 打包 RAM 测试镜像。系统文字识别还需 `--ane` 和配对的临时服务。详见[构建、验收与恢复](CDSP_NPU.md)。
 
 ### 可选：原生 Metal 驱动 NativeMetal（默认关闭）
 

@@ -19,6 +19,46 @@ class NativeNpuPackageTest(unittest.TestCase):
                          0, 52, 0, 0, 52, 32, 1)
         struct.pack_into("<8I", self.elf, 52, 1, 0, 0, 0, 128, 128, 5, 4096)
 
+    def test_ane_build_ids(self):
+        profile = Path(__file__).resolve().parents[1] / "tools/tablet/OPDNativeNPU/ane/service-profile.sh"
+        for value, valid in [("55fb0749-clean", True), ("0e1617b5-6f2bf6cc", True),
+                             ("unknown", False), ("55fb0749-dirty", False), ("55fb0749-clean extra", False)]:
+            with self.subTest(value=value):
+                result = subprocess.run(["bash", "-c", 'source "$1" && ane_build_id_valid "$2"',
+                                         "check", str(profile), value])
+                self.assertEqual(result.returncode, 0 if valid else 1)
+
+    def test_worker_slice_cleanup(self):
+        profile = Path(__file__).resolve().parents[1] / "tools/tablet/OPDNativeNPU/ane/service-profile.sh"
+        with tempfile.TemporaryDirectory() as td:
+            owned = Path(td) / "slices/opd-ane.ABC123"
+            owned.mkdir(parents=True)
+            source = Path(td) / "original.weights"
+            source.write_bytes(b"keep")
+            (owned / "file.weights").symlink_to(source)
+            (owned / "sub.espresso.net").write_bytes(b"partial")
+            subprocess.run(["bash", "-ec", 'source "$1"; remove_slices "$2"', "test", profile, td], check=True)
+            self.assertFalse(owned.parent.exists())
+            self.assertEqual(source.read_bytes(), b"keep")
+
+    def test_wait_for_job_removal(self):
+        profile = Path(__file__).resolve().parents[1] / "tools/tablet/OPDNativeNPU/ane/service-profile.sh"
+        subprocess.run(["bash", "-c", """
+            source "$1" || exit 1
+            sleep() { :; }
+            polls=0
+            loaded() { (( ++polls < 3 )); }
+            wait_unloaded example && [[ $polls == 3 ]] || exit 1
+            loaded() { return 0; }
+            if wait_unloaded example; then exit 1; fi
+            if restore_ane_job example example; then exit 1; fi
+            polls=0
+            restored=0
+            loaded() { (( restored || ++polls < 3 )); }
+            launchctl() { [[ $1 == bootstrap ]] && restored=1; }
+            restore_ane_job example example && [[ $restored == 1 ]]
+        """, "check", str(profile)], check=True)
+
     @unittest.skipUnless(sys.platform == "darwin" and platform.machine() == "arm64",
                          "plan replay loads the arm64 macOS simulator and the Apple SDK client")
     def test_plan_replay(self):

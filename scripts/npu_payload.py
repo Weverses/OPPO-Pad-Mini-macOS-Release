@@ -31,11 +31,13 @@ def verify_reservations(adt: bytes) -> None:
             raise ValueError(f"Missing CDSP reservation at {start:#x}; rebuild the board payload")
 
 
-def route(config: str) -> str:
+def route(config: str, *, ane: bool = False) -> str:
     entries = [e for e in tomllib.loads(config).get("entry", []) if "args" in e]
     if len(entries) != 1 or entries[0].get("path") != "Payloads/kernel.macho":
         raise ValueError("Expected a single RAM kernel entry")
     options = ["opd-npu=1"]
+    if ane:
+        options.append("opd-ane=1")
     updated = patch_toml_args(config, options, ["opd-ane"])
     args = next(e["args"] for e in tomllib.loads(updated)["entry"] if "args" in e)
     if len(args.encode()) > 1019:
@@ -43,17 +45,17 @@ def route(config: str) -> str:
     return updated
 
 
-def inject(payload: Path) -> None:
+def inject(payload: Path, *, ane: bool = False) -> None:
     root = "::/EFI/UniXNU/"
     read = ["mcopy", "-i", payload]
     verify_reservations(subprocess.check_output([*read, root + "Payloads/kernel.macho.adt", "-"]))
     dest = root + "unixnu.toml"
     config = subprocess.check_output([*read, dest, "-"], text=True)
-    updated = route(config).encode()
+    updated = route(config, ane=ane).encode()
     with tempfile.TemporaryDirectory(prefix="opd-npu-") as tmp:
         path = Path(tmp) / "unixnu.toml"
         path.write_bytes(updated)
         subprocess.run(["mcopy", "-o", "-i", payload, path, dest], check=True)
     if subprocess.check_output([*read, dest, "-"]) != updated:
         raise RuntimeError("NPU readback mismatch: unixnu.toml")
-    print("CDSP: PAS 18/37 verified, opd-npu=1")
+    print("CDSP: PAS 18/37 verified, opd-npu=1" + (", opd-ane=1" if ane else ""))

@@ -12,7 +12,7 @@
 #   bash scripts/build_and_audit.sh --skip-gate-c        # skip Gate C in [3/3] audit (used when Gate C already passed)
 #   bash scripts/build_and_audit.sh --skip-companion-sync # skip automatic stale companion kit repack check
 #   bash scripts/build_and_audit.sh --gpu-backend nativemetal  # RAM image on NativeMetal; default: turnip
-#   bash scripts/build_and_audit.sh --npu --output out/foo.img # opt-in CDSP for RAM boot
+#   bash scripts/build_and_audit.sh --npu [--ane] --output out/foo.img # opt-in CDSP and ANE for RAM boot
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -40,7 +40,7 @@ while [[ $# -gt 0 ]]; do
     --no-fast-gate-c)      FAST_GATE_C=0; shift ;;
     --skip-gate-c)         SKIP_GATE_C=1; shift ;;
     --skip-companion-sync) SKIP_COMPANION_SYNC=1; shift ;;
-    --npu) NPU_ARGS+=("$1"); shift ;;
+    --npu|--ane) NPU_ARGS+=("$1"); shift ;;
     --gpu-backend)
       case "${2:-}" in
         turnip|nativemetal) GPU_BACKEND="$2"; shift 2 ;;
@@ -57,6 +57,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ ${#NPU_ARGS[@]} -gt 0 && " ${NPU_ARGS[*]} " != *" --npu "* ]]; then
+  echo "ERROR: --ane requires --npu" >&2
+  exit 2
+fi
 
 if [[ ${#NPU_ARGS[@]} -gt 0 && ( "$BUILD_ONLY" -eq 1 || "$AUDIT_ONLY" -eq 1 || "$OUTPUT_IMG_EXPLICIT" -eq 0 ) ]]; then
   echo "ERROR: --npu requires packing a RAM image with an explicit --output" >&2
