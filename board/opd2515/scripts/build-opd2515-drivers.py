@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from kernel_target import ARCH, IOS_VERSION, TRIPLE, check_object
 
@@ -45,6 +46,7 @@ ABI_PATH = Path(__file__).resolve().with_name(f'legacy-display-{BUILD}.json')
 AES_ABI_PATH = Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')
 ETH_ABI_PATH = Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')
 HID_ABI_PATH = Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json')
+SENSOR_ABI_PATH = Path(__file__).resolve().with_name(f'hid-event-service-{BUILD}.json')
 XHCI_ABI_PATH = Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json')
 SURF_ABI_PATH = Path(__file__).resolve().with_name(f'surface-sync-{BUILD}.json')
 abi = json.loads(ABI_PATH.read_text())
@@ -388,6 +390,7 @@ nld_patches = [
         'extern "C" void native_legacy_retirement_observed(IOService *);\n'
         '#include "Opd2515DisplayProto.h"\n'
         '#include "Opd2515Dp.h"\n'
+        '#include "Opd2515DpProto.h"\n'
         'extern "C" {\n'
         'extern volatile uint32_t opd2515_fb_cpu_fence_wait;\n'
         'extern volatile uint32_t opd2515_fb_noblank;\n'
@@ -419,12 +422,16 @@ nld_patches = [
         '    bool transferred=false;',
         '''    bool transferred=false;
     // A1.4 S3: USB-C DisplayPort external display instance (no initializers: zero-allocated by IOKit)
-    bool dpout,dpoutPlugged,dpoContainer,dpoDirectReady;
+    bool dpout,dpoutPlugged,dpoDirectReady;
+    IOLock *dpoEdidLock;
+    IOService *dpoDisplay;
+    opd2515_dp::DpOutDisplaySyncState dpoDispSync;
     const Opd2515DpLink *dpoL;
-    uint32_t dpoModes,dpoCurrent,dpoProduct;
+    uint32_t dpoModes,dpoCurrent,dpoVendor,dpoProduct,dpoSerial,dpoWeek,dpoYear;
     uint32_t stagedSrc[4],stagedDst[4];
     uint32_t dpoRejLog,dpoDirectFlips,dpoCopyFrames;
     uint8_t dpoIndex[OPD2515_DP_LINK_MODES];
+    uint8_t dpoEdid[OPD2515_DP_EDID_MAX];
     char dpoName[14],dpoMfr[4];
     bool scans() const {return primary || dpout;}
     int scanVideo(PE_Video *video) const {
@@ -591,7 +598,7 @@ nld_patches = [
     ),
     (
         '        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
-        '        if(!dpout && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
+        '        if(!dpout && fullRect && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
     ),
     (
         '        __asm__ volatile("dsb sy" ::: "memory");\n'
@@ -683,6 +690,10 @@ nld_patches = [
         if(sleepFrameTimer && loop->addEventSource(sleepFrameTimer)!=kIOReturnSuccess)
             OSSafeReleaseNULL(sleepFrameTimer);
         nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);''',
+    ),
+    (
+        '    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}',
+        '    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(dpoDisplay);if(dpoEdidLock){IOLockFree(dpoEdidLock);dpoEdidLock=nullptr;}OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}',
     ),
     (
         '    void stopVsync() {',
@@ -809,7 +820,7 @@ nld_patches = [
     ),
     (
         '        if(directOn && !half && !gpuBypass && !latchRequest) {',
-        '        if(directOn && (dpout || __atomic_load_n(&opd2515_fb_direct_enable,__ATOMIC_ACQUIRE)) && !half && !gpuBypass && !latchRequest && (!dpout || sourceStride<=0xffffu)) {',
+        '        if(directOn && (dpout || (fullRect && __atomic_load_n(&opd2515_fb_direct_enable,__ATOMIC_ACQUIRE))) && !half && !gpuBypass && !latchRequest && (!dpout || sourceStride<=0xffffu)) {',
     ),
     (
         '        const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);',
@@ -1108,7 +1119,11 @@ nld_patches = [
         '            if(!timingsOk)break;\n'
         '            if(dpout) {\n'
         '                if(!putString(product,"ManufacturerID",dpoMfr[0]?dpoMfr:"UNX") ||\n'
-        '                   !putNumber(product,"ProductID",dpoMfr[0]?dpoProduct:0xd6u) || !putNumber(product,"SerialNumber",0) ||\n'
+        '                   !putNumber(product,"LegacyManufacturerID",dpoVendor?dpoVendor:0x55d8u) ||\n'
+        '                   !putNumber(product,"ProductID",dpoVendor?dpoProduct:0xd6u) ||\n'
+        '                   !putNumber(product,"SerialNumber",dpoSerial) ||\n'
+        '                   (dpoWeek && !putNumber(product,"WeekOfManufacture",dpoWeek)) ||\n'
+        '                   (dpoYear && !putNumber(product,"YearOfManufacture",dpoYear)) ||\n'
         '                   !putString(product,"ProductName",dpoName[0]?dpoName:"OPD2515 DP-out"))break;\n'
         '                if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||\n'
         '                   !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;\n'
@@ -1524,11 +1539,14 @@ nld_patches = [
         '        IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);\n'
         '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
         '        uint32_t sr[4]={0u,0u,width,height},dr[4]={0u,0u,width,height};\n'
-        '        if(dpout) {\n'
+        '        {\n'
         '            const auto *nb=reinterpret_cast<const unsigned char *>(next);\n'
         '            memcpy(sr,nb+kRequestRect0,sizeof(sr));memcpy(dr,nb+kRequestRect1,sizeof(dr));\n'
         '        }\n'
-        '        const uint32_t needW=dpout?(sr[0]+sr[2]):width, needH=dpout?(sr[1]+sr[3]):height;\n'
+        '        const bool fullRect=opd2515_disp::isFullPanelRect(sr,dr,width,height);\n'
+        '        if(!dpout && !fullRect)return;\n'
+        '        uint32_t needW=width,needH=height;\n'
+        '        if(!fullRect && !opd2515_disp::validateSubrectSwap(width,height,sr,dr,&needW,&needH))return;\n'
         '        const uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
         '        const uint64_t allocation=native_legacy_surface_allocation(surface);\n'
         '        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
@@ -1620,14 +1638,20 @@ nld_patches = [
         '        }\n'
         '        noteSurface(surface,memory);',
         '        uint32_t sr[4]={0u,0u,width,height},dr[4]={0u,0u,width,height};\n'
-        '        if(dpout) {\n'
+        '        {\n'
         '            const auto *rb=reinterpret_cast<const unsigned char *>(request);\n'
         '            memcpy(sr,rb+kRequestRect0,sizeof(sr));memcpy(dr,rb+kRequestRect1,sizeof(dr));\n'
         '        }\n'
-        '        const uint32_t needW=dpout?(sr[0]+sr[2]):width, needH=dpout?(sr[1]+sr[3]):height;\n'
+        '        const bool fullRect=opd2515_disp::isFullPanelRect(sr,dr,width,height);\n'
+        '        uint32_t needW=width,needH=height;\n'
+        '        if(!fullRect && !opd2515_disp::validateSubrectSwap(width,height,sr,dr,&needW,&needH)) {\n'
+        '            if(!dpout)native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+        '        }\n'
+        '        const uint32_t chkFmt=native_legacy_surface_format(surface),chkPl=native_legacy_surface_planes(surface);\n'
+        '        const bool fmtOk=(!dpout && !fullRect)?nativeBgra(chkFmt,chkPl):nativeScanoutFormat(chkFmt,chkPl);\n'
         '        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(needW,needH,sourceStride,allocation,memory->getLength()) ||\n'
         '           native_legacy_surface_width(surface)<needW || native_legacy_surface_height(surface)<needH ||\n'
-        '           !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||\n'
+        '           !fmtOk ||\n'
         '           scanVideo(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n'
         '           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||\n'
         '           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n'
@@ -1700,6 +1724,26 @@ nld_patches = [
         '            dpoClean();OSSafeReleaseNULL(source);transferred=true;\n'
         '            finishTransfer(request,false,mach_absolute_time());return;\n'
         '        }\n'
+        '        if(!fullRect) {\n'
+        '            if(!native_legacy_prepare_scanout()) {\n'
+        '                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
+        '            }\n'
+        '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
+        '            shadowValid=false;\n'
+        '            if(!opd2515_disp::copySubrectWithBlackBars(\n'
+        '                    reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+        '                    bootMapping->getLength(),video.v_rowBytes,width,height,\n'
+        '                    reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+        '                    source->getLength(),sourceStride,sr,dr)) {\n'
+        '                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+        '            }\n'
+        '            __asm__ volatile("dsb sy" ::: "memory");\n'
+        '            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}\n'
+        '            OSSafeReleaseNULL(source);transferred=true;countFormat(8);obsPath(4);\n'
+        '            native_legacy_transfer_observed(kIOReturnSuccess,request,length);\n'
+        '            finishTransfer(request,false,mach_absolute_time());\n'
+        '            return;\n'
+        '        }\n'
         '        if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
         '            bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
         '            source->getLength(),sourceStride,width,height)) {\n'
@@ -1767,26 +1811,24 @@ nld_patches = [
         '                reason=3;\n'
         '                uint32_t sr[4]={},dr[4]={};\n'
         '                memcpy(sr,bytes+kRequestRect0,sizeof(sr));memcpy(dr,bytes+kRequestRect1,sizeof(dr));\n'
-        '                const bool rectangles=dpout\n'
-        '                    ? (sr[2]>0 && sr[3]>0 && sr[2]==dr[2] && sr[3]==dr[3] &&\n'
-        '                       uint64_t(dr[0])+dr[2]<=width && uint64_t(dr[1])+dr[3]<=height)\n'
-        '                    : (sr[0]==0 && sr[1]==0 && sr[2]==width && sr[3]==height &&\n'
-        '                       dr[0]==0 && dr[1]==0 && dr[2]==width && dr[3]==height);\n'
+        '                const bool fullRect=opd2515_disp::isFullPanelRect(sr,dr,width,height);\n'
+        '                uint32_t needW=width,needH=height;\n'
+        '                const bool rectangles=fullRect || opd2515_disp::validateSubrectSwap(width,height,sr,dr,&needW,&needH);\n'
         '                bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;\n'
         '                if(width && height && rectangles && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {\n'
         '                    reason=4;\n'
         '                    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);\n'
-        '                    const uint32_t needW=dpout?(sr[0]+sr[2]):width, needH=dpout?(sr[1]+sr[3]):height;\n'
         '                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
+        '                    const bool fmtOk=(!dpout && !fullRect)?nativeBgra(format,planes):nativeScanoutFormat(format,planes);\n'
         '                    if(native_legacy_surface_width(surface)>=needW && native_legacy_surface_height(surface)>=needH &&\n'
-        '                       nativeScanoutFormat(format,planes) &&\n'
+        '                       fmtOk &&\n'
         '                       memory && memory->metaCast("IOMemoryDescriptor") &&\n'
         '                       native_legacy_surface_bounds(needW,needH,native_legacy_surface_stride(surface),\n'
         '                           native_legacy_surface_allocation(surface),memory->getLength())) {\n'
         '                        reason=0;accepted=true;\n'
         '                        if(!dpout)countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);\n'
         '                    } else if(!dpout) {\n'
-        '                        if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}\n'
+        '                        if(!fmtOk) {countFormat(3);native_legacy_formats[4]=format;}\n'
         '                        native_legacy_surface_rejected(native_legacy_surface_width(surface),native_legacy_surface_height(surface),\n'
         '                            native_legacy_surface_format(surface),native_legacy_surface_planes(surface),native_legacy_surface_stride(surface),\n'
         '                            native_legacy_surface_allocation(surface),memory?memory->getLength():0);\n'
@@ -1808,6 +1850,74 @@ nld_patches = [
         '            addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(!dpout && depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}',
     ),
     (
+        '    static void attachDisplayObject(void *context,wait_result_t) {\n'
+        '        NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);\n'
+        '        const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");\n'
+        '        OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;\n'
+        '        IOService *display=OSDynamicCast(IOService,object);\n'
+        '        OSData *edid=OSDynamicCast(OSData,self->getProperty("NativeDisplayEDID"));\n'
+        '        bool attached=false;\n'
+        '        if(display && edid && display->init()) {\n'
+        '            const uint8_t *bytes=static_cast<const uint8_t *>(edid->getBytesNoCopy());\n'
+        '            display->setProperty("IODisplayEDID",edid);\n'
+        '            display->setProperty("DisplayVendorID",(unsigned long long)(bytes[8]<<8|bytes[9]),32);\n'
+        '            display->setProperty("DisplayProductID",(unsigned long long)(bytes[10]|bytes[11]<<8),32);\n'
+        '            display->setName("NativeDisplay");\n'
+        '            attached=display->attach(self);\n'
+        '        }\n'
+        '        IOLog("NativeLegacyDisplay: display object %s (kext %d)\\n",attached?"attached":"not attached",(int)loaded);\n'
+        '        OSSafeReleaseNULL(object);\n'
+        '        self->release();\n'
+        '        thread_terminate(current_thread());\n'
+        '    }',
+        '    static void applyIoDisplayProps(IOService *disp,OSData *edid,uint32_t vendorId,uint32_t productId) {\n'
+        '        if(!disp)return;\n'
+        '        if(edid && edid->getLength()>=128u) {\n'
+        '            disp->setProperty("IODisplayEDID",edid);\n'
+        '            disp->setProperty("DisplayVendorID",(unsigned long long)vendorId,32);\n'
+        '            disp->setProperty("DisplayProductID",(unsigned long long)productId,32);\n'
+        '        } else {\n'
+        '            disp->removeProperty("IODisplayEDID");\n'
+        '            disp->setProperty("DisplayVendorID",0x55d8ULL,32);\n'
+        '            disp->setProperty("DisplayProductID",0xd6ULL,32);\n'
+        '        }\n'
+        '    }\n'
+        '    static void attachDisplayObject(void *context,wait_result_t) {\n'
+        '        NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);\n'
+        '        const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");\n'
+        '        OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;\n'
+        '        IOService *display=OSDynamicCast(IOService,object);\n'
+        '        OSObject *edidObj=self->copyProperty("NativeDisplayEDID");\n'
+        '        OSData *edid=OSDynamicCast(OSData,edidObj);\n'
+        '        bool attached=false;\n'
+        '        if(display && edid && edid->getLength()>=128u && display->init()) {\n'
+        '            const uint8_t *bytes=static_cast<const uint8_t *>(edid->getBytesNoCopy());\n'
+        '            const opd2515_dp::EdidProductIdentity pid=opd2515_dp::decodeEdidProductIdentity(bytes,edid->getLength());\n'
+        '            applyIoDisplayProps(display,edid,pid.vendorId?pid.vendorId:0x55d8u,pid.vendorId?pid.productId:0xd6u);\n'
+        '            display->setName("NativeDisplay");\n'
+        '            attached=display->attach(self);\n'
+        '        }\n'
+        '        if(self->dpout && self->dpoEdidLock) {\n'
+        '            IOLockLock(self->dpoEdidLock);\n'
+        '            bool hasLatest=false;uint32_t vId=0u,pId=0u;\n'
+        '            if(opd2515_dp::finishDpOutDisplayAttach(&self->dpoDispSync,attached,&hasLatest,&vId,&pId)) {\n'
+        '                OSSafeReleaseNULL(self->dpoDisplay);\n'
+        '                display->retain();self->dpoDisplay=display;\n'
+        '                OSObject *latObj=hasLatest?self->copyProperty("NativeDisplayEDID"):nullptr;\n'
+        '                OSData *latData=OSDynamicCast(OSData,latObj);\n'
+        '                applyIoDisplayProps(display,hasLatest?latData:nullptr,vId,pId);\n'
+        '                OSSafeReleaseNULL(latObj);\n'
+        '            }\n'
+        '            IOLockUnlock(self->dpoEdidLock);\n'
+        '        }\n'
+        '        IOLog("NativeLegacyDisplay: display object %s (kext %d)\\n",attached?"attached":"not attached",(int)loaded);\n'
+        '        OSSafeReleaseNULL(edidObj);\n'
+        '        OSSafeReleaseNULL(object);\n'
+        '        self->release();\n'
+        '        thread_terminate(current_thread());\n'
+        '    }',
+    ),
+    (
         '    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
         '        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;\n'
         '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
@@ -1819,7 +1929,6 @@ nld_patches = [
         '        return !m.interlaced && m.hdisplay>=640 && m.hdisplay<=opd2515_dpout_max_width() && m.vdisplay>=480 &&\n'
         '               uint64_t(m.hdisplay)*m.vdisplay*4<=(32ull<<20) && m.vrefreshMhz>=23000 && m.vrefreshMhz<=241000 && m.pclkKhz;\n'
         '    }\n'
-        '    static bool dpoEdidOk(const uint8_t *b){unsigned s=0;for(unsigned i=0;i<128;++i)s+=b[i];return (s&0xff)==0;}\n'
         '    __attribute__((noinline)) bool startDpOut() {\n'
         '        const uint32_t width=1280,height=720;\n'
         '        const uint64_t bytes=uint64_t(width)*4*height;\n'
@@ -1831,6 +1940,7 @@ nld_patches = [
         '        installBootDimensions(width,height);\n'
         '        uint32_t w=0,h=0;getDisplayDimensions(&w,&h);\n'
         '        if(w!=width || h!=height){OSSafeReleaseNULL(map);return false;}\n'
+        '        if(!dpoEdidLock){dpoEdidLock=IOLockAlloc();if(!dpoEdidLock){OSSafeReleaseNULL(map);return false;}}\n'
         '        OSSafeReleaseNULL(bootMapping);bootMapping=map;primary=false;dpout=true;dpoutPlugged=false;\n'
         '        if(!installDefaultSurface(width,height))return false;\n'
         '        (void)publishDisplayAttributes(width,height);\n'
@@ -1841,21 +1951,34 @@ nld_patches = [
         '        (void)opd2515_dpout_register(this,&dpoPrepCb,&dpoPlugCb);\n'
         '        return true;\n'
         '    }\n'
-        '    __attribute__((noinline)) void publishDpOutContainer(const Opd2515DpLink *l) {\n'
+        '    __attribute__((noinline)) void publishDpOutUuid() {\n'
         '        uint8_t u[16];containerID(u,"dpout-display-container");\n'
         '        char text[37];\n'
         '        snprintf(text,sizeof(text),"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",\n'
         '                 u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);\n'
         '        setProperty("IOMFBUUID",text);\n'
-        '        if(l && l->edidLen>=128 && dpoEdidOk(l->edid)) {\n'
-        '            const uint32_t len=(l->edidLen>=256 && l->edid[126] && dpoEdidOk(l->edid+128))?256u:128u;\n'
-        '            OSData *data=OSData::withBytes(l->edid,len);\n'
-        '            if(data){setProperty("NativeDisplayEDID",data);data->release();}\n'
+        '    }\n'
+        '    __attribute__((noinline)) void syncDpOutDisplay(const Opd2515DpLink *l) {\n'
+        '        if(!dpoEdidLock)return;\n'
+        '        const opd2515_dp::DpOutIoDisplayProps ep=l?opd2515_dp::computeDpOutIoDisplayProps(l->edid,l->edidLen,dpoEdid):opd2515_dp::DpOutIoDisplayProps{false,0u,0x55d8u,0xd6u};\n'
+        '        OSData *data=ep.hasValidEdid?OSData::withBytes(dpoEdid,ep.edidLen):nullptr;\n'
+        '        const bool valid=(data!=nullptr);\n'
+        '        bool pubUuid=false;\n'
+        '        IOLockLock(dpoEdidLock);\n'
+        '        if(valid)setProperty("NativeDisplayEDID",data);else removeProperty("NativeDisplayEDID");\n'
+        '        const auto act=opd2515_dp::planDpOutDisplaySync(&dpoDispSync,valid,ep.vendorId,ep.productId,&pubUuid);\n'
+        '        if(act==opd2515_dp::kDpOutDispRefreshChild && dpoDisplay) {\n'
+        '            applyIoDisplayProps(dpoDisplay,data,ep.vendorId,ep.productId);\n'
         '        }\n'
-        '        retain();\n'
-        '        thread_t thread=nullptr;\n'
-        '        if(kernel_thread_start(attachDisplayObject,this,&thread)==KERN_SUCCESS)thread_deallocate(thread);\n'
-        '        else release();\n'
+        '        IOLockUnlock(dpoEdidLock);\n'
+        '        if(pubUuid)publishDpOutUuid();\n'
+        '        if(act==opd2515_dp::kDpOutDispSpawnAttach) {\n'
+        '            retain();\n'
+        '            thread_t thread=nullptr;\n'
+        '            if(kernel_thread_start(attachDisplayObject,this,&thread)==KERN_SUCCESS)thread_deallocate(thread);\n'
+        '            else {IOLockLock(dpoEdidLock);(void)opd2515_dp::finishDpOutDisplayAttach(&dpoDispSync,false,nullptr,nullptr,nullptr);IOLockUnlock(dpoEdidLock);release();}\n'
+        '        }\n'
+        '        OSSafeReleaseNULL(data);\n'
         '    }\n'
         '    static int dpoPrepCb(void *ctx,const Opd2515DpLink *l,uint64_t *pages,uint32_t max,uint32_t *count) {\n'
         '        return static_cast<NativeLegacyDisplay *>(ctx)->dpoPrep(l,pages,max,count);\n'
@@ -1915,20 +2038,11 @@ nld_patches = [
         '            if(loop)loop->runAction(action,this,&swap);else action(this,&swap,nullptr,nullptr,nullptr);\n'
         '            OSSafeReleaseNULL(swap.map);\n'
         '        }\n'
-        '        if(l->edidLen>=128 && dpoEdidOk(l->edid)) {\n'
-        '            const uint16_t id=uint16_t(l->edid[8]<<8|l->edid[9]);\n'
-        '            dpoMfr[0]=char(\'@\'+((id>>10)&31));dpoMfr[1]=char(\'@\'+((id>>5)&31));dpoMfr[2]=char(\'@\'+(id&31));dpoMfr[3]=0;\n'
-        '            dpoProduct=uint32_t(l->edid[10]|l->edid[11]<<8);\n'
-        '            dpoName[0]=0;\n'
-        '            for(unsigned k=0;k<4;++k) {\n'
-        '                const uint8_t *x=l->edid+54+18*k;\n'
-        '                if(x[0] || x[1] || x[3]!=0xfc)continue;\n'
-        '                unsigned n=0;\n'
-        '                for(;n<13 && x[5+n]!=\'\\n\' && x[5+n]>=0x20 && x[5+n]<0x7f;++n)dpoName[n]=char(x[5+n]);\n'
-        '                while(n && dpoName[n-1]==\' \')--n;\n'
-        '                dpoName[n]=0;\n'
-        '            }\n'
-        '        }\n'
+        '        const opd2515_dp::EdidProductIdentity pid=opd2515_dp::decodeEdidProductIdentity(l->edid,l->edidLen);\n'
+        '        memcpy(dpoMfr,pid.mfg,sizeof(dpoMfr));\n'
+        '        dpoVendor=pid.vendorId;dpoProduct=pid.productId;dpoSerial=pid.serialNumber;\n'
+        '        dpoWeek=pid.week;dpoYear=pid.year;\n'
+        '        memcpy(dpoName,pid.name,sizeof(dpoName));\n'
         '        const unsigned mhz=(m.vrefreshMhz+500u)/1000u;\n'
         '        if(mhz>=24u && mhz<=240u) {\n'
         '            IOWorkLoop *rloop=getWorkLoop();\n'
@@ -1947,7 +2061,7 @@ nld_patches = [
         '        }\n'
         '        dpoL=l;\n'
         '        (void)publishDisplayAttributes(width,height);\n'
-        '        if(!dpoContainer){publishDpOutContainer(l);dpoContainer=true;}\n'
+        '        syncDpOutDisplay(l);\n'
         '        dpoL=nullptr;\n'
         '        for(IOByteCount offset=0;offset<bytes;) {\n'
         '            IOByteCount length=0;\n'
@@ -2155,17 +2269,68 @@ require(state_cases.count(state_check) == 1 and keyevents_text.count(state_check
         'AppleKeyStoreState query changed: recheck the OPD2515 system keychain backport')
 state_labels = '        case kSelDeviceState:\n        case kSelExtendedDeviceState: {'
 require(keyevents_text.count(state_labels) == 1 and keyevents_text.count('case kSelDeviceState:') == 1
-        and keyevents_text.count('case kSelExtendedDeviceState:') == 1 and 'case 31:' not in keyevents_text,
-        'AppleKeyStoreState dispatch changed: recheck the OPD2515 selector 31 backport')
-config_case = """        case 31: // aks_get_configuration
-            rc = opd2515_aks::getConfiguration(*args, {
-                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError});
+        and keyevents_text.count('case kSelExtendedDeviceState:') == 1
+        and 'case 30:' not in keyevents_text and 'case 31:' not in keyevents_text,
+        'AppleKeyStoreState dispatch changed: recheck the OPD2515 selector 30/31 backport')
+config_helpers = """#include <IOKit/IOLib.h>
+#include <IOKit/IOUserClient.h>
+#include <kern/task.h>
+#include <sys/proc.h>
+#include <sys/systm.h>
+#include "Opd2515KeyStoreState.h"
+#include "Opd2515KeyStoreConfig.h"
+namespace {
+opd2515_aks::ConfigState gOpd2515KeyStoreConfig;
+// The task that makes the call, not the one that opened the connection: a send right can be handed on.
+struct Opd2515KeyStoreCaller {
+    task_t task;
+    bool isAdministrator() const {
+        return IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+    }
+    bool isTrue(const char *name) const {
+        OSObject *right = IOUserClient::copyClientEntitlement(task, name);
+        const bool yes = right == kOSBooleanTrue;
+        OSSafeReleaseNULL(right);
+        return yes;
+    }
+};
+void opd2515KeyStoreConfigRefused() {
+    static uint32_t refused = 0u;
+    const uint32_t n = __atomic_add_fetch(&refused, 1u, __ATOMIC_RELAXED);
+    if ((n & (n - 1u)) != 0u) return;
+    char name[32] = {};
+    proc_selfname(name, sizeof(name));
+    IOLog("AppleKeyStore: %s[%d] may not set the configuration: not root, no keystore/writeconfig right (#%u)\\n",
+          name, proc_selfpid(), n);
+}
+struct Opd2515KeyStoreUserReader {
+    uint8_t *alloc(uint32_t len) { return static_cast<uint8_t *>(IOMallocData(len)); }
+    void free(uint8_t *buf, uint32_t len) { IOFreeData(buf, len); }
+    int32_t copyIn(uint64_t userAddr, uint8_t *dst, uint32_t len) {
+        return copyin(static_cast<user_addr_t>(userAddr), dst, len);
+    }
+};
+} // namespace
+"""
+config_case = """        case 30: { // aks_set_configuration
+            const Opd2515KeyStoreCaller caller{current_task()};
+            Opd2515KeyStoreUserReader reader;
+            rc = opd2515_aks::setConfiguration(*args, gOpd2515KeyStoreConfig, {
+                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError, kIOReturnNoMemory,
+                kIOReturnNotPrivileged}, caller, reader);
+            if (rc == kIOReturnNotPrivileged) opd2515KeyStoreConfigRefused();
+            break;
+        }
+        case 31: // aks_get_configuration
+            rc = opd2515_aks::getConfiguration(*args, gOpd2515KeyStoreConfig, {
+                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError, kIOReturnNoMemory,
+                kIOReturnNotPrivileged});
             break;
 """
 keyevents_src = BOARD_OUT / 'NativeKeyStoreEvents.cpp'
 keyevents_text = keyevents_text.replace(state_check, 'opd2515_aks::isPerUserStateHandle(args->scalarInput[0])')
 keyevents_text = keyevents_text.replace(state_labels, config_case + state_labels)
-write_if_changed(keyevents_src, '#include "Opd2515KeyStoreState.h"\n#include "Opd2515KeyStoreConfig.h"\n' + keyevents_text)
+write_if_changed(keyevents_src, config_helpers + keyevents_text)
 compile_cpp(keyevents_src, BOARD_OUT / 'NativeKeyStoreEvents.o', ('-I', str(KITS)))
 keyevents_late = BOARD_OUT / 'NativeKeyStoreEvents.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -2278,8 +2443,17 @@ ionet = next((p for p in ionet_candidates if (p / 'IONetworkController.h').is_fi
 if ionet is None:
     ionet = ROOT / '.cache/IONetworkingFamily-188'
     ionet.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['git', 'clone', '-q', '--depth', '1', '--branch', 'IONetworkingFamily-188',
-                    'https://github.com/apple-oss-distributions/IONetworkingFamily.git', str(ionet)], check=True)
+    for _attempt in range(1, 4):
+        if ionet.exists():
+            shutil.rmtree(ionet, ignore_errors=True)
+        try:
+            subprocess.run(['git', 'clone', '-q', '--depth', '1', '--branch', 'IONetworkingFamily-188',
+                            'https://github.com/apple-oss-distributions/IONetworkingFamily.git', str(ionet)], check=True)
+            break
+        except subprocess.CalledProcessError:
+            if _attempt >= 3:
+                raise
+            time.sleep(2 * _attempt)
 ionet_include = ETH_OUT / 'include/IOKit'
 ionet_include.mkdir(parents=True, exist_ok=True)
 if not (ionet_include / 'network').exists():
@@ -2287,6 +2461,7 @@ if not (ionet_include / 'network').exists():
 
 eth_src = KITS / 'Opd2515Ethernet.cpp'
 usbnet_src = KITS / 'Opd2515UsbNet.cpp'
+apnet_src = KITS / 'Opd2515WifiApNet.cpp'
 eth_flags = (
     '-I', str(ETH_OUT / 'include'),
     '-I', str(KITS),
@@ -2297,18 +2472,21 @@ eth_flags = (
 run_parallel([
     (compile_cpp, eth_src, ETH_OUT / 'Opd2515Ethernet.o', eth_flags, True),
     (compile_cpp, usbnet_src, ETH_OUT / 'Opd2515UsbNet.o', eth_flags + ('-mgeneral-regs-only',), True),
+    (compile_cpp, apnet_src, ETH_OUT / 'Opd2515WifiApNet.o', eth_flags + ('-mgeneral-regs-only',), True),
 ])
 eth_raw = (ETH_OUT / 'Opd2515Ethernet.o').read_bytes()
 eth_found = object_symbols(eth_raw)
 usbnet_raw = (ETH_OUT / 'Opd2515UsbNet.o').read_bytes()
 usbnet_found = object_symbols(usbnet_raw)
+apnet_raw = (ETH_OUT / 'Opd2515WifiApNet.o').read_bytes()
+apnet_found = object_symbols(apnet_raw)
 eth_pure = int(eth_abi['pure_target'], 16)
 eth_bindings = {n: int(v, 16) + slide for n, v in eth_abi['bindings'].items()}
 eth_family = tuple(f'{len(c)}{c}' for c in (
     'IONetworkController', 'IOEthernetController', 'IONetworkMedium',
     'IONetworkInterface', 'IOEthernetInterface', 'IOOutputQueue'))
 eth_used = ({n for n, _, k in eth_found if k == 1 and any(c in n for c in eth_family)} |
-            {n for n, _, k in usbnet_found if k == 1 and any(c in n for c in eth_family)})
+            {n for n, _, k in usbnet_found + apnet_found if k == 1 and any(c in n for c in eth_family)})
 
 def eth_family_vtable(raw_obj, found_syms, cls, base, vt_slots):
     vt = f'__ZTV{len(cls)}{cls}'
@@ -2341,6 +2519,7 @@ eth_if_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['interface_slots']]
 eth_vt = eth_family_vtable(eth_raw, eth_found, 'Opd2515Ethernet', 'IOEthernetController', eth_slots)
 eth_if_vt = eth_family_vtable(eth_raw, eth_found, 'Opd2515WifiInterface', 'IOEthernetInterface', eth_if_slots)
 usbnet_vt = eth_family_vtable(usbnet_raw, usbnet_found, 'Opd2515UsbNet', 'IOEthernetController', eth_slots)
+apnet_vt = eth_family_vtable(apnet_raw, apnet_found, 'Opd2515WifiApNet', 'IOEthernetController', eth_slots)
 require(not (eth_used - set(eth_bindings)), f'Ethernet imports bound: {sorted(eth_used - set(eth_bindings))}')
 eth_text, eth_addresses = '.text\n.p2align 2\n', ''
 for name in sorted(eth_used):
@@ -2356,13 +2535,16 @@ for stem in ('eth-bindings', 'eth-addresses'):
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ETH_OUT / f'{stem}.S', '-o', ETH_OUT / f'{stem}.o'])
 eth_late = ETH_OUT / 'Opd2515Ethernet.late.o'
 usbnet_late = ETH_OUT / 'Opd2515UsbNet.late.o'
+apnet_late = ETH_OUT / 'Opd2515WifiApNet.late.o'
 run_parallel([
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515Ethernet.cpp', ETH_OUT / 'Opd2515Ethernet.o', eth_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515UsbNet.cpp', ETH_OUT / 'Opd2515UsbNet.o', usbnet_late]),
+    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+           '--globalize-symbol=__GLOBAL__sub_I_Opd2515WifiApNet.cpp', ETH_OUT / 'Opd2515WifiApNet.o', apnet_late]),
 ])
-print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} + {usbnet_vt} ({len(eth_slots)}) + {eth_if_vt} ({len(eth_if_slots)}) diversities matched')
+print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} + {usbnet_vt} + {apnet_vt} ({len(eth_slots)}) + {eth_if_vt} ({len(eth_if_slots)}) diversities matched')
 
 # 4c. Stage 4.1..4.4 Adreno 829 (gen80900) GPU/GMU Bring-up & AGXAccelerator + SHA-Pinned Firmware Object
 gpu_probe_src = KITS / 'Opd2515GpuProbe.cpp'
@@ -2387,6 +2569,7 @@ armcpu_cpp = ROOT / 'drivers/ArmCpu/ArmCpu.cpp'
 sleep_flags = ('-DOPD_ARMCPU_SLEEP_POLL=1',) if armcpu_cpp.is_file() and 'armcpu_sleep_register_poll' in armcpu_cpp.read_text() else ()
 pcie_idle_src = KITS / 'Opd2515PcieIdle.cpp'
 disp_cold_src = KITS / 'Opd2515DispCold.cpp'
+aod_src = KITS / 'Opd2515Aod.cpp'
 ufs_park_src = KITS / 'Opd2515UfsPark.cpp'
 pmic_irq_src = KITS / 'Opd2515PmicIrq.cpp'
 flash_src = KITS / 'Opd2515Flash.cpp'
@@ -2425,6 +2608,7 @@ board_tasks = [
     (compile_cpp, sleep_src, BOARD_OUT / 'Opd2515Sleep.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only') + sleep_flags, True),
     (compile_cpp, pcie_idle_src, BOARD_OUT / 'Opd2515PcieIdle.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, disp_cold_src, BOARD_OUT / 'Opd2515DispCold.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, aod_src, BOARD_OUT / 'Opd2515Aod.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, ufs_park_src, BOARD_OUT / 'Opd2515UfsPark.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, pmic_irq_src, BOARD_OUT / 'Opd2515PmicIrq.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, flash_src, BOARD_OUT / 'Opd2515Flash.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -2800,6 +2984,50 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_Opd2515TouchHid.cpp', HID_OUT / 'Opd2515TouchHid.o', touch_hid_late])
 print(f'TouchHID: {len(hid_used)} original IOHIDDevice bindings, {hid_vt} matches {len(hid_slots)} diversities')
 
+# 4d2. The sensors for programs, a subclass of IOHIDEventService (Opd2515SensorHid, verified against hid-event-service-26C5035r.json). Its header is our own,
+# so the names are compared too: an override of Apple's that the header forgets would be IOService's in our table, with the right diversity.
+sensor_abi = json.loads(SENSOR_ABI_PATH.read_text())
+require(sensor_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'HID sensor ABI matches kernelcache')
+sensor_slots = [(int(t, 16), int(d, 16)) for t, d in sensor_abi['slots']]
+sensor_names = {int(i): n for i, n in sensor_abi['names']}
+sensor_bindings = {n: int(v, 16) for n, v in sensor_abi['bindings'].items()}
+sensor_src = KITS / 'Opd2515SensorHid.cpp'
+sensor_obj = HID_OUT / 'Opd2515SensorHid.o'
+compile_cpp(sensor_src, sensor_obj, ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), werror=True)
+sensor_raw = sensor_obj.read_bytes()
+sensor_found = object_symbols(sensor_raw)
+sensor_entries = object_vtable(sensor_raw, sensor_found, '__ZTV16Opd2515SensorHid', len(sensor_slots) + 1)
+require(all(sensor_entries[:-1]) and sensor_entries[-1] is None, f'Opd2515SensorHid: exactly the {len(sensor_slots)} IOHIDEventService entries')
+for i, (name, word) in enumerate(sensor_entries[:-1]):
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == sensor_slots[i][1],
+            f'Opd2515SensorHid slot {i} ({name}) signed with original diversity {sensor_slots[i][1]:#x}')
+    original = sensor_names.get(i)
+    if name.startswith(('__ZN16Opd2515SensorHid', '__ZNK16Opd2515SensorHid')):
+        if original:                             # overridden by us; what we call of Apple's version is bound through its name
+            sensor_bindings[original] = sensor_slots[i][0]
+        continue
+    require(name == original if original else i < BASE and '17IOHIDEventService' not in name,
+            f'Opd2515SensorHid slot {i} is {name}, macOS has {original or "the kernel method"}')
+    if original:
+        sensor_bindings[name] = sensor_slots[i][0]
+sensor_used = {n for n, _, k in sensor_found if k == 1 and ('17IOHIDEventService' in n or n.startswith('__ZN10IOHIDEvent'))}
+require(not (sensor_used - set(sensor_bindings)), f'HID sensor imports bound: {sorted(sensor_used - set(sensor_bindings))}')
+sensor_text, sensor_addresses = '.text\n.p2align 2\n', ''
+for name in sorted(sensor_used):
+    va = sensor_bindings[name] + slide
+    if name.endswith('10gMetaClassE') or name.startswith('__ZTV'):
+        sensor_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        sensor_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        sensor_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+for stem, source in (('sensor-bindings', sensor_text), ('sensor-addresses', sensor_addresses)):
+    write_if_changed(HID_OUT / f'{stem}.S', source)
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', HID_OUT / f'{stem}.S', '-o', HID_OUT / f'{stem}.o'])
+sensor_late = HID_OUT / 'Opd2515SensorHid.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_Opd2515SensorHid.cpp', sensor_obj, sensor_late])
+print(f'HID sensors: {len(sensor_used)} original IOHIDEventService bindings, {len(sensor_slots)} slots match by diversity, {len(sensor_names)} by name')
+
 # 4e. Phase A1.2 macOS 27.3 AppleUSBXHCI Host (Opd2515XhciHost, verified against usb-xhci-26C5035r.json)
 XHCI_OUT = ROOT / 'build/opd2515-xhci'
 XHCI_OUT.mkdir(parents=True, exist_ok=True)
@@ -2897,10 +3125,11 @@ if gpu_fw_pins.is_file():
             gpu_fw_pinned[fname] = {'bytes': len(blob), 'sha256': got_sha}
             total_fw_bytes += len(blob)
             fw_c_lines.append(f'/* {fname}: {len(blob)} bytes */')
-            # The 12,088-byte ZAP image has no pointer fixups. It fits the remaining
-            # read-only __TEXT space, freeing a DATA_CONST page for GPU/NPU code.
-            segment = '__TEXT' if fname == 'gen80900_zap.mbn' else '__DATA_CONST'
-            fw_c_lines.append(f'__attribute__((section("{segment},__const"), used, visibility("hidden")))')
+            # ColorOS 17 gen80900_gmu.bin + gen80900_sqe.fw are +5,041 B larger than ColorOS 16,
+            # pushing native __DATA_CONST past 0x1c8000 during XnuPrelink; place the read-only
+            # 12 KiB ZAP shader blob in __TEXT,__const to preserve __DATA_CONST headroom.
+            fw_sec = '__TEXT,__const' if fname == 'gen80900_zap.mbn' else '__DATA_CONST,__const'
+            fw_c_lines.append(f'__attribute__((section("{fw_sec}"), used, visibility("hidden")))')
             fw_c_lines.append(f'const uint8_t {sym}_image[] = {{')
             for off in range(0, len(blob), 16):
                 fw_c_lines.append('    ' + ', '.join(f'0x{b:02x}' for b in blob[off:off + 16]) + ',')
@@ -3219,6 +3448,7 @@ objects = [
     AES_OUT / 'SoftwareAesProbe.o',
     eth_late,
     usbnet_late,
+    apnet_late,
     ETH_OUT / 'eth-bindings.o',
     ETH_OUT / 'eth-addresses.o',
     BOARD_OUT / 'Opd2515GpuProbe.o',
@@ -3238,6 +3468,7 @@ objects = [
     BOARD_OUT / 'Opd2515Sleep.o',
     BOARD_OUT / 'Opd2515PcieIdle.o',
     BOARD_OUT / 'Opd2515DispCold.o',
+    BOARD_OUT / 'Opd2515Aod.o',
     BOARD_OUT / 'Opd2515UfsPark.o',
     BOARD_OUT / 'Opd2515PmicIrq.o',
     BOARD_OUT / 'Opd2515Flash.o',
@@ -3273,6 +3504,9 @@ objects = [
     touch_hid_late,
     HID_OUT / 'hid-bindings.o',
     HID_OUT / 'hid-addresses.o',
+    sensor_late,
+    HID_OUT / 'sensor-bindings.o',
+    HID_OUT / 'sensor-addresses.o',
     xhci_late,
     XHCI_OUT / 'xhci-bindings.o',
     XHCI_OUT / 'xhci-addresses.o',
@@ -3346,6 +3580,7 @@ sources = [
     aes_probe,
     eth_src,
     usbnet_src,
+    apnet_src,
     gpu_probe_src,
     agx_accel_src,
     crash_dump_src,
@@ -3358,6 +3593,9 @@ sources = [
     KITS / 'Opd2515IdleDisplayProto.h',
     KITS / 'Opd2515DispIdle.h',
     KITS / 'Opd2515Dp.h',
+    KITS / 'Opd2515DpProto.h',
+    KITS / 'Opd2515DpWide.h',
+    dp_src,
     KITS / 'Opd2515Sensors.h',
     KITS / 'Opd2515Colour.h',
     *qcom_srcs,
@@ -3375,6 +3613,8 @@ sources = [
     KITS / 'Opd2515WifiDiagProto.h',
     KITS / 'Opd2515WifiScan.h',
     KITS / 'Opd2515Wpa2.h',
+    KITS / 'Opd2515WifiAp.h',
+    KITS / 'Opd2515HotspotProto.h',
     KITS / 'Opd2515AwdlProto.h',
     KITS / 'Opd2515WifiAwdlBridge.h',
     KITS / 'Opd2515WifiAwdlCore.h',
@@ -3389,6 +3629,7 @@ sources = [
     KITS / 'Opd2515Flash.h',
     KITS / 'Opd2515FlashProto.h',
     KITS / 'Opd2515Camera.h',
+    KITS / 'Opd2515CameraAf.h',
     KITS / 'Opd2515CameraProto.h',
     KITS / 'Opd2515CameraSensorTables.h',
     KITS / 'Opd2515CameraUse.h',
@@ -3402,6 +3643,8 @@ sources = [
     KITS / 'Opd2515PowerProto.h',
     audio_dev_src,
     KITS / 'Opd2515AudioVolume.h',
+    KITS / 'Opd2515MicGain.h',
+    KITS / 'Opd2515MicSource.h',
     KITS / 'Opd2515Rproc.h',
     KITS / 'Opd2515CdspProto.h', KITS / 'Opd2515CdspStart.h', KITS / 'Opd2515NpuReserve.h',
     KITS / 'Opd2515CdspRpc.h', KITS / 'Opd2515Cdsp.inc', KITS / 'Opd2515NpuPower.h',
@@ -3416,6 +3659,10 @@ sources = [
     touch_probe_src,
     touch_hid_src,
     HID_ABI_PATH,
+    sensor_src,
+    KITS / 'Opd2515HidEventService.h',
+    KITS / 'Opd2515SensorList.h',
+    SENSOR_ABI_PATH,
     gpu_regs_hdr,
     *([gpu_fw_pins] if gpu_fw_pins.is_file() else []),
     *([wifi_bdf_pins] if wifi_bdf_pins.is_file() else []),
@@ -3424,6 +3671,7 @@ sources = [
     root_policies_src,
     root_windows_src,
     KITS / 'VrootTableCache.h',
+    KITS / 'Opd2515RootVolname.h',
     ABI_PATH,
     AES_ABI_PATH,
     ETH_ABI_PATH,

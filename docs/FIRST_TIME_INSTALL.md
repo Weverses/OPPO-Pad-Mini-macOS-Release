@@ -4,7 +4,7 @@
 > 为严格遵守开源许可证与版权合规规范，本仓库与 GitHub Releases **不分发**预编译 `boot.img` / `kernel.macho` / `.trustcache` / `Data` 种子，也不分发任何高通/OPPO 私有固件或 Apple OS 二进制。  
 > 全新装机的所有核心文件均由你在 **Apple Silicon Mac** 上通过本仓库自动化脚本**本地生成并逐项校验 SHA-256**：
 > - **系统根盘（`16.395 GiB SHNGROOT v2`）+ Data 种子 + 官方 `TrustCache`**：直接从 **Apple 官方 CDN**（`UniversalMac_27.3_26C5035r_Restore.ipsw`）按需拉取并校验；
-> - **硬件固件（7 个文件）**：从**你自己的已 Root OPPO Pad Mini** 只读提取；
+> - **硬件固件与音频 DSP 资源（7 个必选固件 + 推荐一并提取的 Smart PA / OplusAudioX 音频库与预设）**：在原厂已 Root Android 阶段通过 `scripts/extract_vendor_fw.sh` 一次性只读提取；
 > - **内核、GPU 插件与随行套件**：从本仓库纯开源代码本地构建（或使用仓库附带的纯开源 EFI 与随行套件）。
 
 > [!CAUTION]
@@ -29,8 +29,8 @@
       → 写入 /dev/block/by-name/unixnu 前端并回读校验
       （同时自动把解密后的 OS DMG 缓存至 .shngroot-cache/26C5035r/，供第 5 步直接复用，不重复下载！）
       ↓
-[4] 运行 scripts/extract_vendor_fw.sh --for-build 从本机原厂 Android 只读提取 7 个固件
-      （5 个构建期 GPU/Wi-Fi BDF + 2 个运行期视频硬解/IMU 校准）
+[4] 运行 scripts/extract_vendor_fw.sh --for-build --smartpa --audiox 从本机原厂 Android 一次性只读提取固件
+      （5 个构建期 GPU/Wi-Fi BDF + 2 个运行期视频硬解/IMU 校准 + 推荐一并提取的 Smart PA 闭环功放与 OplusAudioX 音效库/预设，避免装完二次返安卓）
       ↓
 [5] 在 Apple Silicon Mac 上本地构建启动镜像 out/opd2515-stage6b.img
       （setup_build.sh → prepare_runtime_inputs.py 生成 Data 种子/GPU 插件/TrustCache → build_and_audit.sh）
@@ -38,7 +38,7 @@
 [6] 只读体检 check_prereqs.sh → 进 GBL Fastboot 执行【仅此一次】 boot_macos.sh --init-data
       初始化持久化 SHNGDATA APFS Data 卷并首次进入原生 macOS 27.3 桌面
       ↓
-[7] 拷贝运行期固件与开源随行套件（OPDTouchControl / OPDCamera / OPDUnlock / opd-colorspace）
+[7] 拷贝运行期固件（含 Smart PA / OplusAudioX 音频资源）与开源随行套件（OPDTouchControl / OPDCamera / OPDUnlock / opd-colorspace / 可选 OPDAudioX）
       → 继续按 docs/DUALBOOT_GUIDE.md 部署脱离电脑线双系统（此后可用平板本机双槽 OTA 升级！）
 ```
 
@@ -90,7 +90,7 @@ cd OPPO-Pad-Mini-macOS-Release
 ## 第 2 步：备份 GPT、无损缩小 `userdata` 并划出 `p16 unixnu`
 
 > [!WARNING]
-> **高危改盘步骤**：请先核对本机真实容量 `adb shell df -h /data` 与 `adb shell su -c "blockdev --getsize64 /dev/block/sda /dev/block/by-name/userdata"`，确保电量 `>= 50%`、数据线稳固、个人资料已备份！
+> **高危改盘步骤**：请先核对本机真实容量 `adb shell df -h /data` 与 `adb shell su -c "blockdev --getsize64 /dev/block/sda; blockdev --getsize64 /dev/block/by-name/userdata"`（注意：Android toybox `blockdev` 每次只接受 1 个参数），确保电量 `>= 50%`、数据线稳固、个人资料已备份！
 
 **512 GB 与 12+256 GB 推荐分区方案对照**（均已为后续脱线双系统预留 `512 MiB` `p17 unixnu_esp` 余量）：
 
@@ -109,7 +109,7 @@ cd OPPO-Pad-Mini-macOS-Release
 mkdir -p backup-gpt-orig
 adb shell su -c '
   dd if=/dev/block/sda of=/data/local/tmp/sda-gpt-primary.orig bs=4096 count=6
-  LAST_LBA=$(($(blockdev --getsize64 /dev/block/sda) / 4096))
+  LAST_LBA=$(blockdev --getsize64 /dev/block/sda | awk "{print int(\$1 / 4096)}")
   dd if=/dev/block/sda of=/data/local/tmp/sda-gpt-backup.orig bs=4096 skip=$((LAST_LBA - 5)) count=5
   blockdev --getsize64 /dev/block/sda
   blockdev --getsize64 /dev/block/by-name/userdata
@@ -168,7 +168,7 @@ PY
 
 #### 2.2.2 在原厂 Android（Root）下在线收缩 F2FS 并复核边界
 
-1. 静态编译 ARM64 Linux 版 `f2fs-shrink`（Android NDK 示例：`aarch64-linux-android34-clang -O2 -static -o f2fs-shrink f2fs-shrink.c`，或 Linux 下 `aarch64-linux-musl-gcc -O2 -static`），推入平板并探测当前状态：
+1. 静态编译 ARM64 Linux 版 `f2fs-shrink`（Android NDK 示例：`aarch64-linux-android34-clang -O2 -static -o f2fs-shrink f2fs-shrink.c`；Linux 下 `aarch64-linux-musl-gcc -O2 -static`；Apple Silicon Mac 免 NDK 也可直接用独立版 Zig：`zig cc -target aarch64-linux-musl -O2 -static -o f2fs-shrink f2fs-shrink.c`），推入平板并探测当前状态：
    ```bash
    adb push f2fs-shrink /data/local/tmp/f2fs-shrink
    adb shell su -c 'chmod 700 /data/local/tmp/f2fs-shrink && /data/local/tmp/f2fs-shrink probe /dev/block/by-name/userdata'
@@ -238,7 +238,8 @@ adb reboot
 ```bash
 adb shell su -c '
   ls -l /dev/block/by-name/unixnu
-  blockdev --getsize64 /dev/block/by-name/userdata /dev/block/by-name/unixnu
+  blockdev --getsize64 /dev/block/by-name/userdata
+  blockdev --getsize64 /dev/block/by-name/unixnu
   sgdisk --verify /dev/block/sda
   /data/local/tmp/f2fs-shrink probe /dev/block/by-name/userdata
 '
@@ -303,18 +304,37 @@ adb shell "su -c 'dd if=/dev/block/by-name/unixnu bs=1048576 count=$MIB 2>/dev/n
 
 ---
 
-## 第 4 步：从本机原厂 Android 只读提取 7 个专有固件
+## 第 4 步：从本机原厂 Android 一次性只读提取专有固件与音频 DSP 资源
 
-在原厂 Android（Root ADB）下执行一条只读命令：
+> [!TIP]
+> **强烈建议趁现在还在原厂 Android 一次性提取完整音频资源（`--smartpa --audiox`）**：  
+> 除构建与开机必需的 7 个基础固件外，若后续想启用 **TFA9866 + ADSP SpeakerBoost 7.0 闭环 Smart PA** 或 **OplusAudioX 用户态原厂扬声器音效服务**（控制中心「音效设置」所依赖的 `liboplus_audiox.so`、各场景参数与空间声场模型），也都需要从本机原厂 `/odm/` 与 `/mnt/vendor/persist/` 提取。现在用一条命令全部拉齐，**避免装好 macOS 后发现音频服务缺库/缺固件而二次切回原厂 Android**！
+
+在原厂 Android（Root ADB）下执行一条 100% 只读命令：
 
 ```bash
-bash scripts/extract_vendor_fw.sh --for-build
+# 推荐：一次性提取全部构建期固件 + 运行期硬解/旋屏 + Smart PA 闭环功放 + OplusAudioX 音效库与预设
+bash scripts/extract_vendor_fw.sh --for-build --smartpa --audiox
+
+# （如暂不需要 Smart PA 与 OplusAudioX，也可仅提取 7 个基础固件：）
+# bash scripts/extract_vendor_fw.sh --for-build
 ```
 
 输出位置（均已 `.gitignore`，绝不上传 Git）：
-- `inputs/gpu-firmware/{gen80900_gmu.bin,gen80900_sqe.fw,gen80900_zap.mbn}`（构建期）
-- `inputs/wifi-bdf/{bdwlan.elf,regdb.bin}`（构建期）
-- `vendor-fw-out/{vpu40_1v.mbn,sensors_registry.bin}`（运行期：Iris 4 视频硬解 + ADSP 本机 IMU 自动旋屏）
+- **构建期必选（5 个，自动对照 `board/opd2515/configs/*.pins` 校验）**：
+  - `inputs/gpu-firmware/{gen80900_gmu.bin,gen80900_sqe.fw,gen80900_zap.mbn}`（Adreno GPU 固件）
+  - `inputs/wifi-bdf/{bdwlan.elf,regdb.bin}`（WCN7750 Wi-Fi BDF 与规管表）
+- **运行期必选（2 个）**：
+  - `vendor-fw-out/{vpu40_1v.mbn,sensors_registry.bin}`（Iris 4 视频硬解 + ADSP 本机 IMU 校准自动旋屏）
+- **音频服务 · Smart PA 闭环功放运行期固件（`--smartpa`，写入 `vendor-fw-out/`）**：
+  - `vendor-fw-out/libtfadsp_sb7_0_rx.so`、`vendor-fw-out/libtfadsp_sb7_0_tx.so`（来自 `/odm/lib/rfsa/adsp/`，ADSP SpeakerBoost 7.0 RX/TX 模块）
+  - `vendor-fw-out/tfa98xx.cnt`（来自 `/odm/firmware/tfa98xx.cnt`，双 TFA9866 功放配置文件）
+  - `vendor-fw-out/acdb_cal.acdb`（来自 `/odm/etc/acdbdata/acdb_cal.acdb`，原厂 ACDB 声学校准库）
+  - `vendor-fw-out/tfa_cali.bin`（来自 `/mnt/vendor/persist/media/tfa_cali.bin`，本机出厂 R0 校准；若本机无此文件脚本会提示并跳过，驱动安全回退至 `6800 mOhm` 默认值）
+- **音频服务 · OplusAudioX 用户态音效库与预设（`--audiox`，写入 `vendor-fw-out/audiox/`）**：
+  - `vendor-fw-out/audiox/lib64/liboplus_audiox.so`（来自 `/odm/lib64/liboplus_audiox.so`，OplusAudioX 核心算法库；脚本也会一并提取 `/odm/lib64/libMNN.so`，但 macOS 版 `opd-audioxd` 已静态链接原生 macOS MNN 2.9.2，运行时自动忽略 Android 版 `libMNN.so`）
+  - `vendor-fw-out/audiox/etc/audio/audiox_param/*.bin`（来自 `/odm/etc/audio/audiox_param/`，含 `SPK_{COMMON,MOVIE,MUSIC,GAME1,GAME2,VOICE}_lvl{1..5}.bin` 全场景/全音量档位预设）
+  - `vendor-fw-out/audiox/etc/spatializer/SPAT_AUDIOX_ROOMMODEL_{MUSIC,MOVIE}_SPK.bin`（来自 `/odm/etc/spatializer/`，音乐/电影空间声场房间模型）
 
 ---
 
@@ -376,6 +396,13 @@ bash scripts/check_prereqs.sh --data-gib 128
    按提示输入 `INIT-DATA` 确认。脚本会先通过 `fastboot_guard.py` 拦截误进的 ABL Fastboot / `fastbootd`，再基于本地构建的 `out/opd2515-stage6b.img` 在临时目录生成带 `data-reset=1` 的一次性镜像并执行 `fastboot boot`（绝不修改原镜像）；发送完成后会自动复检设备是否真正离开 Fastboot——**若设备仍停留在 Fastboot，必须立即停止，严禁重复执行 `--init-data` 或反复强制重启！**
 3. 约 20–30 秒后，平板自动亮屏进入 **原生 macOS 27.3 桌面**（初始账户与密码均为 **`macos`**），同时 `p16 unixnu` 中段持久化 `SHNGDATA` APFS Data 卷已建盘落盘！
 
+> **首次亮屏若停在锁屏密码框且手边没有实体键盘（尚未安装 `OPDTouchControl` 虚拟键盘）**：
+> - 保持 USB-C 数据线连接，在 Mac 宿主机仓库根目录运行：
+>   ```bash
+>   python3 scripts/usb_console.py --kbd
+>   ```
+> - 先轻点平板屏幕确认密码框已获得焦点，宿主机保持**英文输入法**且不要切换终端窗口，直接键入 `macos` 并按回车即可解锁；输入完成后先按 **`Ctrl + ]`**，松开后再按 **`q`** 退出键盘转发（安装 `OPDTouchControl` 后即可在桌面与锁屏直接使用触摸虚拟键盘）。
+
 > **从第二次启动开始，绝对不要再加 `--init-data`！** 以后每次联机启动只需执行普通的 `bash scripts/boot_macos.sh`，你的所有 macOS 文件、App 和设置都会跨重启永久保留。
 
 ---
@@ -384,17 +411,32 @@ bash scripts/check_prereqs.sh --data-gib 128
 
 进入 macOS 27.3 桌面后，通过 USB-C 单线复合网卡 `en1`（IPv6 Link-Local）或连上 Wi-Fi 后的 SSH 登录平板（用户名 `macos`，密码 `macos`）：
 
-### 7.1 拷贝第 4 步提取的运行期固件（开启视频硬解 + 自动旋屏 + 供未来平板本机 OTA 使用）
+> **SSH 连接前置条件提醒**：
+> - 宿主机看到 USB-C 虚拟网卡（`en1`）与平板开启 SSH 服务是**两个独立条件**。若 `ssh` 返回 `Connection refused`，请先在平板上打开 **「系统设置 → 通用 → 共享」**，临时启用 **「远程登录」**（建议限制为仅允许 `macos` 用户），完成固件与随行套件部署后如无远程需求可关闭。
+> - 首次运行 `opd-hw-check --doctor` 若提示 `rtcValid=0`（系统时钟尚未校时），连上 Wi-Fi 联网自动校时并在 **「系统设置 → 通用 → 日期与时间」** 核对时区即可。
+
+### 7.1 拷贝第 4 步提取的运行期固件与音频资源（硬解 + 自动旋屏 + Smart PA / OplusAudioX + 本机 OTA）
 
 ```bash
 TABLET="macos@<TABLET_IP>"   # 或 USB-C en1 IPv6 地址（加 -6）
 
-# 1. 拷贝运行期固件（Iris 4 硬解 + ADSP 自动旋屏）
+# 1. 拷贝必选运行期固件（Iris 4 硬解 + ADSP 自动旋屏）
 ssh "$TABLET" "mkdir -p /Users/macos/Library/Firmware"
 scp vendor-fw-out/vpu40_1v.mbn vendor-fw-out/sensors_registry.bin \
     "$TABLET:/Users/macos/Library/Firmware/"
 
-# （可选，推荐）把构建期 5 个固件也顺手存到平板，后续启用免电脑双槽 OTA 时直接就绪
+# 2. （推荐）拷贝 Smart PA 闭环功放固件（若第 4 步加了 --smartpa）
+scp vendor-fw-out/libtfadsp_sb7_0_rx.so vendor-fw-out/libtfadsp_sb7_0_tx.so \
+    vendor-fw-out/tfa98xx.cnt vendor-fw-out/acdb_cal.acdb \
+    "$TABLET:/Users/macos/Library/Firmware/"
+[ -f vendor-fw-out/tfa_cali.bin ] && scp vendor-fw-out/tfa_cali.bin \
+    "$TABLET:/Users/macos/Library/Firmware/"
+
+# 3. （推荐）拷贝 OplusAudioX 音效库与全场景预设（若第 4 步加了 --audiox，保持 lib64/ 与 etc/ 目录结构）
+ssh "$TABLET" "mkdir -p /Users/macos/Library/Firmware/audiox"
+scp -r vendor-fw-out/audiox/* "$TABLET:/Users/macos/Library/Firmware/audiox/"
+
+# 4. （可选，推荐）把构建期 5 个固件也顺手存到平板，后续启用免电脑双槽 OTA 时直接就绪
 scp inputs/gpu-firmware/gen80900_* inputs/wifi-bdf/bdwlan.elf inputs/wifi-bdf/regdb.bin \
     "$TABLET:/Users/macos/Library/Firmware/"
 ```
@@ -436,7 +478,10 @@ scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
 # 回滚：sudo bash "/Library/Application Support/org.unixnu.OPDUnlock/restore_authdb.sh"
 ```
 
-> 可选套件：OPPO Pencil 3 用户可安装 `releases/companion/OPDPenBridge-kit.tar.zst`；需要 Rime 雾凇拼音输入法可在本地运行 `bash tools/tablet/OPDInputMethod/build_and_install.sh`。
+> 可选套件与进阶音频：
+> - **OplusAudioX 原厂扬声器音效（`OPDAudioX`）**：确认第 7.1 步已将 `audiox/` 拷入平板 `/Users/macos/Library/Firmware/audiox/` 后，按 **[`tools/tablet/OPDAudioX/README.md`](../tools/tablet/OPDAudioX/README.md)** 编译（`make -C tools/tablet/OPDAudioX all`）并在平板执行 `bash tools/tablet/OPDAudioX/install.sh`，即可启用 `opd-audioxd` 并在 `OPDTouchControl` → **「音效设置」** 实时切换 6 种原厂音效模式；
+> - **Smart PA 闭环功放**：确认第 7.1 步已将 `libtfadsp_sb7_0_{rx,tx}.so`、`tfa98xx.cnt`、`acdb_cal.acdb`（及可选 `tfa_cali.bin`）拷入 `/Users/macos/Library/Firmware/` 后，可在平板终端按需运行 `sudo sysctl -w kern.opd2515_smartpa=1` 热开启闭环模式，并用 `sysctl kern.opd2515_smartpa_status` 核验状态；
+> - **其他可选套件**：OPPO Pencil 3 用户可安装 `releases/companion/OPDPenBridge-kit.tar.zst`；需要 Rime 雾凇拼音输入法可在本地运行 `bash tools/tablet/OPDInputMethod/build_and_install.sh`。
 
 重启一次（使用普通 `bash scripts/boot_macos.sh`，**不带 `--init-data`**）后，在平板终端运行 `~/bin/opd-hw-check --doctor`，预期返回 `Result: HEALTHY`！
 
@@ -446,7 +491,7 @@ scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
 
 确认上述全部功能运行稳定后：
 1. 按 **[docs/DUALBOOT_GUIDE.md](DUALBOOT_GUIDE.md)**（约 5 分钟）从 `p16` 尾部收缩 `512 MiB` 建 `p17 unixnu_esp`，实现拔掉电脑线随时切换 Android ↔ macOS；
-2. 脱线双系统就绪后，可在平板终端执行一次 `sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware`，未来版本更新即可直接在平板 **「OPPO Pad 控制中心 → 系统更新」** 中完成**免电脑本机增量编译双槽 OTA**！
+2. 脱线双系统就绪后，在平板打开 **「OPPO Pad 控制中心 → 系统更新」** 依次点击 **「一键安装守护进程」** 与 **「一键初始化本机构建环境」**（免 Homebrew、免 Xcode、免手动拷固件，或终端执行 `sudo opd-updater init-builder`），未来版本更新即可直接在平板完成**免电脑本机增量编译双槽 OTA**！
 
 ---
 
@@ -463,7 +508,7 @@ scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
      python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img --delete-aea
      ```
      校验通过后直接用 `adb` 写入平板 `/dev/block/by-name/unixnu`（**16.4 GiB 大文件全程不走云端！**）。
-   - 第 4 步：执行 `bash scripts/extract_vendor_fw.sh --for-build`（Windows 可用 Git Bash / WSL），把本机提取的 5 个构建期固件打包（仅 ~150 KiB）：
+   - 第 4 步：执行 `bash scripts/extract_vendor_fw.sh --for-build --smartpa --audiox`（Windows 可用 Git Bash / WSL；一次性把构建期 + 运行期硬解/旋屏 + Smart PA / OplusAudioX 音效资源全部拉出，避免装完二次返安卓），然后**仅把 5 个构建期固件**打包上传给云端构建（仅 ~150 KiB；`vendor-fw-out/` 留在本地供第 7 步直接拷入平板即可）：
      ```bash
      tar -czf opd2515-my-fw.tar.gz inputs/gpu-firmware inputs/wifi-bdf
      ```
@@ -495,7 +540,7 @@ scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
      - 只把生成的 `out/opd2515-stage6b.img`（压缩后 ~100 MiB）传回本地 Windows/Linux 即可。
 3. **回到本地 Windows / Linux 完成第 6、7 步**：
    - 进 GBL Fastboot 执行首次 `bash scripts/boot_macos.sh --init-data`（Windows 可直接执行 `fastboot boot` 配合 `scripts/patch_bootimg_args.py` 生成的临时初始化镜像），进入 macOS 27.3 桌面。
-   - 按 **[docs/DUALBOOT_GUIDE.md](DUALBOOT_GUIDE.md)** 部署脱线双系统，并在平板终端运行一次 `sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware`——**此后所有升级都在平板本机完成，彻底无需 Mac！**
+   - 按 **[docs/DUALBOOT_GUIDE.md](DUALBOOT_GUIDE.md)** 部署脱线双系统，并在平板 **「OPPO Pad 控制中心 → 系统更新」** 一键安装守护进程并点击 **「一键初始化本机构建环境」**（或终端运行 `sudo opd-updater init-builder`，免 Homebrew / 免 Xcode / 免手动拷固件）——**此后所有升级都在平板本机完成，彻底无需 Mac！**
 
 ---
 

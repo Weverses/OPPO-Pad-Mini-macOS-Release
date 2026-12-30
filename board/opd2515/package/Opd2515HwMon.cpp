@@ -27,6 +27,7 @@ extern "C" {
 
 #include "Opd2515HwMon.h"
 #include "Opd2515IdleDisplay.h"
+#include "Opd2515AodFace.h"
 #include "Opd2515Flash.h"
 #include "Opd2515PowerProto.h"
 #include "Opd2515Rproc.h"
@@ -73,6 +74,9 @@ uint32_t opd2515_fb_perf_get_snapshot(uint16_t *outFpsX10, uint16_t *outDistinct
 uint32_t opd2515_fb_perf_get_mode(void);
 void     opd2515_fb_perf_set_mode(uint32_t mode);
 extern volatile uint32_t opd2515_touch_rotation;
+extern volatile uint32_t opd2515_touch_pointer_first;
+int      opd2515_camera_tap_focus(uint32_t packed);
+uint32_t opd2515_camera_get_af_roi(void);
 
 void     opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
 void     opd2515_battery_get_charge_limit(uint8_t *outOn, uint8_t *outPct, uint8_t *outPaused);
@@ -93,6 +97,9 @@ int      opd2515_sensors_set_hall_enable(int enable);
 uint32_t opd2515_wifi_get_cb_fsr(void);
 uint32_t opd2515_apps_smmu_read_cb_fsr(uint32_t bank);
 void     opd2515_wifi_get_err_stats(uint64_t *outTxDrop, uint64_t *outRxErr);
+uint32_t opd2515_dpu_get_promotion_mode(void);
+bool     opd2515_dpu_set_promotion_mode(uint32_t mode);
+void     opd2515_dpu_format_promotion_status(char *buf, uint32_t size);
 
 void     opd2515_bt_get_hwmon(uint8_t *outUp, uint8_t *outOpen, uint8_t *outFailed,
                               uint8_t *outIbsOn, uint32_t *outIbsSleepPct,
@@ -117,9 +124,11 @@ extern volatile uint32_t opd2515_ufs_iokit_read_errors;
 void     sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs);
 int      sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
 int      sm8845_ufs_esp_set_lease(uint32_t seconds);
+int      sm8845_ufs_efisp_format_status(char *buf, size_t cap);
 void     opd2515_esp_notify_rw_changed(void);
 const char *opd2515_root_policies_get_sha256(void);
 const char *opd2515_root_policies_get_content_sha256(void);
+void     opd2515_root_volname_format(char *buf, uint32_t cap);
 
 void     opd2515_rtc_get_hwmon(uint8_t *outValid, uint64_t *outWallSec,
                                uint32_t *outReadOk, uint32_t *outReadMiss);
@@ -152,6 +161,7 @@ static char                    gBootSourceCached[16] = {};
 
 static struct sysctl_oid_list  gOpd2515Children = SLIST_HEAD_INITIALIZER(gOpd2515Children);
 static struct sysctl_oid       gOidNode = {};
+static struct sysctl_oid       gOidSwitchStatus = {};
 static struct sysctl_oid       gOidTelemetry = {};
 static struct sysctl_oid       gOidSubsystems = {};
 static struct sysctl_oid       gOidAlsEnable = {};
@@ -171,6 +181,9 @@ static struct sysctl_oid       gOidSleepGuard = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidWifiFault = {};
+static struct sysctl_oid       gOidHotspot = {};
+static struct sysctl_oid       gOidDispPromotion = {};
+static struct sysctl_oid       gOidDispPromotionStatus = {};
 static struct sysctl_oid       gOidUsbOtg = {};
 static struct sysctl_oid       gOidUsbIdleTimeout = {};
 static struct sysctl_oid       gOidUsbVbusMa = {};
@@ -180,6 +193,7 @@ static struct sysctl_oid       gOidKlogHead = {};
 static struct sysctl_oid       gOidKlogSize = {};
 static struct sysctl_oid       gOidKlog = {};
 static struct sysctl_oid       gOidBuildInfo = {};
+static struct sysctl_oid       gOidRootVolnameStatus = {};
 static struct sysctl_oid       gOidEspRwLease = {};
 static struct sysctl_oid       gOidDiskAsync = {};
 static struct sysctl_oid       gOidDiskZero = {};
@@ -187,11 +201,14 @@ static struct sysctl_oid       gOidBootGuard = {};
 static struct sysctl_oid       gOidCmd = {};
 static struct sysctl_oid       gOidBootGuardConfirm = {};
 static struct sysctl_oid       gOidTorchLevel = {};
+static struct sysctl_oid       gOidCamAfRoi = {};
 static struct sysctl_oid       gOidTorchMa = {};
+static struct sysctl_oid       gOidTouchPointerFirst = {};
 static struct sysctl_oid       gOidTorchStatus = {};
 static struct sysctl_oid       gOidDpEnable = {};
 static struct sysctl_oid       gOidDpStatus = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
+static struct sysctl_oid       gOidAodFace = {};
 static IOLock                 *gIdleStatusLock = nullptr;
 
 static uint64_t hwmonNowMs() {
@@ -840,6 +857,10 @@ static int sysctlDiagString(struct sysctl_req *req, IOLock *lock, uint32_t cap, 
     return err;
 }
 
+static int sysctlRootVolnameStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 128u, opd2515_root_volname_format);
+}
+
 static int sysctlWifiDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_wifi_format_diag);
 }
@@ -852,6 +873,20 @@ static int sysctlWifiFault(struct sysctl_oid *, void *, int, struct sysctl_req *
     if (!err) err = SYSCTL_OUT(req, buf, strlen(buf) + 1u);
     IOFreeData(buf, cap);
     return err;
+}
+
+static int sysctlDispPromotion(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_dpu_get_promotion_mode());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 4) return EINVAL;
+        if (!opd2515_dpu_set_promotion_mode(static_cast<uint32_t>(val))) return EINVAL;
+    }
+    return err;
+}
+
+static int sysctlDispPromotionStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 256u, opd2515_dpu_format_promotion_status);
 }
 
 static int sysctlUsbOtg(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1042,6 +1077,24 @@ static int sysctlDiskZero(struct sysctl_oid *, void *, int, struct sysctl_req *r
     return 0;
 }
 
+// The hotspot (Opd2515HotspotProto.h): everybody reads its state, root switches it. Name and passphrase are never printed.
+static int sysctlHotspot(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    OpdHotspotState now;
+    opd2515_wifi_ap_state(&now);
+    now.radio = opd2515_wifi_net_radio_on() ? 1u : 0u;
+    opd2515_wifi_ap_net_name(now.ifname);
+    int err = SYSCTL_OUT(req, &now, sizeof(now));
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    OpdHotspotSet set = {};
+    if (req->newlen != sizeof(set)) return EINVAL;
+    err = SYSCTL_IN(req, &set, sizeof(set));
+    if (err == 0 && !opdHotspotSetOk(&set)) err = EINVAL;
+    if (err == 0 && set.on != 0u) err = opd2515_wifi_ap_start(set.name, set.nameLen, set.pass, set.passLen, set.mhz);
+    else if (err == 0) opd2515_wifi_ap_stop();
+    memset_s(&set, sizeof(set), 0, sizeof(set));
+    return err;
+}
+
 static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     uint32_t rem = 0u;
     int rw = 0;
@@ -1058,7 +1111,7 @@ static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req 
     return err;
 }
 
-// kern.opd2515.cmd: a console line without the USB cable, for root only and only the words of consoleWordAllowed(). The answer goes to the console
+// kern.opd2515.cmd: a console line without the USB cable, for root only and only what consoleWordAllowed() and screenLineAllowed() let pass. The answer goes to the console
 // log, kern.opd2515.klog. ENOENT: not one of these words; EINVAL: refused, or it failed.
 static int sysctlCmd(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     char line[96] = {};
@@ -1066,9 +1119,34 @@ static int sysctlCmd(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (req->newlen == 0u || req->newlen >= sizeof(line)) return EINVAL;
     const int err = SYSCTL_IN(req, line, req->newlen);
     if (err != 0) return err;
+    if (opd2515_power::screenLineAllowed(line)) return opd2515_dp_console(line) > 0 ? 0 : EINVAL;
     const char *arg = opd2515_power::consoleWordAllowed(line);
     const int done = arg ? opd2515_stage7_handle_s6_cmd(arg) : 0;
     return done > 0 ? 0 : done < 0 ? EINVAL : ENOENT;
+}
+
+extern "C" int opd2515_aod_sheet(void *data, uint32_t size);   // Opd2515Aod.cpp
+// The pieces of the always-on clock, drawn by root's opd-tuned (Opd2515AodFace.h). Copied first, then checked: nobody can change it in between.
+static int sysctlAodFace(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newptr == USER_ADDR_NULL || req->newlen < sizeof(opd2515_aod::Sheet) || req->newlen > opd2515_aod::kSheetMost) return EINVAL;
+    const uint32_t size = static_cast<uint32_t>(req->newlen);
+    void *data = IOMallocData(size);
+    if (!data) return ENOMEM;
+    int err = SYSCTL_IN(req, data, size);
+    if (err == 0) err = opd2515_aod_sheet(data, size);
+    if (err != 0) IOFreeData(data, size);
+    return err;
+}
+
+static void formatSwitchStatus(char *buf, size_t cap) {
+    if (!buf || cap == 0u) return;
+    if (sm8845_ufs_efisp_format_status(buf, cap) <= 0) {
+        buf[0] = '\0';
+    }
+}
+
+static int sysctlSwitchStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 256u, formatSwitchStatus);
 }
 
 static int sysctlBootGuard(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1089,6 +1167,26 @@ static int sysctlTorchLevel(struct sysctl_oid *, void *, int, struct sysctl_req 
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
         if (val < 0 || val > 4) return EINVAL;
         if (opd2515_flash_set_torch_level(static_cast<uint32_t>(val)) != 0) return EIO;
+    }
+    return err;
+}
+
+static int sysctlCamAfRoi(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_camera_get_af_roi());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 0x6464) return EINVAL;
+        if (opd2515_camera_tap_focus(static_cast<uint32_t>(val)) != 0) return EINVAL;
+    }
+    return err;
+}
+
+static int sysctlTouchPointerFirst(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(__atomic_load_n(&opd2515_touch_pointer_first, __ATOMIC_RELAXED));
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 1) return EINVAL;
+        __atomic_store_n(&opd2515_touch_pointer_first, static_cast<uint32_t>(val), __ATOMIC_RELAXED);
     }
     return err;
 }
@@ -1197,6 +1295,7 @@ static void registerSysctls() {
     const int kWoStructRoot = static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2);
     regChild(&gOidIdleEnable, "idle_display_enable", kRwIntRoot, sysctlIdleEnable, "I", "Idle display policy (0=off 1=observe 2=enforce)");
     regChild(&gOidIdleRequest, "idle_display_request", kWoStructRoot, sysctlIdleRequest, "S,OpdIdleRequestV1", "Enqueue confirmed idle sleep only");
+    regChild(&gOidAodFace, "aod_face", kWoStructRoot, sysctlAodFace, "S,OpdSheet", "Digits, date lines and time zone of the always-on clock");
     regChild(&gOidIdleStatus, "idle_display_status", kRoString, sysctlIdleStatus, "A", "Idle guards and cached panel transition results");
     regChild(&gOidTelemetry,   "telemetry",    kRoOpaque, sysctlTelemetry,   "S,Opd2515CoreTelemetryV1",   "OPD2515 core telemetry snapshot");
     regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");
@@ -1212,11 +1311,15 @@ static void registerSysctls() {
     regChild(&gOidSleepWakeAfter, "sleep_wake_after", kRwIntRoot, sysctlSleepWakeAfter, "I", "Seconds after which a system sleep ends by itself (0=off, for tests)");
     regChild(&gOidSleepDepth, "sleep_depth", kRwIntRoot, sysctlSleepDepth, "I", "Platform sleep depth of the boot core: 0 WFI, 1 C4, 2 CL5, 3 SS3");
     regChild(&gOidSleepGuard, "sleep_guard", kRwIntRoot, sysctlSleepGuard, "I", "Watchdog around a platform sleep: 0 off, 1 hypervisor, 2 SoC");
-    regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
+    regChild(&gOidThermalProfile, "thermal_profile", kRwIntRoot, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidPowerMode,   "power_mode",   kRwIntRoot, sysctlPowerMode,   "I", "Processor: 0 = as the stock system, 1 = saver, 2 = free (protections only), 3 = not chosen");
-    regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
+    regChild(&gOidDdrAuto,     "ddr_auto",     kRwIntRoot, sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
+    regChild(&gOidHotspot, "hotspot", static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlHotspot, "S,OpdHotspotState",
+             "Hotspot: its state; root writes OpdHotspotSet");
+    regChild(&gOidDispPromotion, "disp_promotion", kRwInt, sysctlDispPromotion, "I", "Adaptive ProMotion refresh preset (0=off, 1=balanced, 2=saver, 3=reading, 4=boot-default; bounded by System Settings Hz)");
+    regChild(&gOidDispPromotionStatus, "disp_promotion_status", kRoString, sysctlDispPromotionStatus, "A", "Live adaptive ProMotion state (mode, user_hz, panel_hz, idle_rate, idle_refresh, idle_pace)");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");
     regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
     regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");
@@ -1226,13 +1329,17 @@ static void registerSysctls() {
     regChild(&gOidKlogSize,    "klog_size",    kRoInt,    sysctlKlogSize,    "I", "Active sm8845_usbcon kernel log ring capacity (bytes)");
     regChild(&gOidKlog,        "klog",         kRoString, sysctlKlog,        "A", "Newest tail of sm8845_usbcon kernel log ring");
     regChild(&gOidBuildInfo,   "build_info",   kRoString, sysctlBuildInfo,   "A", "OPD2515 release, git SHA, ABI, boot source, vroot SHA-256, and ESP window state");
+    regChild(&gOidRootVolnameStatus, "root_volname_status", kRoString, sysctlRootVolnameStatus, "A", "System volume named Macintosh HD on pinned builds: on (default 0, 1 with boot argument root-volname=1), pinned windows, reads of the pinned block changed, pinned windows left alone while off, reads of the pinned block left alone for another SHA-256");
     regChild(&gOidDiskZero, "disk_zero_copy", kRwIntRoot, sysctlDiskZero, "I", "1: the storage controller reads and writes the memory of a request itself; 0: through a buffer");
     regChild(&gOidDiskAsync, "disk_async_kb", kRwIntRoot, sysctlDiskAsync, "I", "Requests to the Data disk of this size (KB) and more (system volume: a quarter of it) are done by threads of their own; 0: by the caller");
     regChild(&gOidEspRwLease,  "esp_rw_lease", kRwIntRoot, sysctlEspRwLease, "I", "Root-only p17 unixnu_esp RW lease timer (0=lock RO, 1..180s timed RW)");
-    regChild(&gOidCmd, "cmd", static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlCmd, "A", "Root only: one s6 console line without the USB cable (s6 wall, s6 tune <name> <number>)");
+    regChild(&gOidCmd, "cmd", static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlCmd, "A", "Root only: one s6 console line without the USB cable (s6 wall, s6 tune <name> <number>), or dp wide, dp errors. The answer comes in klog a moment later");
     regChild(&gOidBootGuard,   "boot_guard",   kRoString, sysctlBootGuard,   "A", "OPD2515 Dual-Slot Boot Guard status (PMK8550 sdam@7100@0xb8)");
+    regChild(&gOidSwitchStatus, "switch_status", kRoString, sysctlSwitchStatus, "A", "OPD2515 0-button dual-OS switch status (efisp tail store & BDS.efi capabilities)");
     regChild(&gOidBootGuardConfirm, "boot_guard_confirm", kRwIntRoot, sysctlBootGuardConfirm, "I", "OPD2515 Dual-Slot Boot Guard control (1=confirm healthy, 2=reset cell)");
     regChild(&gOidTorchLevel,  "torch_level",  kRwInt,    sysctlTorchLevel,  "I", "PM8550 rear torch brightness level (0=off, 1..4 = 50..250mA)");
+    regChild(&gOidCamAfRoi,    "cam_af_roi",   kRwInt,    sysctlCamAfRoi,    "I", "Rear camera tap-to-focus ROI ((xPct<<8)|yPct in 1..99, 0=center)");
+    regChild(&gOidTouchPointerFirst, "touch_pointer_first", kRwInt, sysctlTouchPointerFirst, "I", "Direct touch: 1 = the pointer goes to a finger when it lands (default), 0 = with the click");
     regChild(&gOidTorchMa,     "torch_ma",     kRwInt,    sysctlTorchMa,     "I", "PM8550 rear torch current in mA (0=off, 10..250mA)");
     regChild(&gOidTorchStatus, "torch_status", kRoString, sysctlTorchStatus, "A", "PM8550 rear flash/torch live status and safety counters");
     regChild(&gOidDpEnable,    "dp_enable",    kRwInt,    sysctlDpEnable,    "I", "USB-C DisplayPort Alt-Mode hot-toggle (0=off, 1=S1, 2=S2a TPG, 3=S2b DPU bars, 4=S3 macOS)");

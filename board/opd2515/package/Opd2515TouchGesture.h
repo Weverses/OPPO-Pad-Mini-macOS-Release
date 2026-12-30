@@ -216,7 +216,7 @@ struct GestureConfig {
     bool     autoRotateEnable;        // true = follow IMU when unlocked
     bool     rotationLocked;          // true = lock current orientation
     bool     directTouchKernelRotate; // false (default, R0 proven: WindowServer rotates kDevTouch natively)
-    bool     dynamicVolumeKeys;       // true = swap Vol+/Vol- on 180°/270° (iPadOS style)
+    bool     dynamicVolumeKeys;       // true = swap Vol+/Vol- on 90°/180° so the upper/right key is always Vol+ (iPadOS style)
     uint8_t  imuOrient;               // 0..3 (kernel -> userland telemetry)
     bool     imuValid;                // true if kernel IMU has a valid orientation
     // Stage 2 (P1): Stock iPadOS 27 Direct-Touch System & Editing Gestures
@@ -724,6 +724,17 @@ struct TouchGestureEngine {
 inline void initGestureEngine(TouchGestureEngine &g) {
     memset(&g, 0, sizeof(g));
     g.cfg = defaultGestureConfig();
+}
+
+// Direct touch: macOS turns a tap into "pointer arrives, moves, button down, button up" within one millisecond, when the finger has left. A
+// control that wants to see the pointer for a moment before it takes a click misses that one. So the pointer can be sent to the finger when
+// it lands: only for the first finger, once per touch, and not when the frame is kept from macOS (`given`
+// false: called all the same, or a finger that lifts meanwhile would count as down for ever).
+struct PointerFirst { bool down; };
+inline bool pointerFirst(PointerFirst &p, uint32_t count, bool given) {
+    const bool lands = count == 1u && !p.down;
+    p.down = count > 0u;
+    return lands && given;
 }
 
 inline void resetGestureCandidates(TouchGestureEngine &g) {
@@ -1653,7 +1664,7 @@ inline GestureOutput processGestureFrame(
             if (g.liftLocked) {
                 // Suppress residual 1-finger cursor drift during staggered multi-finger liftoff
                 resetTrackpadAnchor(g);
-            } else if (g.startedAtBottom && !g.gestureFired && totalDy <= -140 && iabs32(totalDx) < 120) {
+            } else if (g.cfg.enableDirectSystemGestures && g.startedAtBottom && !g.gestureFired && totalDy <= -140 && iabs32(totalDx) < 120) {
                 g.gestureFired = true;
                 g.stats.dockSwipes++;
                 out.keyAction = kGestKeyDockToggle;

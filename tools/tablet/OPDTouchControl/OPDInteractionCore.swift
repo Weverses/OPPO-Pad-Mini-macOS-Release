@@ -4,8 +4,20 @@
 //   - OPDFocusMonitor (double-tap focused input area to show virtual keyboard)
 //   - Host-side Gate C unit tests (tests/interaction_core_swift_test.swift)
 
+import ApplicationServices
 import CoreGraphics
 import Foundation
+
+struct OPDTouchPoint {
+    let id: UInt8
+    let position: CGPoint
+}
+
+/// AppKit can briefly report zero screens during wake or display reconfiguration.
+func opdScreen<Screen>(at point: CGPoint, screens: [Screen], main: Screen?, frame: (Screen) -> CGRect) -> Screen? {
+    guard let first = screens.first else { return nil }
+    return screens.first { frame($0).contains(point) } ?? main ?? first
+}
 
 // MARK: - Display Rotation & Coordinate Helpers
 
@@ -646,6 +658,165 @@ public struct OPDSecondaryResizeCooldown: Equatable, Sendable {
     }
 }
 
+// MARK: - Direct-touch full-screen pull
+
+/// The AX API can return arbitrary CF objects. Swift cannot dynamically check
+/// an AXUIElement cast, so validate the type ID before using the reference.
+func opdWindowElement(_ value: CFTypeRef?) -> AXUIElement? {
+    guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    let element = value as! AXUIElement
+    AXUIElementSetMessagingTimeout(element, 0.20)
+    return element
+}
+
+func opdCanToggleFullScreen(desired: Bool, read: AXError, current: Bool?) -> Bool {
+    switch read {
+    case .success:
+        return current == !desired
+    case .attributeUnsupported, .notImplemented:
+        // An explicit enter request may use the green button in older apps.
+        return desired
+    default:
+        return false
+    }
+}
+
+func opdWriteWindowFrame(enhancedUI: Bool, setEnhancedUI: (Bool) -> AXError,
+                         resize: () -> AXError, move: () -> AXError) -> AXError {
+    // A timed-out AX write can take effect. Restore based on the original value.
+    defer {
+        if enhancedUI { _ = setEnhancedUI(true) }
+    }
+    if enhancedUI { _ = setEnhancedUI(false) }
+    let first = resize()
+    guard first == .success else { return first }
+    let position = move()
+    guard position == .success else { return position }
+    return resize()
+}
+
+func opdCanArrangeWindow(query: (CFString, inout DarwinBoolean) -> AXError) -> Bool {
+    for attribute in [kAXSizeAttribute, kAXPositionAttribute] {
+        var writable: DarwinBoolean = false
+        guard query(attribute as CFString, &writable) == .success, writable.boolValue else { return false }
+    }
+    return true
+}
+
+func opdCompanionWindows<Window>(visible: [CGWindowID], owners: [CGWindowID: pid_t], maxCount: Int,
+                                 load: (pid_t) -> [CGWindowID: Window], eligible: (Window) -> Bool) -> [Window] {
+    var seen = Set<CGWindowID>()
+    var byOwner: [pid_t: [CGWindowID: Window]] = [:]
+    var result: [Window] = []
+    for id in visible where seen.insert(id).inserted {
+        guard result.count < maxCount else { break }
+        guard let pid = owners[id] else { continue }
+        if byOwner[pid] == nil { byOwner[pid] = load(pid) }
+        if let window = byOwner[pid]?[id], eligible(window) { result.append(window) }
+    }
+    return result
+}
+
+/// Both the button and Control-Command-F toggle the current state. A successful
+/// write can precede the Space transition, and a timeout can still mean delivery.
+func opdFullScreenFallback(
+    after write: AXError,
+    canToggle: () -> Bool,
+    pressButton: () -> AXError,
+    sendShortcut: () -> Void
+) {
+    guard write == .attributeUnsupported || write == .notImplemented, canToggle() else { return }
+    switch pressButton() {
+    case .attributeUnsupported, .actionUnsupported, .noValue, .notImplemented:
+        if canToggle() { sendShortcut() }
+    default:
+        return
+    }
+}
+
+/// Operates in logical AppKit points. A system cancellation is passed to reset(),
+/// never to the normal finger-lift path.
+struct OPDWindowPull {
+    // Finite animation tail for apps that do not send AX window notifications.
+    static let transitionChecks: [TimeInterval] = [0.18, 0.55, 0.95]
+
+    enum Event: Equatable {
+        case progress(CGFloat, readyToExit: Bool)
+        case showPanel
+        case exitFullScreen
+        case cancel
+    }
+
+    private var origins: [UInt8: CGPoint] = [:]
+    private var lockedOut = false
+    private var distance: CGFloat?
+    private var cooldownUntil: TimeInterval = 0
+    private let exitThreshold: CGFloat = 82
+
+    var engaged: Bool { distance != nil }
+
+    // Hiding the panel ends visual tracking, but fingers may still be down.
+    mutating func dismissPanel() {
+        origins.removeAll(keepingCapacity: true)
+        distance = nil
+    }
+
+    mutating func reset() {
+        dismissPanel()
+        lockedOut = false
+    }
+
+    mutating func update(_ points: [OPDTouchPoint], now: TimeInterval) -> Event? {
+        if points.count > 3 {
+            let cancel = engaged
+            reset()
+            lockedOut = true
+            return cancel ? .cancel : nil
+        }
+        if points.count < 3 {
+            let finalDistance = distance
+            let tracked = !origins.isEmpty || lockedOut
+            reset()
+            lockedOut = tracked && !points.isEmpty
+            guard let finalDistance else { return nil }
+            cooldownUntil = now + 0.45
+            if finalDistance >= exitThreshold { return .exitFullScreen }
+            return finalDistance >= 24 ? .showPanel : .cancel
+        }
+        guard !lockedOut, now >= cooldownUntil else { return nil }
+        if origins.isEmpty {
+            for point in points { origins[point.id] = point.position }
+            return nil
+        }
+
+        var dx: CGFloat = 0
+        var dy: CGFloat = 0
+        var movingDown = 0
+        for point in points {
+            guard let start = origins[point.id] else {
+                let cancel = engaged
+                reset()
+                lockedOut = true
+                return cancel ? .cancel : nil
+            }
+            dx += point.position.x - start.x
+            let delta = start.y - point.position.y
+            dy += delta
+            if delta >= 10 { movingDown += 1 }
+        }
+        dx /= 3
+        dy /= 3
+        if !engaged {
+            guard dy >= 18, dy > abs(dx) * 1.2, movingDown >= 2 else {
+                if abs(dx) >= 34 || dy <= -26 { lockedOut = true }
+                return nil
+            }
+        }
+        distance = max(0, dy)
+        return .progress(max(0, dy), readyToExit: dy >= exitThreshold)
+    }
+}
+
 // MARK: - Double-Tap Focused Input Detection
 
 /// Detects double-taps from both native `clickCount >= 2` mouse events and touch-synthesized
@@ -790,4 +961,210 @@ public func opdExternalAlignedRotation(
         return 0
     }
     return nil
+}
+
+// MARK: - Touch selection policy
+
+enum OPDPointerSource {
+    case unknown, touch, pointer
+}
+
+enum OPDSelectionMode: String, CaseIterable {
+    case off, automatic, always
+
+    func enablesSelection(source: OPDPointerSource, directTouch: Bool) -> Bool {
+        self == .always || (self == .automatic && directTouch && source == .touch)
+    }
+
+    static func isScreenDriver(vendor: Int, product: Int, name: String) -> Bool {
+        // Both the absolute pointer and the virtual trackpad identify as regular mice.
+        (vendor == 0x27c6 && [0x9966, 0x9967, 0x9968, 0x996a].contains(product))
+            || name.hasPrefix("OPD2515 GT9966")
+    }
+}
+
+enum OPDSelectionCheck {
+    static func observedWindow<Window>(_ window: Window?, register: (Window) -> Bool) -> Window? {
+        guard let window, register(window) else { return nil }
+        return window
+    }
+
+    enum EmptyResult: Equatable { case paste, retry(TimeInterval), hideOnly }
+
+    // An empty inspection may precede an Electron or PDF host's late selection.
+    static func emptyResult(canShowPaste: Bool, retryDelay: TimeInterval?) -> EmptyResult {
+        if canShowPaste { return .paste }
+        if let retryDelay { return .retry(retryDelay) }
+        return .hideOnly
+    }
+
+    static func toolbarFrame(_ frame: CGRect, avoiding keyboard: CGRect?, visible: CGRect) -> CGRect {
+        guard let keyboard, frame.intersects(keyboard) else { return frame }
+        let gap: CGFloat = 8
+        let candidates = [
+            frame.offsetBy(dx: keyboard.maxX + gap - frame.minX, dy: 0),
+            frame.offsetBy(dx: keyboard.minX - gap - frame.maxX, dy: 0),
+            frame.offsetBy(dx: 0, dy: keyboard.maxY + gap - frame.minY),
+            frame.offsetBy(dx: 0, dy: keyboard.minY - gap - frame.maxY)
+        ]
+        func distance(_ rect: CGRect) -> CGFloat {
+            abs(frame.minX - rect.minX) + abs(frame.minY - rect.minY)
+        }
+        let bounds = visible.insetBy(dx: gap, dy: gap)
+        return candidates.filter { bounds.contains($0) }.min { distance($0) < distance($1) } ?? frame
+    }
+
+    static func preferredSelection<Element, Selection>(in elements: ArraySlice<Element>,
+                                                        read: (Element) -> Selection?,
+                                                        hasText: (Selection) -> Bool) -> Selection? {
+        var rangeOnly: Selection?
+        for element in elements {
+            guard let result = read(element) else { continue }
+            if hasText(result) { return result }
+            if rangeOnly == nil { rangeOnly = result }
+        }
+        return rangeOnly
+    }
+
+    enum PollAction { case keep, dismiss, inspect, inspectMenu }
+
+    static func pollAction<Identity: Equatable>(selection: Identity?, previous: Identity?,
+                                               presented: Identity?, focusChanged: Bool,
+                                               previousCopy: Bool?, copy: Bool?) -> PollAction {
+        if let selection {
+            if selection == presented { return .keep }
+            return selection != previous || presented != nil ? .inspect : .keep
+        }
+        if focusChanged { return .dismiss }
+        if previousCopy == false && copy == true { return .inspectMenu }
+        if presented != nil || previous != nil || (previousCopy == true && copy == false) { return .dismiss }
+        return .keep
+    }
+
+    /// The fast poll reads only the focused element and web area. A selection confirmed
+    /// through a hit or ancestor element is invisible to it, so an older poll selection must
+    /// not later read as the user clearing the selection that was just presented. The Copy
+    /// menu state is independent of that identity and stays comparable, preferring the state
+    /// the inspection just read.
+    static func pollBaseline<Identity>(presenting identity: Identity?, observable: Bool, previous: Identity?,
+                                       previousCopy: Bool?, inspectedCopy: Bool?)
+        -> (presented: Identity?, previous: Identity?, copy: Bool?) {
+        guard let identity, observable else { return (nil, nil, inspectedCopy ?? previousCopy) }
+        return (identity, previous, previousCopy)
+    }
+
+    enum WindowRead: Equatable {
+        case ready, retry(TimeInterval), dismiss
+    }
+
+    static func windowRead(available: Bool, retryDelay: TimeInterval?) -> WindowRead {
+        if available { return .ready }
+        if let retryDelay { return .retry(retryDelay) }
+        return .dismiss
+    }
+
+    static func validWindow<Window: Equatable>(_ window: Window?, fieldOwner: Window?) -> Window? {
+        guard let window, fieldOwner == nil || fieldOwner == window else { return nil }
+        return window
+    }
+
+    static func searchURL(text: String, locale: Locale) -> URL? {
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return nil }
+        let useBaidu = locale.region?.identifier == "CN" ||
+            (locale.region == nil && locale.language.script?.identifier == "Hans")
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = useBaidu ? "www.baidu.com" : "www.bing.com"
+        components.path = useBaidu ? "/s" : "/search"
+        components.queryItems = [URLQueryItem(name: useBaidu ? "wd" : "q", value: String(query.prefix(240)))]
+        // Both endpoints use form decoding, where an unescaped plus would become a space.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return components.url
+    }
+
+    static func confirmsEmpty(_ length: Int?) -> Bool {
+        length == 0
+    }
+
+    static func allowsPasteOnLift(rapidTap: Bool, scrolled: Bool, distance: CGFloat) -> Bool {
+        rapidTap && !scrolled && distance < 8
+    }
+
+    static func canStartDrag(anchor: CGPoint?, ownsPress: (CGPoint) -> Bool) -> Bool {
+        guard let anchor else { return false }
+        return ownsPress(anchor)
+    }
+
+    static func acceptsDragHit<Node: Equatable>(pid: pid_t, hitPid: pid_t, window: Node, hitWindow: Node?,
+                                                owner: Node, hit: Node, role: (Node) -> String?,
+                                                parent: (Node) -> Node?) -> Bool {
+        guard pid == hitPid, hitWindow == window else { return false }
+        var node = hit
+        for _ in 0..<16 {
+            if node == owner { return true }
+            // PDFKit groups text under AXPage. Never cross an interactive control.
+            switch role(node) {
+            case "AXStaticText", "AXGroup", "AXParagraph", "AXHeading", "AXCell", "AXRow", "AXTable", "AXPage":
+                guard let next = parent(node) else { return false }
+                node = next
+            default:
+                return false
+            }
+        }
+        return node == owner
+    }
+
+    static func mayWrite(_ operation: Operation, secure: Bool) -> Bool {
+        !operation.isCancelled && !secure
+    }
+
+    static func acceptsAction<Focus: Equatable>(original: Focus, current: Focus, protected: Bool) -> Bool {
+        !protected && original == current
+    }
+
+    // A selection may change during the last few scroll events. Read it once
+    // the viewport has settled, even when the host sends no further notification.
+    static func delay(_ requested: TimeInterval, now: TimeInterval, suppressedUntil: TimeInterval) -> TimeInterval {
+        max(requested, suppressedUntil - now)
+    }
+
+    static func needsReadOnLift(distance: CGFloat, duration: TimeInterval, rapidTap: Bool, scrolled: Bool) -> Bool {
+        !scrolled && (distance >= 8 || rapidTap || duration >= 0.35)
+    }
+}
+
+/// A single comparison can become due while the AX queue is still reading.
+struct OPDDeferredComparison {
+    private var due = false
+
+    mutating func request() { due = true }
+    mutating func cancel() { due = false }
+
+    mutating func takeIfIdle(inspecting: Bool, scheduled: Bool, comparing: Bool) -> Bool {
+        guard due, !inspecting, !scheduled, !comparing else { return false }
+        due = false
+        return true
+    }
+}
+
+/// A cancelled read cannot consume the first poll after switching from a mouse.
+struct OPDSelectionBaseline {
+    enum Decision { case ignore, record, compare, dismiss }
+    private(set) var pending = false
+
+    mutating func start(skipExisting: Bool) {
+        pending = skipExisting
+    }
+
+    mutating func acceptPoll(isCurrent: Bool, windowAvailable: Bool, checkScheduled: Bool) -> Decision {
+        // A transient AX failure must not replace the last focus or cancel a lift retry.
+        guard isCurrent else { return .ignore }
+        guard windowAvailable else { return checkScheduled ? .ignore : .dismiss }
+        if pending {
+            pending = false
+            return .record
+        }
+        return checkScheduled ? .ignore : .compare
+    }
 }

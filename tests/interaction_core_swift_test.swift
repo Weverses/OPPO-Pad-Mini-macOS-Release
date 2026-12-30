@@ -9,6 +9,7 @@
 //   7. Multi-display built-in selection, external orientation alignment, and window scoping
 //   8. Portrait secondary window (AXSheet / AXDialog / oversized panel) fit, pan HUD, and cooldown
 
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -40,6 +41,8 @@ private func checkRect(_ a: CGRect?, _ b: CGRect, tol: CGFloat = 1.5, _ msg: Str
 @main
 struct InteractionCoreSwiftTest {
     static func main() {
+        testWindowPull()
+        testFullScreenFallback()
         testRotationAndCoords()
         testAdaptableWindowFilter()
         testWindowAdaptGeometry()
@@ -48,15 +51,200 @@ struct InteractionCoreSwiftTest {
         testPointMatchesFocusedInput()
         testMultiDisplayOrientationAndWindowScoping()
         testPortraitSecondaryWindowFit()
+        testSelectionPolicy()
 
         if failures > 0 {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: interaction_core_swift_test (8/8 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + multi-display + secondary-sheet fit 100% GREEN)")
+        print("PASS: interaction_core_swift_test")
+    }
+
+    private static func testSelectionPolicy() {
+        var comparison = OPDDeferredComparison()
+        comparison.request()
+        check(!comparison.takeIfIdle(inspecting: true, scheduled: false, comparing: false),
+              "550 ms deadline arrives during the second inspection")
+        check(comparison.takeIfIdle(inspecting: false, scheduled: false, comparing: false),
+              "600 ms empty result releases the delayed comparison")
+        check(!comparison.takeIfIdle(inspecting: false, scheduled: false, comparing: false),
+              "completion callbacks cannot replay a consumed comparison")
+        comparison.request()
+        check(!comparison.takeIfIdle(inspecting: false, scheduled: true, comparing: false), "wait for a retry")
+        check(!comparison.takeIfIdle(inspecting: false, scheduled: false, comparing: true), "wait for the baseline")
+        comparison.cancel()
+        check(!comparison.takeIfIdle(inspecting: false, scheduled: false, comparing: false),
+              "switching focus or stopping cancels a due comparison")
+        var observed = OPDSelectionCheck.observedWindow(12) { _ in false }
+        check(observed == nil, "a failed destruction observer must not be cached")
+        if observed != 12 { observed = OPDSelectionCheck.observedWindow(12) { _ in true } }
+        check(observed == 12, "retry registration for the same window")
+        check(OPDSelectionCheck.emptyResult(canShowPaste: false, retryDelay: 0.18) == .retry(0.18),
+              "first empty read schedules a retry")
+        check(OPDSelectionCheck.emptyResult(canShowPaste: false, retryDelay: nil) == .hideOnly,
+              "second empty read leaves the delayed comparison scheduled")
+        check(OPDSelectionCheck.emptyResult(canShowPaste: true, retryDelay: 0.18) == .paste,
+              "empty-field paste takes priority over a retry")
+        let visible = CGRect(x: 0, y: 74, width: 1008, height: 566)
+        let keyboard = CGRect(x: 0, y: 88, width: 346, height: 362)
+        let bar = CGRect(x: 277, y: 372, width: 304, height: 40)
+        let shifted = OPDSelectionCheck.toolbarFrame(bar, avoiding: keyboard, visible: visible)
+        check(visible.contains(shifted) && shifted.minX > keyboard.maxX && shifted.minY == bar.minY,
+              "keep the Terminal copy button beside the floating keyboard")
+        check(OPDSelectionCheck.toolbarFrame(bar, avoiding: nil, visible: visible) == bar, "keyboard hidden")
+        let docked = CGRect(x: 0, y: 0, width: 1008, height: 380)
+        let raised = OPDSelectionCheck.toolbarFrame(bar, avoiding: docked, visible: visible)
+        check(visible.contains(raised) && raised.minY > docked.maxY, "move above a docked keyboard")
+        let cn = Locale(identifier: "zh_CN")
+        let cnURL = OPDSelectionCheck.searchURL(text: " C++ & 中文# ", locale: cn)
+        check(cnURL?.host == "www.baidu.com" && cnURL?.path == "/s", "mainland search provider")
+        let hans = OPDSelectionCheck.searchURL(text: "资料", locale: Locale(identifier: "zh-Hans"))
+        check(hans?.host == "www.baidu.com", "simplified Chinese without an explicit region")
+        let singapore = OPDSelectionCheck.searchURL(text: "资料", locale: Locale(identifier: "zh-Hans-SG"))
+        check(singapore?.host == "www.bing.com", "explicit region takes precedence over script")
+        let items = cnURL.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems }
+        check(items == [URLQueryItem(name: "wd", value: "C++ & 中文#")] && cnURL?.absoluteString.contains("%2B") == true,
+              "search data stays in a single form-safe query item")
+        check(OPDSelectionCheck.searchURL(text: "  ", locale: cn) == nil, "empty selection stays local")
+        let other = OPDSelectionCheck.searchURL(text: "help", locale: Locale(identifier: "en_GB"))
+        check(other?.host == "www.bing.com" && other?.query == "q=help", "other regions")
+        let ranges = ["", "field text"]
+        let preferred = OPDSelectionCheck.preferredSelection(in: ranges[...], read: { $0 }, hasText: { !$0.isEmpty })
+        check(preferred == "field text", "poll and inspection prefer focused text over a range-only web area")
+        func afterPresentation(_ selection: String?, previous: String?, changed: Bool = false) -> OPDSelectionCheck.PollAction {
+            OPDSelectionCheck.pollAction(selection: selection, previous: previous, presented: "B",
+                                         focusChanged: changed, previousCopy: nil, copy: nil)
+        }
+        check(afterPresentation("B", previous: "A", changed: true) == .keep, "new field already presented before poll")
+        check(afterPresentation("B", previous: "A") == .keep, "copy dismissed the selection before poll")
+        check(afterPresentation(nil, previous: nil) == .dismiss, "selection presented then cleared between two empty polls")
+        check(afterPresentation("C", previous: "A") == .inspect, "new selection after presentation")
+        check(afterPresentation("A", previous: "A") == .inspect, "selection reverted after presentation")
+        // 550 ms comparison drained after a 600 ms inspection showed B through a hit element.
+        func hiddenBaseline(copy previousCopy: Bool?, inspected: Bool?) -> (presented: String?, previous: String?, copy: Bool?) {
+            OPDSelectionCheck.pollBaseline(presenting: "B", observable: false, previous: "A",
+                                           previousCopy: previousCopy, inspectedCopy: inspected)
+        }
+        func afterHidden(_ base: (presented: String?, previous: String?, copy: Bool?), _ selection: String?,
+                         copy: Bool?, changed: Bool = false) -> OPDSelectionCheck.PollAction {
+            OPDSelectionCheck.pollAction(selection: selection, previous: base.previous, presented: base.presented,
+                                         focusChanged: changed, previousCopy: base.copy, copy: copy)
+        }
+        let hidden = hiddenBaseline(copy: true, inspected: nil)
+        check(afterHidden(hidden, nil, copy: true) == .keep,
+              "a fast poll that cannot see a hit-element selection must not dismiss it")
+        check(afterHidden(hidden, nil, copy: false) == .dismiss,
+              "the host clearing a hit-element selection still flips Copy off")
+        check(afterHidden(hiddenBaseline(copy: false, inspected: nil), nil, copy: true) == .inspectMenu,
+              "a selection published only through Copy turning on is still inspected")
+        check(afterHidden(hidden, nil, copy: true, changed: true) == .dismiss,
+              "moving focus away from a hit-element selection dismisses it")
+        check(afterHidden(hidden, "B", copy: true) == .inspect,
+              "a late focused publication of the same selection is still inspected")
+        let inspected = hiddenBaseline(copy: false, inspected: true)
+        check(inspected.copy == true, "the inspection's Copy state replaces an older poll's")
+        check(afterHidden(inspected, nil, copy: false) == .dismiss,
+              "Copy turning off after an inspection saw it on dismisses the selection")
+        let seen = OPDSelectionCheck.pollBaseline(presenting: "B", observable: true, previous: "A",
+                                                  previousCopy: false, inspectedCopy: true)
+        check(seen.presented == "B" && seen.previous == "A" && seen.copy == false,
+              "focused selections keep the poll baseline")
+        let unnamed = OPDSelectionCheck.pollBaseline(presenting: nil as String?, observable: true, previous: "A",
+                                                     previousCopy: nil, inspectedCopy: true)
+        check(unnamed.presented == nil && unnamed.previous == nil && unnamed.copy == true,
+              "an unnamed selection cannot be compared to an old poll selection")
+        let paste = OPDSelectionCheck.pollAction(selection: nil as String?, previous: nil, presented: nil,
+                                                 focusChanged: false, previousCopy: nil, copy: false)
+        check(paste == .keep, "an empty paste toolbar starts with no earlier selection to dismiss")
+        check(OPDSelectionCheck.validWindow(12, fieldOwner: 13) == nil, "reject conflicting AX field owner")
+        check(OPDSelectionCheck.validWindow(12, fieldOwner: nil) == 12, "menu-only window")
+        check(OPDSelectionCheck.windowRead(available: false, retryDelay: 0.18) == .retry(0.18), "retry after lift")
+        check(OPDSelectionCheck.windowRead(available: false, retryDelay: nil) == .dismiss, "only one retry")
+        check(OPDSelectionCheck.windowRead(available: true, retryDelay: nil) == .ready, "window recovered")
+        check(!OPDSelectionCheck.confirmsEmpty(nil), "AX timeout cannot confirm a collapsed selection")
+        check(!OPDSelectionCheck.confirmsEmpty(1), "whitespace can still be dragged")
+        check(OPDSelectionCheck.confirmsEmpty(0), "explicitly empty selection")
+        check(OPDSelectionCheck.allowsPasteOnLift(rapidTap: true, scrolled: false, distance: 1),
+              "a direct double tap can request paste without a mouse-up event")
+        check(!OPDSelectionCheck.allowsPasteOnLift(rapidTap: true, scrolled: true, distance: 1),
+              "scroll cannot request paste")
+        check(!OPDSelectionCheck.allowsPasteOnLift(rapidTap: true, scrolled: false, distance: 25),
+              "drag cannot request paste")
+        func hit(_ pid: pid_t, _ window: Int?, _ roles: [String]) -> Bool {
+            OPDSelectionCheck.acceptsDragHit(pid: 5, hitPid: pid, window: 27, hitWindow: window,
+                                             owner: roles.count, hit: 0, role: { roles[$0] }, parent: { $0 + 1 })
+        }
+        check(hit(5, 27, []), "selection owns the press")
+        check(!hit(6, 27, []) && !hit(5, 28, []), "foreign process or covering window")
+        check(!hit(5, nil, []) && !hit(5, 27, ["AXButton"]), "unknown window or a different control")
+        let pdf = ["AXStaticText", "AXPage"]
+        check(OPDSelectionCheck.canStartDrag(anchor: .zero) { _ in hit(5, 27, pdf) },
+              "PDF text belongs to its document through a page")
+        check(!OPDSelectionCheck.canStartDrag(anchor: .zero) { _ in hit(5, 28, pdf) },
+              "do not collapse a PDF selection behind another window")
+        check(!hit(5, 27, ["AXStaticText", "AXLink", "AXPage"]), "never click through a PDF link")
+        check(!OPDSelectionCheck.canStartDrag(anchor: nil) { _ in fatalError("no opposite endpoint") },
+              "ignore one unavailable CFRange move when only one endpoint is visible")
+        let drag = BlockOperation {}
+        check(OPDSelectionCheck.mayWrite(drag, secure: false), "active drag")
+        check(!OPDSelectionCheck.mayWrite(drag, secure: true), "secure input blocks the write")
+        drag.cancel()
+        check(!OPDSelectionCheck.mayWrite(drag, secure: false), "cancelled during marker lookup")
+        check(!OPDSelectionCheck.acceptsAction(original: "field A", current: "field B", protected: false),
+              "focus changed in the same app")
+        check(!OPDSelectionCheck.acceptsAction(original: "A", current: "A", protected: true), "protected input")
+        let menuFocus: [Int?] = [12, nil]
+        check(OPDSelectionCheck.acceptsAction(original: menuFocus, current: [12, nil], protected: false),
+              "a menu-only app can copy from the same window without a focused field")
+        check(!OPDSelectionCheck.acceptsAction(original: menuFocus, current: [13, nil], protected: false),
+              "a menu-only action cannot follow focus to another window")
+        var baseline = OPDSelectionBaseline()
+        baseline.start(skipExisting: true)
+        func poll(current: Bool = true, window: Bool = true, scheduled: Bool = false) -> OPDSelectionBaseline.Decision {
+            baseline.acceptPoll(isCurrent: current, windowAvailable: window, checkScheduled: scheduled)
+        }
+        check(poll(current: false) == .ignore && baseline.pending, "mouse down invalidated first read")
+        check(poll(window: false) == .dismiss && baseline.pending, "missing window hides stale UI without consuming the baseline")
+        check(poll(scheduled: true) == .record, "record a valid initial baseline even with a pending lift check")
+        check(poll(window: false, scheduled: true) == .ignore, "invalid poll must not cancel a pending lift retry")
+        check(poll(scheduled: true) == .ignore, "the lift retry has priority once the window recovers")
+        check(poll() == .compare, "subsequent changes can show the toolbar")
+        check(poll(window: false) == .dismiss, "closing the last window hides the selection")
+        baseline.start(skipExisting: false)
+        check(poll() == .compare, "always-on mode needs no baseline")
+        // A Safari selection 100 ms into a 500 ms scroll pause gets no second notification.
+        check(abs(OPDSelectionCheck.delay(0.34, now: 10.1, suppressedUntil: 10.5) - 0.4) < 0.001,
+              "retain a selection notification until scroll settles")
+        check(OPDSelectionCheck.delay(0.14, now: 10.6, suppressedUntil: 10.5) == 0.14,
+              "normal touch delay after scroll")
+        check(OPDSelectionCheck.needsReadOnLift(distance: 0, duration: 0.52, rapidTap: false, scrolled: false),
+              "stationary long press checks the selection")
+        check(OPDSelectionCheck.needsReadOnLift(distance: 1, duration: 0.1, rapidTap: true, scrolled: false),
+              "double tap checks the selection")
+        check(!OPDSelectionCheck.needsReadOnLift(distance: 1, duration: 0.1, rapidTap: false, scrolled: false),
+              "plain tap avoids showing a stale selection")
+        check(!OPDSelectionCheck.needsReadOnLift(distance: 65, duration: 0.6, rapidTap: true, scrolled: true),
+              "scroll never counts as a selection gesture")
+        for source in [OPDPointerSource.unknown, .touch, .pointer] {
+            check(!OPDSelectionMode.off.enablesSelection(source: source, directTouch: true), "disabled selection")
+            check(OPDSelectionMode.always.enablesSelection(source: source, directTouch: false), "forced selection")
+            check(!OPDSelectionMode.automatic.enablesSelection(source: source, directTouch: false), "pointer mode")
+            check(OPDSelectionMode.automatic.enablesSelection(source: source, directTouch: true) == (source == .touch),
+                  "only verified direct contact enables auto selection")
+        }
+        for product in [0x9967, 0x9968] {
+            check(OPDSelectionMode.isScreenDriver(vendor: 0x27c6, product: product, name: ""), "GT9966 pointer")
+            check(!OPDSelectionMode.isScreenDriver(vendor: 0x046d, product: product, name: "Mouse"), "external mouse")
+        }
     }
 
     private static func testRotationAndCoords() {
+        let primary = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let left = primary.offsetBy(dx: -800, dy: 0)
+        let point = CGPoint(x: -10, y: 40)
+        check(opdScreen(at: point, screens: [], main: primary, frame: { $0 }) == nil, "display list unavailable")
+        check(opdScreen(at: point, screens: [primary, left], main: primary, frame: { $0 }) == left, "screen under finger")
+        check(opdScreen(at: point, screens: [primary], main: nil, frame: { $0 }) == primary, "main unavailable")
         check(opdNormalizeRotationDeg(0) == 0, "norm 0")
         check(opdNormalizeRotationDeg(90) == 90, "norm 90")
         check(opdNormalizeRotationDeg(180) == 180, "norm 180")
@@ -160,6 +348,127 @@ struct InteractionCoreSwiftTest {
         } else {
             check(false, "wider than screen should clamp")
         }
+    }
+
+    private static func testFullScreenFallback() {
+        check(opdWindowElement(nil) == nil, "absent window")
+        check(opdWindowElement("AXWindow" as CFString) == nil, "wrong AX result type")
+        let app = AXUIElementCreateApplication(getpid())
+        check(opdWindowElement(app) === app, "valid AX reference")
+        for desired in [false, true] {
+            check(opdCanToggleFullScreen(desired: desired, read: .success, current: !desired), "opposite state")
+            check(!opdCanToggleFullScreen(desired: desired, read: .success, current: desired), "already there")
+            check(!opdCanToggleFullScreen(desired: desired, read: .success, current: nil), "invalid value")
+            check(!opdCanToggleFullScreen(desired: desired, read: .cannotComplete, current: nil), "read timeout")
+            check(opdCanToggleFullScreen(desired: desired, read: .attributeUnsupported, current: nil) == desired,
+                  "unsupported attribute permits explicit entry only")
+        }
+
+        // Z-order A1, B1, A2. A1 is the primary and A3 is on another Space.
+        let owners: [CGWindowID: pid_t] = [1: 10, 2: 10, 3: 10, 4: 20, 5: 30]
+        var queries: [pid_t] = []
+        func load(_ pid: pid_t) -> [CGWindowID: String] {
+            queries.append(pid)
+            return pid == 10 ? [2: "A2", 3: "A3"] : [4: "B1"]
+        }
+        let companions = opdCompanionWindows(visible: [1, 4, 4, 2], owners: owners, maxCount: 3,
+                                             load: load, eligible: { _ in true })
+        check(companions == ["B1", "A2"], "visible windows in front-to-back order without duplicates")
+        check(queries == [10, 20], "query each application once")
+        queries.removeAll()
+        _ = opdCompanionWindows(visible: [1, 4, 5], owners: owners, maxCount: 1, load: load, eligible: { _ in true })
+        check(queries == [10, 20], "stop before querying the unused third application")
+        for fixed in [kAXSizeAttribute, kAXPositionAttribute] {
+            let flexible = opdCompanionWindows(visible: [4, 2], owners: owners, maxCount: 1, load: load) { window in
+                opdCanArrangeWindow { attribute, writable in
+                    writable = DarwinBoolean(window != "B1" || (attribute as String) != fixed)
+                    return .success
+                }
+            }
+            check(flexible == ["A2"], "a fixed window does not consume the available slot")
+        }
+        check(!opdCanArrangeWindow { _, writable in
+            writable = true
+            return .cannotComplete
+        }, "a failed AX query cannot confirm writability")
+        var moves = 0
+        var changes: [Bool] = []
+        let refused = opdWriteWindowFrame(enhancedUI: true, setEnhancedUI: { value in
+            changes.append(value)
+            return value ? .success : .cannotComplete
+        }, resize: { .cannotComplete }, move: { moves += 1; return .success })
+        check(changes == [false, true], "restore an originally enabled AX setting after a timeout")
+        check(refused == .cannotComplete && moves == 0, "stop at the first rejected resize")
+        var resizes = 0
+        let blocked = opdWriteWindowFrame(enhancedUI: false, setEnhancedUI: { _ in
+            check(false, "leave an originally disabled AX setting alone")
+            return .failure
+        }, resize: { resizes += 1; return .success }, move: { .failure })
+        check(blocked == .failure && resizes == 1, "no retry after a rejected move")
+
+        func actions(_ write: AXError, _ button: AXError = .noValue,
+                     focused: Bool = true, losesFocus: Bool = false) -> [String] {
+            var targetIsCurrent = focused
+            var calls: [String] = []
+            opdFullScreenFallback(after: write, canToggle: { targetIsCurrent }, pressButton: {
+                calls.append("button")
+                if losesFocus { targetIsCurrent = false }
+                return button
+            }, sendShortcut: {
+                calls.append("shortcut")
+            })
+            return calls
+        }
+        // A slow AppKit host still reports full screen after accepting the exit.
+        check(actions(.success).isEmpty, "no toggle while the Space transition is pending")
+        check(actions(.cannotComplete).isEmpty, "write timeout may mean delivery")
+        check(actions(.invalidUIElement).isEmpty, "stale window")
+        check(actions(.attributeUnsupported, .success) == ["button"], "button accepted")
+        check(actions(.attributeUnsupported, .cannotComplete) == ["button"], "button timeout")
+        check(actions(.attributeUnsupported) == ["button", "shortcut"], "missing button")
+        check(actions(.notImplemented, .actionUnsupported) == ["button", "shortcut"], "no press action")
+        check(actions(.attributeUnsupported, focused: false).isEmpty, "window already changed")
+        check(actions(.attributeUnsupported, losesFocus: true) == ["button"], "focus lost before shortcut")
+    }
+
+    private static func testWindowPull() {
+        let checks = OPDWindowPull.transitionChecks
+        check(checks.count <= 3 && checks.allSatisfy { $0 > 0 && $0 <= 1 }, "bounded Space transition checks")
+        func points(_ down: CGFloat, dx: CGFloat = 0, count: Int = 3) -> [OPDTouchPoint] {
+            var result: [OPDTouchPoint] = []
+            for n in 0..<count {
+                let position = CGPoint(x: 220 + CGFloat(n) * 65 + dx, y: 600 - down)
+                result.append(OPDTouchPoint(id: UInt8(n), position: position))
+            }
+            return result
+        }
+        var pull = OPDWindowPull()
+        _ = pull.update(points(0), now: 0)
+        check(pull.update(points(24), now: 0.1) == .progress(24, readyToExit: false), "short pull")
+        check(pull.update(points(24, count: 2), now: 0.2) == .showPanel, "staggered lift commits once")
+        check(pull.update([], now: 0.3) == nil, "last lift does not fire twice")
+        _ = pull.update(points(0), now: 1)
+        check(pull.update(points(82), now: 1.1) == .progress(82, readyToExit: true), "exit threshold")
+        check(pull.update([], now: 1.2) == .exitFullScreen, "deep pull")
+        _ = pull.update(points(0), now: 2)
+        _ = pull.update(points(36), now: 2.1)
+        _ = pull.update(points(6), now: 2.2)
+        check(pull.update([], now: 2.3) == .cancel, "retracted pull")
+        _ = pull.update(points(0), now: 3)
+        _ = pull.update(points(95), now: 3.1)
+        check(pull.update(points(95, count: 4), now: 3.2) == .cancel, "fourth finger cancels")
+        pull.dismissPanel()
+        check(pull.update(points(95), now: 3.3) == nil, "lifting only the fourth finger cannot rearm")
+        check(pull.update(points(190), now: 3.4) == nil, "three remaining fingers stay locked out")
+        check(pull.update([], now: 3.5) == nil, "no exit after fourth finger")
+        _ = pull.update(points(0), now: 4)
+        _ = pull.update(points(3, dx: 60), now: 4.1)
+        check(pull.update(points(100), now: 4.2) == nil, "horizontal edit swipe stays locked out")
+        _ = pull.update([], now: 4.3)
+        _ = pull.update(points(0), now: 5)
+        _ = pull.update(points(90), now: 5.1)
+        pull.reset()
+        check(pull.update([], now: 5.2) == nil, "system cancellation is not a lift")
     }
 
     private static func testDoubleTapDetector() {

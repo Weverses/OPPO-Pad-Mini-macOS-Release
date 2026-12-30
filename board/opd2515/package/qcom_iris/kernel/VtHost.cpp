@@ -48,9 +48,11 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSString.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <mach/vm_region.h>
 #include <stdarg.h>
 #include "VtWire.h"
+#include "VtHidden.h"
 #include "VtRoom.h"
 #include "VtPieces.h"
 #include "IrisMedia.h"
@@ -72,15 +74,19 @@ kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 
 // For the boot log: sessions made, frames given, frames emitted, errors; the last error's stage and value.
 volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
+volatile uint32_t vt_host_anew = 1;   // video anew: a jump after a drain gets a new device session (beginsAnew)
+volatile uint64_t vt_host_fast_until;   // mach_absolute_time up to which a session works as fast as it goes (WorkPace), for the CPU's lowest clock
 volatile uint32_t vt_host_keep = 1;   // video keep: the pool's surfaces stay ready for the device (VtKeep.h); 0: made ready for each picture
 KeepCounts *vt_host_kept;             // allocated with the first program that decodes
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
 volatile uint32_t vt_host_ten_bit_frames, vt_host_widened_frames;   // given to a Main 10 encoder: with ten bits, with eight (widened)
+volatile uint32_t vt_host_frames_hidden;      // AV1 and VP9: given in a sample that shows nothing (VtHidden.h)
 volatile uint32_t vt_host_frames_too_large;   // refused: more than the decoder's input buffer holds
 volatile uint32_t vt_host_error_stage;
 volatile int32_t vt_host_error_value;
 volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
+volatile uint32_t vt_host_encoder_drains;   // finishes that had to stop the encoder for its frames (answerEncodeFinish)
 // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).
 char vt_host_trace[64][112];
 volatile uint32_t vt_host_trace_count;
@@ -184,6 +190,7 @@ constexpr unsigned MaxSyncReplies = 8;
 // Asynchronous frames given and not handed over before a dfrm's reply waits (Apple's host: at most 3 in flight).
 constexpr unsigned AsyncInFlight = 3;
 constexpr uint32_t AsyncDemtMs = 2000;
+constexpr uint32_t CloseMs = 2000;   // a dinv waits no longer for the guest to answer its Demts (closeLater)
 constexpr uint32_t IdleCloseMs = 1000;   // workerMain: the lock screen's player opens a new session every 3 s or so
 constexpr uint32_t FinishMs = 2000;   // a dfin with no frame coming out for this long drops what is left (answerFinish)
 // Device sessions held at once (makeRoom). The lock screen's player starts a session for every clip and lets the old ones go
@@ -207,6 +214,9 @@ constexpr uint32_t EvictDrainMs = 500;
 // IdleDrainMs, EvictDrainMs and MaxBacklog are for display order only (a device without the display delay control: the codec,
 // a device without the control): in decode order every frame comes out as soon as decoded and a synchronous player waits for each (dfrm).
 constexpr uint32_t IdleDrainMs = 200;
+// In decode order the frames inside the codec come out without a drain. A dfin only starts one when none came for this long: after a drain the
+// device begins again (DEC_CMD_START), which it does badly (beginsAnew), and a player may wait like that after every few frames.
+constexpr uint32_t FinishDrainMs = 200;
 constexpr unsigned EvictFrames = 16;
 // Frames waiting for an OUTPUT buffer (queueFrame): past MaxBacklog the session is behind (its worker waiting on the guest, the
 // device slower than the stream) and sheds one more temporal layer (keptLayer), at most every ShedMs -- never a frame another
@@ -217,10 +227,28 @@ constexpr unsigned MaxBacklog = 32;
 // ahead with its first frame, then let go for a third -- the clip's one sync sample gone with it, the clip was black (11-04).
 constexpr unsigned MaxReplay = 16;
 constexpr uint32_t MaxReplayBytes = 16 << 20;
+// So many device sessions failed with no frame back in between: from then on a new one with a sync sample, or with 1, 2, 4, 8 or 16 frames kept. One
+// for every frame given would most likely fail at the same place each time, and the device has other films to decode. But the film may be a good
+// one: a firmware that crashes fails every session there is.
+constexpr unsigned MaxFailures = 3;
 constexpr uint32_t ShedMs = 500;
 constexpr uint32_t DbufPauseMs = 500;
 // vt-max-fps=N selects an explicit delivery limit. Sessions otherwise deliver
 // decoded frames at the stream's rate. Reference pictures remain in the decoder.
+// A program that encodes a file gives frames much faster than the encoder takes them. Apple's encoder makes it wait; an error for the 65th
+// frame ends the export. With more than EncodeInFlight frames not yet handed over, an efrm's answer is held until one is (releaseEncodes):
+// VideoToolbox waits for it. One held for EncodeStallMs is answered anyway, and none is held any more before the next frame is handed over.
+// A coded frame is handed over with a request, and the reply comes after the program's callback. A program may hold a lock of its own while it
+// gives a frame and want the same one in the callback: with that frame's answer held neither goes on. So while a reply is out the held answers are
+// let go every EncodeReplyMs, up to EncodeLate frames in all; up to EncodeFull, just below the 64 that are an error, once it is out for EncodeBlockedMs.
+// Such a program may take one frame for each that it gives; the number inside does not sink then, and every frame would cost EncodeBlockedMs. If
+// a reply comes within EncodeSoonMs of an answer let go above EncodeLate, twice in a row, the callbacks were waiting for just that, and the next
+// ones go on at EncodeReplyMs up to EncodeOwnLock. One that comes while an answer is still held needs no lock, and one that comes later is slow:
+// both end it.
+constexpr unsigned EncodeInFlight = 16, EncodeLate = 32, EncodeOwnLock = 48, EncodeFull = 60, MaxHeldEncodes = 16;
+constexpr uint32_t EncodeStallMs = 2000, EncodeReplyMs = 2, EncodeBlockedMs = 100, EncodeSoonMs = 10;
+// ecfr: with no coded frame for this long, those still inside are taken for ones the encoder keeps back, and it is drained (answerEncodeFinish).
+constexpr uint32_t EncodeKeptMs = 200;
 constexpr unsigned FrameTimes = 256;   // frames given to the device and not yet out: OUTPUT + the codec's delay + CAPTURE   // Qualcomm's AVC decoder asks 21 output slots at 720p
 constexpr uint32_t OutputBytes = 2u << 20;
 
@@ -453,6 +481,7 @@ struct Session {
         if (parameterSets) IOFree(parameterSets, parameterSetsCapacity);
     }
     bool parametersSent = false;
+    vthidden::Av1Sequence av1;
 
     unsigned device = ~0u;
     uint32_t v4l2 = 0;
@@ -486,10 +515,11 @@ struct Session {
     // The frames sent and not yet given to the device. MaxInputs, not 128: the lock screen's video player sends 100-200 frames at
     // once when a session starts; refused at 128 (-12911), VideoToolbox opened another session without invalidating the first, every
     // few seconds, and each kept a 4K hardware decoder and its buffers on the host (500 MB apiece) until the host ran out of memory.
-    struct Input { int64_t frame; uint8_t *bytes; uint32_t size, capacity; int64_t ptsUs; uint8_t tid; } inputs[MaxInputs];
+    struct Input { int64_t frame; uint8_t *bytes; uint32_t size, capacity; int64_t ptsUs; uint8_t tid; bool hidden, blank; } inputs[MaxInputs];
     // The presentation times (microseconds, -1 unknown) of the frames given to the device, by frame % FrameTimes; and that of the
     // last frame handed over with pixels (INT64_MIN: none yet).
-    struct FrameTime { int64_t frame = -1, ptsUs = -1; } frameTimes[FrameTimes];
+    // hidden: no picture of the stream at that time; blank: the device returns none for it either (VtHidden.h)
+    struct FrameTime { int64_t frame = -1, ptsUs = -1; bool hidden = false, blank = false; } frameTimes[FrameTimes];
     int64_t lastShownUs = INT64_MIN;
     uint32_t deliveryLimitFps = 0;
     unsigned inputHead = 0, inputTail = 0;
@@ -506,6 +536,12 @@ struct Session {
     // evict: makeRoom (or a device error) asks the worker to let the device session go as when idle; resync: frames are
     // dropped until a sync sample, which (re)starts the device session if it was let go.
     bool evict = false, resync = false;
+    bool drained = false;           // a drain has ended, the decoder is told to go on with the next frame (goOn)
+    // The player waits for its pictures every so often and goes on (a dfin after at most MaxReplay frames: ffmpeg, so mpv and IINA, after
+    // every single one). Its device session stays open like any other's: closed at each dfin it began again from the last sync sample for
+    // every picture, slower each time, and MaxReplay pictures later there was nothing to begin from.
+    bool waits = false;
+    unsigned sinceFinish = 0;       // frames given since the last dfin
     uint64_t evictDrainUntil = 0;   // evicted with frames inside the codec: drained first, till then (evictNow)
     bool idleDrained = false;   // drained for having been given nothing for IdleDrainMs, since the last frame given
     // Decode order (the device's display delay 0, set at startSession): a frame out for every one given, as soon as it is
@@ -520,15 +556,23 @@ struct Session {
     // it (its queue behind). One unanswered for AsyncDemtMs no longer counts (an answer lost must not hold the player for ever).
     struct SentDemt { uint64_t request, at; } sentDemts[32];
     unsigned sentDemtCount = 0;
+    // The Demts sent, of whatever frame, that the guest has not answered yet, and the dinvs that wait for that (closeLater).
+    uint32_t openDemts = 0;
+    uint64_t closeRequests[4];
+    unsigned closeCount = 0;
+    thread_call_t closeLimit = nullptr;   // they are answered after CloseMs all the same; made by the first that waits
     bool dflLogged = false;
     // A dfrm that comes in pieces (vt_host_message, under the client's lock; not teardown's: a start again reads the frame in it).
     Pieces<PieceMemory> pieces;
     // For the life log at its end (logEnd): frames given to the device, handed over with pixels, handed over dropped; when the
     // last went out with pixels.
     uint32_t statIn = 0, statOut = 0, statDropped = 0;
+    bool begun = false;             // a frame came since the dsta: AV1's first is a sync sample, whatever it looks like (syncSample)
     uint64_t lastOutAt = 0;
+    uint64_t backAt = 0;            // when the device last gave a picture back, decoded or not (the worker's)
     uint8_t shed = 0;          // temporal layers given up below keptLayer's own choice because the session fell behind
     uint64_t shedAfter = 0;    // the next shedding not before this (mach_absolute_time)
+    unsigned failures = 0;      // device sessions the device failed since it last gave a frame back (MaxFailures)
     uint64_t resumeAfter = 0;   // a start again the device refused: the next try not before this (mach_absolute_time)
     uint64_t dbufPauseUntil = 0;   // emitFrame: no Dbuf before this, after one went unanswered
     uint8_t *startMessage = nullptr;
@@ -540,6 +584,7 @@ struct Session {
     uint32_t replaySize = 0;
     bool replayable = false;
     uint64_t lastInputAt = 0;   // mach_absolute_time of the last dfrm queued
+    WorkPace pace;              // the worker's
     thread_t worker = nullptr;
     uint32_t pendingFrames = 0;
     // The frames given and not yet handed over, by ID: at dfin's deadline each gets a Demt with an error, or VideoToolbox would
@@ -568,6 +613,15 @@ struct Session {
         bool nonRefFrame;
     } frames[64];
     unsigned frameHead = 0, frameTail = 0;
+    struct HeldEncode { uint64_t request, until; } heldEncodes[MaxHeldEncodes];   // efrms not yet answered, the oldest first
+    unsigned heldEncodeCount = 0;
+    bool encStalled = false;    // no frame handed over since an efrm was held for EncodeStallMs
+    unsigned encOwnLock = 0;    // callbacks in a row that waited for a lock the program holds while it gives a frame; two are enough
+    uint64_t encDrainAt = 0;    // when the finish waited for drains the encoder; 0: it did
+    // The device session failed: every frame was handed back, and the next ones are refused until esta makes a new one.
+    bool encFailed = false;
+    // A MediaEvtError came for the device session: kept here as well, as the event ring may have been full.
+    bool deviceFailed = false;
     // The stream's parameter sets (Annex B NAL units, without start codes) and whether the guest has the description made of them.
     uint8_t sps[256] = {}, pps[256] = {}, vps[256] = {};
     uint32_t spsSize = 0, ppsSize = 0, vpsSize = 0;
@@ -583,9 +637,10 @@ struct Session {
     FrameRateMeter encMeter;         // the rate of the frames given (the worker's)
     uint32_t encGopFrames = 0;       // MaxKeyFrameInterval (frames; 0 = unset)
     uint32_t encGopDurationMs = 0;   // MaxKeyFrameIntervalDuration (ms; 0 = unset)
-    uint32_t encProfile = 0;         // V4L2 H.264/HEVC profile enum (valid when encProfileSet)
-    int32_t encLevel = -1;           // V4L2 H.264/HEVC level enum (-1 = AutoLevel)
-    const char *encProfileLevelName = nullptr;
+    ProfileLevelSpec encAsked = {};  // ProfileLevel (valid when encProfileSet)
+    EncoderSettings encSettings;     // what this start's device session was told
+    bool encStartFailed = false;     // the last start failed: tried again before the next frame
+    uint32_t encPixels[3] = {};      // width, height, ten bits: what the last Epba said
     uint8_t encColour[3] = {};       // ColorPrimaries, TransferFunction, YCbCrMatrix as H.273 code points (0 = unset)
     bool encFullRange = false;       // what the encoder was told last: the range of the frames given
     bool encTenBit = false;          // this start's: P010 frames, a Main 10 stream (HEVC_Main10_*)
@@ -668,6 +723,7 @@ void mediaSink(void *context, const uint8_t *event, uint32_t size) {
     for (Session *s : gTable) {
         if (!s || !s->open || s->device != device || s->v4l2 != session) continue;
         IOLockLock(s->lock);
+        if (kind == MediaEvtError) s->deviceFailed = true;
         if (s->eventHead - s->eventTail < 64) s->events[s->eventHead++ % 64] = e;
         IOLockUnlock(s->lock);
         IOLockWakeup(s->lock, &s->events, false);
@@ -808,6 +864,7 @@ bool parameterSets(Session *s, const ImageDescription &d) {
     }
     const uint8_t start[4] = {0, 0, 0, 1};
     s->parameterSetsSize = 0;
+    s->av1 = {};
     auto add = [&](const uint8_t *nal, uint32_t n) {
         if (s->parameterSetsSize > OutputBytes - 4 || n > OutputBytes - 4 - s->parameterSetsSize) return false;
         const uint32_t required = s->parameterSetsSize + 4 + n;
@@ -882,6 +939,7 @@ bool parameterSets(Session *s, const ImageDescription &d) {
             }
             memcpy(s->parameterSets, p + 4, obus);
             s->parameterSetsSize = obus;
+            vthidden::av1Plan(s->parameterSets, obus, s->av1);   // for its sequence header
         }
         return true;
     }
@@ -915,14 +973,16 @@ __attribute__((noinline)) void replyStatus(Client *c, const Header &h, int32_t e
     sendToGuest(c, w, buffer);
 }
 
-// A request of the host's (Dbuf, Demt) and the guest's reply to it (up to two seconds).
-bool hostRequest(Session *s, Writer &w, const uint8_t *buffer, uint64_t request) {
+// A request of the host's (Dbuf, Demt) and the guest's reply to it (up to two seconds). `sent`: whether it went, so that its reply may still
+// come after a false.
+bool hostRequest(Session *s, Writer &w, const uint8_t *buffer, uint64_t request, bool *sent = nullptr) {
     IOLockLock(s->lock);
     s->awaitedRequest = request;
     s->replied = false;
     s->replyHasSurface = false;
     IOLockUnlock(s->lock);
     if (!sendToGuest(s->client, w, buffer)) return false;
+    if (sent) *sent = true;
     IOLockLock(s->lock);
     AbsoluteTime deadline;
     clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
@@ -1223,29 +1283,45 @@ __attribute__((noinline)) void changeCapture(Session *s) {
     s->captureStreaming = false;
     uint32_t none[5] = {0, TypeCaptureMplane, MemoryUserPtr, 0, 0};
     if (!r && (r = ioctl(s, IocReqbufs, none, sizeof none, sizeof none))) failed(104, r);
+    if (r) {
+        // The device kept the buffers (a STOP the firmware did not answer fails the device session, and REQBUFS is refused then): it
+        // may still write them, surfaces included. They stay as they are and the session goes; closeDevice lets them go after the
+        // device session is closed.
+        IOLockLock(s->lock);
+        s->evict = true;
+        IOLockUnlock(s->lock);
+        return;
+    }
     if (s->direct) giveSurfacesBack(s);
     for (Mapped &m : s->capture) unmapBuffer(s, m);
-    // Nor any surface kept: the pool is another. Not where the queue would not stop, closeDevice does it then.
-    if (!r && vt_host_kept) s->kept.releaseAll(*vt_host_kept);
+    // Nor any surface kept: the pool is another.
+    if (vt_host_kept) s->kept.releaseAll(*vt_host_kept);
     s->direct = false;
     s->captureCount = 0;
     // The new pool's surfaces may have the old ones' IDs.
     IOLockLock(s->surfaceLock);
     s->knownCount = 0;
     IOLockUnlock(s->surfaceLock);
-    if (!r && setUpCapture(s, true)) return;
-    failed(105, r);
+    if (setUpCapture(s, true)) return;
+    failed(105, 0);
     IOLockLock(s->lock);
     s->evict = true;
     IOLockUnlock(s->lock);
 }
 
+// A picture that is copied is mapped with all its pages at once. Without that each page came in with a fault at the first touch, about 3000 of them for
+// one 4K picture of 8 bits, which took longer than the copy itself.
+constexpr IOOptionBits kCopyMapping = kIOMapAnywhere | kIOMapPrefault;
+// Persistent: the memory is looked up once, here. Otherwise prepare() and the mapping each look into the task's map, and between the two the task can put
+// something else at the address: the pages to enter would not be there, which an XNU with assertions does not survive.
+constexpr IOOptionBits kCopyMemory = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPersistent);
+
 void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     // Wired and mapped for this frame only: the pool frees a surface it no longer needs, and one the kernel still wired (kept
     // from frame to frame) took the player down when it did.
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(to.base, to.size, kIODirectionInOut, s->client->task);
+    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(to.base, to.size, kCopyMemory, s->client->task);
     if (!memory || memory->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(memory); failed(60, 0); return; }
-    IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+    IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kCopyMapping);
     uint8_t *surface = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
     if (!surface) failed(61, 0);
     if (surface) {
@@ -1293,13 +1369,25 @@ void handOverDropped(Session *s, int64_t frame, bool wait = true, int32_t error 
 bool syncFrame(Session *s, int64_t frame);
 bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, int64_t frame, bool sync, bool wait = true);
 
+// A picture was handed over, decoded or coded. A race between two sessions at worst ends the clock's floor a moment early.
+void pictureOut(Session *s) {
+    vt_host_frames_out = vt_host_frames_out + 1;
+    uint64_t now = mach_absolute_time(), ns = 0, hold = 0;
+    absolutetime_to_nanoseconds(now, &ns);
+    const uint32_t us = s->pace.picture(ns / 1000, WorkPace::weight(s->encoder, s->encRealTime));
+    if (!us) return;
+    nanoseconds_to_absolutetime(uint64_t(us) * 1000, &hold);
+    if (now + hold > __atomic_load_n(&vt_host_fast_until, __ATOMIC_RELAXED)) __atomic_store_n(&vt_host_fast_until, now + hold, __ATOMIC_RELAXED);
+}
+
 // Returns whether the slot's pool surface went with the frame (direct): the slot then needs another.
-__attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
+// `blank`: the device returned no picture as there is none to show, and the player gets a pixel buffer with what is in it.
+__attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused, bool blank = false) {
     Mapped &buffer = s->capture[index];
     uint8_t message[256];
     const Session::FrameTime &time = s->frameTimes[uint64_t(frame) % FrameTimes];
     const int64_t pts = time.frame == frame ? time.ptsUs : -1;
-    if (s->deliveryLimitFps && bytesused && pts >= 0) {
+    if (s->deliveryLimitFps && bytesused && pts >= 0 && !time.hidden) {   // a hidden one must not take the place of the next that is shown
         const int64_t intervalUs = 1000000 / s->deliveryLimitFps;
         if (s->lastShownUs != INT64_MIN && pts >= s->lastShownUs && pts - s->lastShownUs < intervalUs) {
             handOverDropped(s, frame);
@@ -1320,7 +1408,7 @@ __attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t fra
         e.s32(cc(",err"), 0);
         e.u32(cc(",inf"), sync ? 0 : 1);
         e.uuid(cc(",uui"), buffer.uuid);
-        if (sendDemt(s, e, message, request, frame, sync)) vt_host_frames_out = vt_host_frames_out + 1;
+        if (sendDemt(s, e, message, request, frame, sync)) pictureOut(s);
         ++s->statOut;
         s->lastOutAt = mach_absolute_time();
         return true;
@@ -1362,13 +1450,13 @@ __attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t fra
     Writer e(message, sizeof message);
     e.header(cc("Demt"), FlagHostRequest, s->uuid, emit);
     e.s64(cc(",frm"), frame);
-    e.s32(cc(",err"), bytesused ? 0 : -12911);
+    e.s32(cc(",err"), bytesused || blank ? 0 : -12911);
     e.u32(cc(",inf"), sync ? 0 : 1);
     e.uuid(cc(",uui"), pixelBuffer);
     // An asynchronous frame's not waited for: the guest's answer to a Demt carries nothing this side uses (an answer no one
     // awaits is let go, see vt_host_message), and waiting for it was a round trip to the player's process for every
     // frame -- 40 ms a frame for the lock screen's (a background process), when it gave thousands of frames a second.
-    if (sendDemt(s, e, message, emit, frame, sync)) vt_host_frames_out = vt_host_frames_out + 1;
+    if (sendDemt(s, e, message, emit, frame, sync)) pictureOut(s);
     ++s->statOut;
     s->lastOutAt = mach_absolute_time();
     return false;
@@ -1378,6 +1466,7 @@ void forgetFrame(Session *s, int64_t frame) {
     IOLockLock(s->lock);
     for (unsigned i = 0; i < s->outstandingCount; ++i)
         if (s->outstanding[i] == frame) { s->outstanding[i] = s->outstanding[--s->outstandingCount]; break; }
+    s->failures = 0;
     IOLockUnlock(s->lock);
 }
 
@@ -1490,16 +1579,53 @@ void forgetDemt(Session *s, uint64_t request) {
     IOLockUnlock(s->lock);
 }
 
+// The dinvs that wait, answered: with `all` at once, otherwise if every Demt is. How many.
+unsigned answerCloses(Session *s, bool all) {
+    uint64_t requests[4];
+    unsigned count = 0;
+    IOLockLock(s->lock);
+    if (all || !s->openDemts) {
+        count = s->closeCount;
+        memcpy(requests, s->closeRequests, sizeof requests);
+        s->closeCount = 0;
+    }
+    IOLockUnlock(s->lock);
+    for (unsigned i = 0; i < count; ++i) {
+        Header h;
+        h.type = cc("dinv");
+        h.request = requests[i];
+        memcpy(h.uuid, s->uuid, 16);
+        replyStatus(s->client, h, 0);
+    }
+    return count;
+}
+
+// CloseMs after the first of them (freeSession waits for its end).
+void closeLimitOver(thread_call_param_t session, thread_call_param_t) {
+    Session *s = static_cast<Session *>(session);
+    if (answerCloses(s, true)) failed(110, int32_t(s->openDemts));
+}
+
+// A Demt answered, or one that did not go.
+void demtDone(Session *s) {
+    IOLockLock(s->lock);
+    if (s->openDemts) --s->openDemts;
+    IOLockUnlock(s->lock);
+    answerCloses(s, false);
+}
+
 // A Demt: for a synchronous frame waited for (as Apple's host does: the dfrm's reply after the Demt's), then the dfrm answered;
 // otherwise sent and not waited for (see emitFrame). Whether it went. `wait` false on the thread that takes the guest's
 // messages (the dfrm's own): the Demt's answer comes on it, waiting there only ever times out -- sent, then the dfrm answered.
+// Every Demt goes through here: a dinv waits till all are answered (closeLater).
 bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, int64_t frame, bool sync, bool wait) {
     if (!sync) {
         IOLockLock(s->lock);
         if (s->decodeOrder && s->sentDemtCount < 32) s->sentDemts[s->sentDemtCount++] = {request, mach_absolute_time()};
+        ++s->openDemts;
         IOLockUnlock(s->lock);
         const bool sent = sendToGuest(s->client, e, message);
-        if (!sent) forgetDemt(s, request);
+        if (!sent) { forgetDemt(s, request); demtDone(s); }
         releaseAsync(s);   // one frame fewer out (or none, till its Demt is answered)
         return sent;
     }
@@ -1507,10 +1633,33 @@ bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, i
     IOLockLock(s->lock);
     for (unsigned i = 0; i < s->syncReplyCount; ++i)
         if (s->syncReplies[i].frame == frame) s->syncReplies[i].demt = request;
+    ++s->openDemts;
     IOLockUnlock(s->lock);
-    const bool sent = wait ? hostRequest(s, e, message, request) : sendToGuest(s->client, e, message);
-    if (sent == wait) answerFrame(s, frame, 0);   // waited and answered; or never went (sent without waiting: its answer will)
+    bool sent = false;
+    const bool answered = wait && hostRequest(s, e, message, request, &sent);
+    if (!wait) sent = sendToGuest(s->client, e, message);
+    if (!sent) demtDone(s);
+    if (answered || !sent) answerFrame(s, frame, 0);
     return sent;
+}
+
+// The answer to a dinv waits till the guest has answered every Demt. VideoToolbox waits for each picture that it gave, and takes none any
+// more from the moment it has that answer: sent right behind the last pictures it overtook them, and VTDecompressionSessionInvalidate never
+// came back (the tablet, 2026-12-26). Not waited for here, see sendDemt. False: nothing to wait for (or too many wait), the caller answers.
+// Under the client's lock, as is all that frees the session.
+bool closeLater(Session *s, uint64_t request) {
+    IOLockLock(s->lock);
+    const bool later = s->openDemts && s->closeCount < sizeof s->closeRequests / sizeof s->closeRequests[0];
+    if (later) s->closeRequests[s->closeCount++] = request;
+    const bool first = later && s->closeCount == 1;
+    IOLockUnlock(s->lock);
+    if (first && !s->closeLimit) s->closeLimit = thread_call_allocate(closeLimitOver, s);
+    if (first && s->closeLimit) {
+        AbsoluteTime deadline;
+        clock_interval_to_deadline(CloseMs, kMillisecondScale, &deadline);
+        thread_call_enter_delayed(s->closeLimit, deadline);
+    }
+    return later;
 }
 
 // A frame handed over as dropped, no pixels (a frame the session skipped: a temporal layer above the kept ones, a frame of a
@@ -1531,7 +1680,8 @@ __attribute__((noinline)) void handOverDropped(Session *s, int64_t frame, bool w
 // The frames that never came out (a codec that dropped them, a decoder too small for the stream, a device session let go): each
 // handed over as dropped -- not failed: a failed frame kills the lock screen's player (11-04, an evicted session's). Not waited for, as emitFrame's Demt is not: each was a round trip to the player's process (40 ms for the lock screen's), and
 // the guest's answers cannot come while its thread is in a send to this side (selector 3) waiting for the worker.
-__attribute__((noinline)) void dropOutstanding(Session *s) {
+// `wait` as sendDemt's: false on the guest's own thread (a close), which gives up at the first that does not get across.
+__attribute__((noinline)) void dropOutstanding(Session *s, bool wait = true) {
     for (;;) {
         IOLockLock(s->lock);
         if (!s->outstandingCount) { IOLockUnlock(s->lock); return; }
@@ -1545,7 +1695,9 @@ __attribute__((noinline)) void dropOutstanding(Session *s) {
         e.s64(cc(",frm"), frame);
         e.s32(cc(",err"), 0);
         e.u32(cc(",inf"), (sync ? 0 : 1) | 2);   // kVTDecodeInfo_Asynchronous | kVTDecodeInfo_FrameDropped
-        if (sendDemt(s, e, message, request, frame, sync)) vt_host_frames_dropped = vt_host_frames_dropped + 1;
+        const bool sent = sendDemt(s, e, message, request, frame, sync, wait);
+        if (sent) vt_host_frames_dropped = vt_host_frames_dropped + 1;
+        else if (!wait) return;
         ++s->statDropped;
     }
 }
@@ -1610,17 +1762,8 @@ __attribute__((noinline)) bool feedInput(Session *s) {
         if (first)
             IOLog("vt %u keeps layers 0-%u of %u (%lld us)\n", s->v4l2, keptLayer(s),
                   s->temporalLayers, s->minStepUs);
-        uint8_t message[160];
-        const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
-        Writer e(message, sizeof message);
-        e.header(cc("Demt"), FlagHostRequest, s->uuid, request);
-        e.s64(cc(",frm"), input.frame);
-        e.s32(cc(",err"), 0);
-        e.u32(cc(",inf"), 1 | 2);   // kVTDecodeInfo_Asynchronous | kVTDecodeInfo_FrameDropped
-        if (sendToGuest(s->client, e, message)) {
-            vt_host_frames_dropped = vt_host_frames_dropped + 1;
-            vt_host_frames_skipped = vt_host_frames_skipped + 1;
-        }
+        handOverDropped(s, input.frame);
+        vt_host_frames_skipped = vt_host_frames_skipped + 1;
         IOLockLock(s->lock);
         return true;
     }
@@ -1628,7 +1771,7 @@ __attribute__((noinline)) bool feedInput(Session *s) {
     for (unsigned i = 0; i < OutputBuffers; ++i) if (!s->output[i].queued) { index = i; break; }
     if (index == OutputBuffers) return false;
     const Session::Input input = s->inputs[s->inputTail++ % MaxInputs];
-    s->frameTimes[uint64_t(input.frame) % FrameTimes] = {input.frame, input.ptsUs};
+    s->frameTimes[uint64_t(input.frame) % FrameTimes] = {input.frame, input.ptsUs, input.hidden, input.blank};
     s->output[index].queued = true;
     IOLockUnlock(s->lock);
     Mapped &out = s->output[index];
@@ -1655,10 +1798,31 @@ int decoderCommand(Session *s, uint32_t command) {
     return ioctl(s, IocDecoderCmd, cmd, sizeof cmd, sizeof cmd);
 }
 
+// The reply to the dfin that waits, if one does (the lock held, let go for the message).
+void replyFinish(Session *s) {
+    if (!s->finishWanted) return;
+    Header h;
+    h.type = cc("dfin");
+    memcpy(h.uuid, s->uuid, 16);
+    h.request = s->finishRequest;
+    s->finishWanted = false;
+    IOLockUnlock(s->lock);
+    replyStatus(s->client, h, 0);
+    IOLockLock(s->lock);
+}
+
+// When a dfin starts a drain in decode order.
+uint64_t finishDrainAt(const Session *s) {
+    uint64_t wait;
+    nanoseconds_to_absolutetime(uint64_t(FinishDrainMs) * 1000000, &wait);
+    return (s->backAt > s->lastInputAt ? s->backAt : s->lastInputAt) + wait;
+}
+
 __attribute__((noinline)) void answerFinish(Session *s) {
     if (!s->finishWanted) return;
-    // Every given frame fed and some still inside the codec: drain it (once per dfin).
-    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
+    // Every given frame fed and some still inside the codec: drain it (once per dfin), in decode order only if they do not come by themselves.
+    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline &&
+        (!s->decodeOrder || mach_absolute_time() >= finishDrainAt(s))) {
         s->draining = true;
         IOLockUnlock(s->lock);
         const int r = decoderCommand(s, DecCmdStop);
@@ -1683,23 +1847,29 @@ __attribute__((noinline)) void answerFinish(Session *s) {
         IOLockLock(s->lock);
         s->pendingFrames = 0;
     }
-    Header h;
-    h.type = cc("dfin");
-    memcpy(h.uuid, s->uuid, 16);
-    h.request = s->finishRequest;
-    s->finishWanted = false;
     s->finished = true;
-    IOLockUnlock(s->lock);
-    replyStatus(s->client, h, 0);
-    IOLockLock(s->lock);
+    replyFinish(s);
 }
 
-// A drain's end (its LAST buffer, or EOS): the decoder takes frames again.
+// The first frame after a drain: the decoder takes frames again (the lock held, let go for the command). Not at the drain's end already:
+// most often the session is let go then, or begins anew (beginsAnew).
+__attribute__((noinline)) bool goOn(Session *s) {
+    if (!s->drained || s->inputHead == s->inputTail) return false;
+    s->drained = false;
+    IOLockUnlock(s->lock);
+    const int r = decoderCommand(s, DecCmdStart);
+    if (r) failed(56, r);
+    IOLockLock(s->lock);
+    return true;
+}
+
+// A drain's end (its LAST buffer, or EOS): the decoder takes frames again (goOn).
 __attribute__((noinline)) void endDrain(Session *s) {
     int64_t *gone = static_cast<int64_t *>(IOMallocData(64 * sizeof(int64_t)));
     IOLockLock(s->lock);
-    const bool draining = s->draining;
+    const bool draining = s->draining;   // not a second time: EOS follows LAST
     s->draining = false;
+    if (draining) s->drained = true;
     unsigned goneCount = 0;
     if (draining) {
         for (unsigned i = 0; i < s->outstandingCount;) {
@@ -1713,12 +1883,9 @@ __attribute__((noinline)) void endDrain(Session *s) {
         s->pendingFrames = s->inputHead - s->inputTail;
     }
     IOLockUnlock(s->lock);
+    IOLockWakeup(s->lock, &s->drained, false);
     for (unsigned i = 0; i < goneCount; ++i) handOverDropped(s, gone[i]);
     if (gone) IOFreeData(gone, 64 * sizeof(int64_t));
-    if (draining) {
-        const int r = decoderCommand(s, DecCmdStart);
-        if (r) failed(56, r);
-    }
 }
 
 // Whether the session has nothing to do: no frame waiting to be fed, no dfin, no event. Frames may still be inside the codec,
@@ -1757,7 +1924,7 @@ bool evictNow(Session *s) {
             IOLockUnlock(s->lock);
             const int r = decoderCommand(s, DecCmdStop);
             IOLockLock(s->lock);
-            if (r) { failed(57, r); s->draining = false; return true; }
+            if (r) { failed(57, r); s->draining = false; s->evictDrainUntil = mach_absolute_time(); }   // now, and whoever asks again hears the same
         }
     }
     return mach_absolute_time() >= s->evictDrainUntil;
@@ -1776,7 +1943,7 @@ void workerMain(void *argument, wait_result_t) {
         IOLockLock(s->lock);
         for (;;) {
             if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
-            if (feedInput(s)) continue;
+            if (goOn(s) || feedInput(s)) continue;
             answerFinish(s);
             if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
             if (s->kept.idleBytes() && idleSince(s->lastInputAt, IdleCloseMs)) {   // paused: only what the slots hold stays wired
@@ -1791,7 +1958,9 @@ void workerMain(void *argument, wait_result_t) {
             // none for IdleCloseMs, let its device session go. Only the first now: the player opens the next clip's session ahead,
             // gives it its first frame (the clip's one sync sample) and nothing more for seconds -- closed then, it had nothing to
             // start again from (11-04). Sessions left open are makeRoom's.
-            if (sessionQuiet(s) && s->finished && !s->pendingFrames) {
+            // In decode order not at the dfin already, but once nothing came for IdleCloseMs: the player may only have waited for its
+            // pictures. One that does so all the time (waits) keeps it.
+            if (sessionQuiet(s) && s->finished && !s->pendingFrames && (!s->decodeOrder || (!s->waits && idleSince(s->lastInputAt, IdleCloseMs)))) {
                 idle = true;
                 break;
             }
@@ -1818,6 +1987,8 @@ void workerMain(void *argument, wait_result_t) {
                 if (s->lastInputAt + idleFor < deadline) deadline = s->lastInputAt + idleFor;
             }
             if (s->finishWanted && s->finishDeadline < deadline) deadline = s->finishDeadline;
+            if (s->finishWanted && s->decodeOrder && s->pendingFrames && !s->draining && s->inputHead == s->inputTail && finishDrainAt(s) < deadline)
+                deadline = finishDrainAt(s);
             if (s->evictDrainUntil && s->evictDrainUntil < deadline) deadline = s->evictDrainUntil;
             IOLockSleepDeadline(s->lock, &s->events, deadline, THREAD_UNINT);
         }
@@ -1826,25 +1997,21 @@ void workerMain(void *argument, wait_result_t) {
             // frame that is a sync sample starts a new one (queueFrame); those before it are dropped.
             const bool evicted = !idle;
             discardInputs(s, nullptr, 0);
-            if (s->outstandingCount) {
+            while (s->outstandingCount) {   // again for one that came while the lock was let go
                 IOLockUnlock(s->lock);
                 dropOutstanding(s);
                 IOLockLock(s->lock);
+                discardInputs(s, nullptr, 0);
             }
             s->pendingFrames = 0;
+            s->drained = false;
             s->idleClosed = true;
             s->resync = true;
             s->evict = false;
             s->evictDrainUntil = 0;
-            // A dfin still waiting: every frame is handed over now.
-            const bool finish = s->finishWanted;
-            Header h;
-            h.type = cc("dfin");
-            memcpy(h.uuid, s->uuid, 16);
-            h.request = s->finishRequest;
-            s->finishWanted = s->draining = false;
+            s->draining = false;
+            replyFinish(s);   // every frame is handed over now
             IOLockUnlock(s->lock);
-            if (finish) replyStatus(s->client, h, 0);
             if (evicted) logEnd(s, "let go");
             closeDevice(s);
             IOLockLock(s->lock);
@@ -1863,9 +2030,12 @@ void workerMain(void *argument, wait_result_t) {
             IOLockUnlock(s->lock);
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
             s->capture[e.index].queued = false;
+            s->backAt = mach_absolute_time();
             bool handedOver = false;
-            if (e.bytesused && !(e.flags & BufFlagError) && isOutstanding(s, e.sec)) {
-                handedOver = emitFrame(s, e.index, e.sec, e.bytesused);
+            const Session::FrameTime &given = s->frameTimes[uint64_t(e.sec) % FrameTimes];
+            const bool blank = !e.bytesused && given.frame == e.sec && given.blank;
+            if ((e.bytesused || blank) && !(e.flags & BufFlagError) && isOutstanding(s, e.sec)) {
+                handedOver = emitFrame(s, e.index, e.sec, e.bytesused, blank);
                 forgetFrame(s, e.sec);
                 IOLockLock(s->lock);
                 if (s->pendingFrames) --s->pendingFrames;
@@ -1900,13 +2070,16 @@ void workerMain(void *argument, wait_result_t) {
             // The device session is gone (the firmware failed it): let it go as when evicted, a new one at the next sync.
             failed(70, 0);
             IOLockLock(s->lock);
+            if (!s->evict) ++s->failures;   // not once more for its second error
             s->evict = true;
             IOLockUnlock(s->lock);
         }
     }
+    // A dfin that came while the device session was closed (the longer the larger its buffers): no one answers it after this thread.
+    while (s->finishWanted) replyFinish(s);
     s->workerRunning = false;
+    IOLockWakeup(s->lock, &s->workerRunning, false);   // before the lock is let go: after that the session may be freed
     IOLockUnlock(s->lock);
-    IOLockWakeup(s->lock, &s->workerRunning, false);
     thread_terminate(current_thread());
 }
 
@@ -1914,14 +2087,14 @@ void workerMain(void *argument, wait_result_t) {
 // The exchange VideoToolbox's ParavirtualizedVideoEncoder has with a host (recorded by replaying a guest's messages through
 // macOS's host session): +enc, esta (,vdi the size; the host sends Epba, the pixel buffers it takes), esup, eset/emul (the app's
 // properties: never before the esta, see settleEncoder), epfr, efrm (,frm ,pts ,dur ,uui and the frame's IOSurface; answered at
-// once, asynchronous), then for each coded
+// once, or once the encoder has caught up, see EncodeInFlight), then for each coded
 // frame Efds when the stream's parameter sets are new (,cod ,wdt ,hgt ,ext with the avcC/hvcC: the guest makes the description
 // and answers with it) and Eemt (,frm ,err ,efl ,uui and ,sbf the sample buffer: atoms sbuf{opts stia sdat nsmp ssiz fdsc{mdia
 // vdim codc extn{dict}} sary{aray{dict}}}, little endian inside, keys as strings or indices; a message to the guest is at most
 // 16 KiB, so a larger one goes in pieces flagged 0x10, the last with the request), ecfr (answered once every frame given is
 // handed over), einv, -enc. Over iris media's stateful encoder: OUTPUT tightly packed NV12, CAPTURE the bitstream (Annex B,
 // the parameter sets alone in a buffer of their own or before a key frame), V4L2_ENC_CMD_STOP to drain.
-void teardown(Session *s);
+void teardown(Session *s, bool ending = false);
 
 enum : uint32_t { IocEncoderCmd = 77, EncCmdStart = 0, EncCmdStop = 1, BufFlagKeyframe = 0x8 };
 constexpr uint32_t MaxGuestMessage = 16384;
@@ -2023,6 +2196,8 @@ void dictionaryLeaf(AtomOut &a, const char *key, uint32_t type, char kind, const
     plistLeaf(a, type, kind, data, n);
     a.end(entry);
 }
+
+bool releaseEncodes(Session *s, int32_t error = 0, unsigned most = EncodeInFlight);
 
 // Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
 __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint32_t size, bool key, int32_t error) {
@@ -2139,18 +2314,30 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
             IOLockUnlock(s->lock);
             vt_host_replies = vt_host_replies + 1;
             const bool queued = s->client->send(s->client->transport, message, length);
-            bool replied = false;
+            bool replied = false, stood = false;
             IOLockLock(s->lock);
             if (queued) {
-                AbsoluteTime deadline;
+                AbsoluteTime deadline, next, blocked, soon = 0;
                 clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
-                while (!s->replied && !s->stopping)
-                    if (IOLockSleepDeadline(s->lock, &s->replied, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+                clock_interval_to_deadline(EncodeReplyMs, kMillisecondScale, &next);
+                clock_interval_to_deadline(EncodeBlockedMs, kMillisecondScale, &blocked);
+                while (!s->replied && !s->stopping && mach_absolute_time() < deadline) {
+                    if (IOLockSleepDeadline(s->lock, &s->replied, next < deadline ? next : deadline, THREAD_UNINT) != THREAD_TIMED_OUT) continue;
+                    IOLockUnlock(s->lock);
+                    releaseEncodes(s, 0, EncodeLate);
+                    const unsigned most = mach_absolute_time() >= blocked ? EncodeFull : s->encOwnLock > 1 ? EncodeOwnLock : EncodeLate;
+                    if (most > EncodeLate && releaseEncodes(s, 0, most) && !soon) clock_interval_to_deadline(EncodeSoonMs, kMillisecondScale, &soon);
+                    clock_interval_to_deadline(EncodeReplyMs, kMillisecondScale, &next);
+                    IOLockLock(s->lock);
+                    stood = s->heldEncodeCount != 0;
+                }
                 replied = s->replied;
+                if (replied && stood) s->encOwnLock = 0;
+                else if (soon) s->encOwnLock = replied && mach_absolute_time() < soon ? s->encOwnLock + (s->encOwnLock < 2) : 0;
             }
             s->awaitedRequest = 0;
             IOLockUnlock(s->lock);
-            if (replied && !error) vt_host_frames_out = vt_host_frames_out + 1;
+            if (replied && !error) pictureOut(s);
             if (!replied) failed(83, int32_t(request));
             break;
         }
@@ -2181,20 +2368,25 @@ uint32_t effectiveEncoderBitrate(const Session *s) {
 
 void applyEncoderBitrate(Session *s) {
     if (!s || !s->open) return;
-    const uint32_t target = s->encBitrate ? s->encBitrate : s->encDataRateBps;
+    const uint32_t most = s->encSettings.mostBits ? s->encSettings.mostBits : ~0u;   // the level's
+    uint32_t target = s->encBitrate ? s->encBitrate : s->encDataRateBps;
+    if (effectiveEncoderBitrate(s) > most) target = most;
     if (target) (void)setEncControl(s, CidBitrate, target);
-    if (s->encPeakBitrate) (void)setEncControl(s, CidBitratePeak, s->encPeakBitrate);
+    if (s->encPeakBitrate) (void)setEncControl(s, CidBitratePeak, s->encPeakBitrate < most ? s->encPeakBitrate : most);
 }
 
-void applyEncoderProfileLevel(Session *s) {
-    if (!s || !s->open || s->outputStreaming) return;
+// The app's settings that the firmware takes only before its first buffer.
+EncoderSettings wantedSettings(const Session *s, bool tenBit) {
+    return encoderSettings(hevcSession(s), s->width, s->height, s->encExpectedRate ? s->encFps : 0, s->encProfileSet ? &s->encAsked : nullptr, tenBit, s->encEntropyMode,
+                           s->encBitrateMode == 1);
+}
+void applyEncoderSettings(Session *s) {
+    const EncoderSettings &e = s->encSettings;
     const bool hevc = hevcSession(s);
-    if (s->encProfileSet) (void)setEncControl(s, hevc ? CidHevcProfile : CidH264Profile, encoderProfile(hevc, s->encProfile, s->encTenBit));
-    const uint32_t level = s->encLevel >= 0 ? uint32_t(s->encLevel)
-                                            : (hevc ? autoHevcLevel(s->width, s->height, s->encFps)
-                                                    : autoH264Level(s->width, s->height, s->encFps));
-    (void)setEncControl(s, hevc ? CidHevcLevel : CidH264Level, level);
-    if (!hevc && s->encEntropyMode >= 0) (void)setEncControl(s, CidH264Entropy, uint32_t(s->encEntropyMode));
+    (void)setEncControl(s, hevc ? CidHevcProfile : CidH264Profile, e.profile);
+    (void)setEncControl(s, hevc ? CidHevcLevel : CidH264Level, e.level);
+    if (!hevc) (void)setEncControl(s, CidH264Entropy, e.cabac);
+    (void)setEncControl(s, CidBitrateMode, e.constantRate);
 }
 
 // The GOP the device opens with (IrisSession.c, QcomIrisCapGopSize): what a session with no key frame interval of its own
@@ -2239,7 +2431,7 @@ void applyEncoderColours(Session *s) {
 
 void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uint64_t valIdx) {
     if (!s || !key) return;
-    constexpr int64_t kMinBps = 100000, kMaxBps = 160000000;
+    constexpr int64_t kMinBps = 100000, kMaxBps = EncoderMostBits;
     if (!strcmp(key, "AverageBitRate")) {
         int64_t v = 0;
         if (bp.readInt64(valIdx, v) && v > 0) {
@@ -2256,7 +2448,6 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
             if (v > kMaxBps) v = kMaxBps;
             s->encBitrate = uint32_t(v);
             s->encBitrateMode = 1;
-            if (s->open) (void)setEncControl(s, CidBitrateMode, 1);
             applyEncoderBitrate(s);
         }
     } else if (!strcmp(key, "DataRateLimits")) {
@@ -2298,24 +2489,20 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
             if (v < kMinBps) v = kMinBps;
             if (v > kMaxBps) v = kMaxBps;
             s->encPeakBitrate = uint32_t(v);
-            if (s->open) (void)setEncControl(s, CidBitratePeak, s->encPeakBitrate);
+            applyEncoderBitrate(s);
         }
     } else if (!strcmp(key, "ProfileLevel")) {
         char val[64] = "";
         ProfileLevelSpec spec = {};
         if (bp.readString(valIdx, val, sizeof val) && parseProfileLevel(val, hevcSession(s), spec)) {
-            s->encProfile = spec.profile;
-            s->encLevel = spec.level;
+            s->encAsked = spec;
             s->encProfileSet = true;
-            s->encProfileLevelName = spec.canonical;
-            applyEncoderProfileLevel(s);
         }
     } else if (!strcmp(key, "H264EntropyMode")) {
         char val[16] = "";
         if (!hevcSession(s) && bp.readString(valIdx, val, sizeof val)) {
             if (!strcmp(val, "CAVLC")) s->encEntropyMode = 0;
             else if (!strcmp(val, "CABAC")) s->encEntropyMode = 1;
-            applyEncoderProfileLevel(s);
         }
     } else if (!strcmp(key, "MasteringDisplayColorVolume")) {
         if (hevcSession(s) && bp.readData(valIdx, s->encDisplay, sizeof s->encDisplay)) s->encDisplaySet = true;
@@ -2390,6 +2577,8 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
     }
 }
 
+void retireFrame(Session *s, Session::Frame *f);
+
 // The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 or P010, whose layout x420 has (the lock held, released for the copy).
 bool feedFrame(Session *s) {
     unsigned index = OutputBuffers;
@@ -2423,8 +2612,9 @@ bool feedFrame(Session *s) {
     const uint32_t stride = s->encStride, scanline = s->encScanline;
     const uint32_t uvScanlines = (((h + 1u) >> 1) + 15u) & ~15u;
     const uint32_t need = (stride * scanline + stride * uvScanlines + 4095u) & ~4095u;
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
-    IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
+    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kCopyMemory, s->client->task);
+    if (memory && memory->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(memory);   // not wired: nothing to complete() below
+    IOMemoryMap *map = memory ? memory->createMappingInTask(kernel_task, 0, kCopyMapping) : nullptr;
     const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
     if (surface && need <= out.length && (ten == s->encTenBit || widen) && view.plane[0].bytesPerRow >= w && view.plane[1].bytesPerRow >= w) {
         const auto line = [w, widen](uint8_t *to, const uint8_t *from) {
@@ -2454,7 +2644,16 @@ bool feedFrame(Session *s) {
     b.plane.bytesused = need;
     const int r = queueBuffer(s, b, out);
     IOLockLock(s->lock);
-    if (r) { failed(85, r); out.queued = false; }
+    if (r) {
+        // The device did not take it, so no coded picture will come for it.
+        failed(85, r);
+        out.queued = false;
+        IOLockUnlock(s->lock);
+        emitEncoded(s, *f, nullptr, 0, false, -12911);
+        retireFrame(s, f);
+        releaseEncodes(s);
+        IOLockLock(s->lock);
+    }
     return true;
 }
 
@@ -2467,9 +2666,24 @@ Session::Frame *findFrame(Session *s, int64_t frame) {
 // A frame handed over: out of the ring (whose tail moves past every frame handed over).
 void retireFrame(Session *s, Session::Frame *f) {
     IOLockLock(s->lock);
+    s->encStalled = false;
+    if (s->encDrainAt) clock_interval_to_deadline(EncodeKeptMs, kMillisecondScale, &s->encDrainAt);
     f->frame = INT64_MIN;
     while (s->frameTail != s->frameHead && s->frames[s->frameTail % 64].frame == INT64_MIN) ++s->frameTail;
     IOLockUnlock(s->lock);
+}
+
+// A coded CAPTURE buffer that is no use: the encoder says that the picture is spoilt, or there is nothing in it. No other comes for this
+// frame. It is handed over with an error; kept in the ring it would count as one the encoder still has.
+void lostPicture(Session *s, int64_t frame) {
+    IOLockLock(s->lock);
+    Session::Frame *f = findFrame(s, frame);
+    IOLockUnlock(s->lock);
+    if (!f) return;
+    failed(112, int32_t(frame));
+    emitEncoded(s, *f, nullptr, 0, false, -12911);
+    retireFrame(s, f);
+    releaseEncodes(s);
 }
 
 // One SEI message with its length before it, as the samples carry their NAL units.
@@ -2544,6 +2758,7 @@ __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t 
         if (avccSize > 0u && (f->attachDpb || s->encDpbEnabled)) avccSize = vtwire::appendFillerNal(avcc, avccSize, capacity, hevc);
         emitEncoded(s, *f, avcc, avccSize, key, 0);
         retireFrame(s, f);
+        releaseEncodes(s);
     }
     IOFree(avcc, capacity);
 }
@@ -2553,22 +2768,33 @@ int encoderCommand(Session *s, uint32_t command) {
     return ioctl(s, IocEncoderCmd, cmd, sizeof cmd, sizeof cmd);
 }
 
-// ecfr's answer, once every frame given is handed over: a codec that keeps frames back is drained; at the deadline the frames
-// still out are handed over dropped. The lock held.
-void answerEncodeFinish(Session *s) {
-    if (!s->finishWanted) return;
-    bool fedAll = true;
-    for (unsigned i = s->frameTail; i != s->frameHead; ++i) if (!s->frames[i % 64].fed) fedAll = false;
-    const bool pending = s->frameTail != s->frameHead;
-    if (pending && fedAll && !s->draining && mach_absolute_time() < s->finishDeadline) {
-        s->draining = true;
-        IOLockUnlock(s->lock);
-        const int r = encoderCommand(s, EncCmdStop);
+void answerEncode(Client *c, const uint8_t *uuid, uint64_t request, int32_t error) {
+    uint8_t buffer[128];
+    Writer w(buffer, sizeof buffer);
+    w.header(cc("efrm"), FlagReply, uuid, request);
+    w.s32(cc(",err"), error);
+    w.u32(cc(",inf"), 1);
+    sendToGuest(c, w, buffer);
+}
+
+// The efrms held, the oldest first, answered while no more than `most` frames are in the encoder; whether there was one. The lock not held.
+bool releaseEncodes(Session *s, int32_t error, unsigned most) {
+    for (bool any = false;; any = true) {
         IOLockLock(s->lock);
-        if (r) { failed(87, r); s->draining = false; }
-        return;
+        const bool found = s->heldEncodeCount && s->frameHead - s->frameTail <= most;
+        const uint64_t request = s->heldEncodes[0].request;
+        if (found) {
+            --s->heldEncodeCount;
+            for (unsigned i = 0; i < s->heldEncodeCount; ++i) s->heldEncodes[i] = s->heldEncodes[i + 1];
+        }
+        IOLockUnlock(s->lock);
+        if (!found) return any;
+        answerEncode(s->client, s->uuid, request, error);
     }
-    if (pending && mach_absolute_time() < s->finishDeadline) return;
+}
+
+// Every frame still out handed over with an error, in the order given. The lock held, released for each.
+void handBackFrames(Session *s) {
     while (s->frameTail != s->frameHead) {
         Session::Frame f = s->frames[s->frameTail % 64];
         ++s->frameTail;
@@ -2577,6 +2803,41 @@ void answerEncodeFinish(Session *s) {
         emitEncoded(s, f, nullptr, 0, false, -12911);
         IOLockLock(s->lock);
     }
+    IOLockUnlock(s->lock);
+    releaseEncodes(s);
+    IOLockLock(s->lock);
+}
+
+// ecfr's answer, once every frame given is handed over; at the deadline those still out are handed over dropped. The encoder codes what it has
+// without being told to, so it is waited for. A drain is only for one that keeps frames back: it ends the stream for the firmware, the next picture
+// is a key frame and the rate control begins anew. A program that finishes after every frame got nothing but key frames, at 19 Mbit/s for the 1 it
+// had asked for. The lock held.
+void answerEncodeFinish(Session *s) {
+    if (!s->finishWanted) return;
+    bool fedAll = true;
+    for (unsigned i = s->frameTail; i != s->frameHead; ++i) if (!s->frames[i % 64].fed) fedAll = false;
+    const bool pending = s->frameTail != s->frameHead;
+    const uint64_t now = mach_absolute_time();
+    const bool silent = s->encDrainAt && now >= s->encDrainAt;
+    if (silent) s->encDrainAt = 0;
+    if (silent && !fedAll) clock_interval_to_deadline(EncodeKeptMs, kMillisecondScale, &s->encDrainAt);
+    if (silent && pending && fedAll && !s->draining && now < s->finishDeadline) {
+        s->draining = true;
+        vt_host_encoder_drains = vt_host_encoder_drains + 1;
+        IOLockUnlock(s->lock);
+        const int r = encoderCommand(s, EncCmdStop);
+        IOLockLock(s->lock);
+        if (r) { failed(87, r); s->draining = false; }
+        return;
+    }
+    if (pending && mach_absolute_time() < s->finishDeadline) return;
+    // As for a decoder (answerFinish): the deadline is for a stuck device or guest, not for a slow one that still takes frames.
+    if (pending && s->frameHead - s->frameTail < s->pendingAtDeadline) {
+        s->pendingAtDeadline = s->frameHead - s->frameTail;
+        clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+        return;
+    }
+    handBackFrames(s);
     Header h;
     h.type = cc("ecfr");
     memcpy(h.uuid, s->uuid, 16);
@@ -2591,6 +2852,8 @@ void endEncodeDrain(Session *s) {
     IOLockLock(s->lock);
     const bool draining = s->draining;
     s->draining = false;
+    // Frames given since the stop may be kept back as well.
+    if (draining && s->finishWanted) clock_interval_to_deadline(EncodeKeptMs, kMillisecondScale, &s->encDrainAt);
     IOLockUnlock(s->lock);
     if (draining) {
         const int r = encoderCommand(s, EncCmdStart);
@@ -2598,19 +2861,46 @@ void endEncodeDrain(Session *s) {
     }
 }
 
+// The worker with nothing to do: until an event, a frame, or the first of its three deadlines (the lock held, released for the answers).
+void encoderSleep(Session *s) {
+    uint64_t until = s->finishWanted ? s->finishDeadline : ~0ull;
+    if (s->finishWanted && s->encDrainAt && s->encDrainAt < until) until = s->encDrainAt;
+    if (s->heldEncodeCount) {
+        if (mach_absolute_time() >= s->heldEncodes[0].until) {
+            s->encStalled = true;
+            IOLockUnlock(s->lock);
+            failed(99, 0);
+            releaseEncodes(s, 0, ~0u);
+            IOLockLock(s->lock);
+            return;
+        }
+        if (s->heldEncodes[0].until < until) until = s->heldEncodes[0].until;
+    }
+    if (until == ~0ull) IOLockSleep(s->lock, &s->events, THREAD_UNINT);
+    else IOLockSleepDeadline(s->lock, &s->events, until, THREAD_UNINT);
+}
+
 void encoderWorkerMain(void *argument, wait_result_t) {
     Session *s = static_cast<Session *>(argument);
     for (;;) {
         IOLockLock(s->lock);
         for (;;) {
-            if (s->stopping || s->eventHead != s->eventTail) break;
+            if (s->stopping || s->eventHead != s->eventTail || (s->deviceFailed && !s->encFailed)) break;
             if (feedFrame(s)) continue;
             answerEncodeFinish(s);
-            if (s->stopping || s->eventHead != s->eventTail) break;
-            if (s->finishWanted) IOLockSleepDeadline(s->lock, &s->events, s->finishDeadline, THREAD_UNINT);
-            else IOLockSleep(s->lock, &s->events, THREAD_UNINT);
+            if (s->stopping || s->eventHead != s->eventTail || (s->deviceFailed && !s->encFailed)) break;
+            encoderSleep(s);
         }
         if (s->stopping) break;
+        if (s->deviceFailed && !s->encFailed) {
+            // The app learns of it at once and can make a new session: nothing given to this one comes out any more.
+            s->encFailed = true;
+            s->draining = false;
+            handBackFrames(s);
+            IOLockUnlock(s->lock);
+            failed(89, 0);
+            continue;
+        }
         const Event e = s->events[s->eventTail++ % 64];
         IOLockUnlock(s->lock);
         if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < OutputBuffers) {
@@ -2620,12 +2910,11 @@ void encoderWorkerMain(void *argument, wait_result_t) {
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
             s->capture[e.index].queued = false;
             if (e.bytesused && !(e.flags & BufFlagError)) handleCoded(s, e.index, e.bytesused, e.flags, e.sec);
+            else if (e.bytesused || !(e.flags & BufFlagLast)) lostPicture(s, e.sec);   // an empty one with the last flag only ends a drain
             if (e.flags & BufFlagLast) endEncodeDrain(s);
             requeueCapture(s, e.index);
         } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
             endEncodeDrain(s);
-        } else if (e.kind == MediaEvtError) {
-            failed(89, 0);
         }
     }
     s->workerRunning = false;
@@ -2655,10 +2944,10 @@ __attribute__((noinline)) void encoderPixelBufferAttributes(Session *s) {
 }
 
 // The encoder's iris media session, both queues streaming, with the properties known so far.
-int openEncoder(Session *s, uint32_t width, uint32_t height, bool tenBit) {
-    teardown(s);
+int startEncoderDevice(Session *s, uint32_t width, uint32_t height, bool tenBit) {
     s->width = width;
     s->height = height;
+    s->encSettings = wantedSettings(s, tenBit);
     s->encTenBit = tenBit;
     s->encStride = ((width + 127u) & ~127u) << (s->encTenBit ? 1 : 0);
     s->encScanline = (height + 31u) & ~31u;
@@ -2701,11 +2990,9 @@ int openEncoder(Session *s, uint32_t width, uint32_t height, bool tenBit) {
     r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
     if (r) { failed(92, r); return -12911; }
     if (f.planes[0].bytesperline >= s->encStride) s->encStride = f.planes[0].bytesperline;
-    // Apply profile/level/entropy, rate control, GOP & B-frame controls configured via eset/emul before STREAMON.
-    applyEncoderProfileLevel(s);
+    applyEncoderSettings(s);
     applyEncoderColours(s);
     (void)setEncControl(s, CidBFrames, 0);
-    (void)setEncControl(s, CidBitrateMode, s->encBitrateMode);
     applyEncoderBitrate(s);
     applyEncoderFrameRate(s);
     applyEncoderGop(s);
@@ -2734,17 +3021,30 @@ int openEncoder(Session *s, uint32_t width, uint32_t height, bool tenBit) {
     s->workerRunning = true;
     if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return -12904; }
     thread_deallocate(s->worker);
-    encoderPixelBufferAttributes(s);
+    const uint32_t pixels[3] = {width, height, tenBit};
+    if (memcmp(pixels, s->encPixels, sizeof pixels)) {   // VideoToolbox makes a new pool of pixel buffers at each one
+        memcpy(s->encPixels, pixels, sizeof pixels);
+        encoderPixelBufferAttributes(s);
+    }
     trace("encoder session %u %ux%u %c%c%c%c bps=%u gop=%u prof=%s", s->v4l2, width, height, s->codec >> 24, s->codec >> 16,
           s->codec >> 8, s->codec, effectiveEncoderBitrate(s), s->encGopFrames,
-          s->encProfileLevelName ? s->encProfileLevelName : "default");
+          s->encProfileSet ? s->encAsked.canonical : "default");
     return 0;
+}
+
+// A start that fails half way leaves nothing open: frames would be queued for a device that does not run.
+int openEncoder(Session *s, uint32_t width, uint32_t height, bool tenBit) {
+    teardown(s);
+    const int r = startEncoderDevice(s, width, height, tenBit);
+    if (r) teardown(s);
+    s->encStartFailed = r != 0;
+    return r;
 }
 
 // The same at the depth the app's profile asks for, or with eight bits where the driver cannot start with ten (openAtDepth).
 int openEncoderAtDepth(Session *s, uint32_t width, uint32_t height) {
     const bool before = s->encTenRefused;
-    const int r = openAtDepth(hevcSession(s), s->encProfileSet ? s->encProfile : 0, s->encTenRefused,
+    const int r = openAtDepth(hevcSession(s), s->encAsked.profile, s->encTenRefused,
                               [s, width, height](bool tenBit) { return openEncoder(s, width, height, tenBit); });
     if (s->encTenRefused != before)
         IOLog("vt: encoder %ux%u: no start with 10 bits (stage %u: %d), encodes 8\n", width, height, vt_host_error_stage, vt_host_error_value);
@@ -2762,15 +3062,21 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     return openEncoderAtDepth(s, width, height);
 }
 
-// Before the first frame (epfr, which VideoToolbox sends ahead of it, or the frame itself): the session started again if the app
-// asked for another depth since the esta (encoderDepthMoved). Its Epba tells the guest the frames it takes now.
+// Before the first frame (epfr, which VideoToolbox sends ahead of it, or the frame itself): the session started again if the app's
+// settings since the esta make another stream (encoderMoved). Its Epba tells the guest the frames it takes now.
 int settleEncoder(Session *s) {
-    const bool wanted = encoderWantsTenBit(hevcSession(s), s->encProfileSet ? s->encProfile : 0, s->encTenRefused);
-    return encoderDepthMoved(s->outputStreaming, s->frameHead, s->encTenBit, wanted) ? openEncoderAtDepth(s, s->width, s->height) : 0;
+    const EncoderSettings wanted = wantedSettings(s, encoderWantsTenBit(hevcSession(s), s->encAsked.profile, s->encTenRefused));
+    if (!s->encStartFailed && !encoderMoved(s->outputStreaming, s->frameHead, s->encSettings, wanted)) return 0;
+    IOLockLock(s->lock);
+    answerEncodeFinish(s);   // the worker may not have come to it yet, and it goes with this start
+    IOLockUnlock(s->lock);
+    return openEncoderAtDepth(s, s->width, s->height);
 }
 
-// efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker.
-int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
+// efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker. EncodeDeferred: the answer is held. Never a
+// wait here: the worker hands each frame over with a request, and the guest answers that through this very call.
+constexpr int EncodeDeferred = 1;
+int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount, uint64_t request) {
     if (!encoderOffered()) return -12903;
     if (const int r = settleEncoder(s)) return r;
     int64_t frame = 0;
@@ -2830,6 +3136,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     IOLockUnlock(s->surfaceLock);
     if (!surface) { failed(97, int32_t(surfaces[0])); return -12902; }
     IOLockLock(s->lock);
+    if (s->encFailed) { IOLockUnlock(s->lock); return -12911; }
     if (s->frameHead - s->frameTail >= 64) { IOLockUnlock(s->lock); failed(98, 0); return -12911; }
     Session::Frame &f = s->frames[s->frameHead++ % 64];
     f.frame = frame;
@@ -2842,10 +3149,16 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     f.forceKeyFrame = forceKeyFrame;
     f.attachDpb = attachDpb;
     f.nonRefFrame = nonRefFrame;
+    const bool held = s->frameHead - s->frameTail > EncodeInFlight && s->heldEncodeCount < MaxHeldEncodes && s->workerRunning && !s->encStalled;
+    if (held) {
+        Session::HeldEncode &h = s->heldEncodes[s->heldEncodeCount++];
+        h.request = request;
+        clock_interval_to_deadline(EncodeStallMs, kMillisecondScale, &h.until);
+    }
     IOLockUnlock(s->lock);
     IOLockWakeup(s->lock, &s->events, false);
     vt_host_frames_in = vt_host_frames_in + 1;
-    return 0;
+    return held ? EncodeDeferred : 0;
 }
 
 // --- Requests from the guest -----------------------------------------------------------------------------------------------
@@ -2862,18 +3175,25 @@ void closeDevice(Session *s) {
         if (s->outputStreaming) ioctl(s, IocStreamoff, &type, 4, 0);
         type = TypeCaptureMplane;
         if (s->captureStreaming) ioctl(s, IocStreamoff, &type, 4, 0);
+        unregisterSession(s);
+        iris_media_close(s->device, s->v4l2);
+        // The device is done with every buffer only now: a STREAMOFF that failed gave none back.
         for (Mapped &m : s->output) unmapBuffer(s, m);
         if (s->direct) giveSurfacesBack(s);
         for (Mapped &m : s->capture) unmapBuffer(s, m);
-        unregisterSession(s);
-        iris_media_close(s->device, s->v4l2);
         if (vt_host_kept) s->kept.releaseAll(*vt_host_kept);   // after it: till then the device may write to one
+        // What it still said, an error after an error, the next device session's worker would take for that one's.
+        IOLockLock(s->lock);
+        s->eventTail = s->eventHead;
+        IOLockUnlock(s->lock);
     }
     s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = s->streamChange = false;
     s->captureCount = 0;
 }
 
-void teardown(Session *s) {
+// The device session closed, the session as new. `ending`: VideoToolbox closes it (dinv). It waits for every picture it gave, so those it
+// has not got back are handed over as dropped then.
+void teardown(Session *s, bool ending) {
     if (s->workerRunning) {
         IOLockLock(s->lock);
         s->stopping = true;
@@ -2883,14 +3203,16 @@ void teardown(Session *s) {
         IOLockUnlock(s->lock);
         s->stopping = false;
     }
+    releaseEncodes(s, -12903, ~0u);
     closeDevice(s);
+    if (ending) dropOutstanding(s, false);
     s->decodeOrder = false;
     s->sentDemtCount = 0;
     s->idleClosed = s->finished = s->evict = s->resync = false;
     s->evictDrainUntil = 0;
     s->idleDrained = false;
     s->statIn = s->statOut = s->statDropped = 0;
-    s->lastOutAt = 0;
+    s->lastOutAt = s->backAt = 0;
     s->shed = 0;
     s->shedAfter = 0;
     while (s->inputTail != s->inputHead) {
@@ -2903,10 +3225,14 @@ void teardown(Session *s) {
     for (Session::FrameTime &t : s->frameTimes) t = {-1, -1};
     s->lastInputUs = INT64_MIN;
     s->minStepUs = INT64_MAX;
+    s->waits = false;
+    s->sinceFinish = 0;
     s->steps = 0;
     s->skipLogged = false;
     s->frameHead = s->frameTail = 0;
-    s->finishWanted = s->draining = false;
+    s->finishWanted = s->draining = s->drained = s->encFailed = s->encStalled = s->deviceFailed = false;
+    s->encOwnLock = 0;
+    s->encDrainAt = 0;
     if (s->surfaces || s->lockResultBuf) {
         IOLockLock(s->surfaceLock);
         if (s->surfaces) {
@@ -3256,13 +3582,14 @@ void clearReplay(Session *s) {
 void replayInputs(Session *s) {
     for (unsigned i = 0; i < s->replayCount; ++i) {
         const Session::Saved &saved = s->replay[i];
+        if (s->codec == cc("av01")) (void)vthidden::av1Plan(saved.bytes, saved.size, s->av1);   // the stream's own sequence header, which may not be av1C's
         const uint32_t prefix = configurationBefore(s->parametersSent, s->codec, saved.bytes, saved.size, s->parameterSetsSize);
         uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(prefix + saved.size));
         if (!bytes) return;
         if (prefix) memcpy(bytes, s->parameterSets, prefix);
         memcpy(bytes + prefix, saved.bytes, saved.size);
         s->parametersSent = true;
-        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, prefix + saved.size, prefix + saved.size, saved.ptsUs, saved.tid};
+        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, prefix + saved.size, prefix + saved.size, saved.ptsUs, saved.tid, false, false};
     }
 }
 
@@ -3281,20 +3608,40 @@ void keepStartMessage(Session *s, const uint8_t *m, uint32_t n) {
     s->startSize = n;
 }
 
+// A session that no message finds any more. Its closeLimit goes first: if it runs just now, its end is waited for (it takes no lock of the
+// client's). The kernel does not wait when it cancelled one that was still to come (a second dinv's, thread_call.c), so it is asked till
+// there is none. A dinv that still waits is answered.
+void freeSession(Session *s) {
+    if (s->closeLimit) {
+        while (thread_call_cancel_wait(s->closeLimit)) {}
+        thread_call_free(s->closeLimit);
+    }
+    answerCloses(s, true);
+    IOLockFree(s->lock);
+    IOLockFree(s->surfaceLock);
+    forgetStartMessage(s);
+    delete s;
+}
+
 int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh = true);
 
 // A frame for a session whose device session went idle (workerMain): a new one, started as the last dsta did. A stream goes on
 // from a sync sample after a dfin (a seek, a loop); a frame before one decodes wrong until the next.
-void resumeSession(Session *s) {
-    if (!s->startMessage) return;
+bool resumeSession(Session *s) {
+    if (!s->startMessage) return false;
     // The same stream: the layers kept stay as they were (frames above them were never given, and nothing can refer to them).
     const int64_t minStepUs = s->minStepUs, lastInputUs = s->lastInputUs;
     const unsigned steps = s->steps;
+    const bool waits = s->waits;
+    const unsigned sinceFinish = s->sinceFinish;
     const int error = startSession(s, s->startMessage, s->startSize, false);
     if (error) failed(90, error);
     s->minStepUs = minStepUs;
     s->lastInputUs = lastInputUs;
     s->steps = steps;
+    s->waits = waits;
+    s->sinceFinish = sinceFinish;
+    return !error;
 }
 
 // Room for `self`'s device session (deviceRoom): the least recently fed other sessions told to let
@@ -3319,11 +3666,12 @@ bool makeRoom(Session *self, bool force = false) {
             const bool drainable = s->outstandingCount <= EvictFrames && s->inputHead == s->inputTail;
             if (drainable && (!oldestDone || s->lastInputAt < oldestDone->lastInputAt)) oldestDone = s;
             // Of those idle for EvictIdleMs with every frame fed and at most EvictFrames to come out (drained before it goes),
-            // one whose stream finished (dfin) first, then the least recently fed. Not one with more: the player reads a clip in
+            // one whose stream finished (dfin, and not a player that only waits) first, then the least recently fed. Not one with more: the player reads a clip in
             // at once and shows it over seconds -- the clip on screen, cut (11-04: its frames failed, the player killed).
+            const auto done = [](const Session *t) { return t->finished && !t->waits; };
             if (now - s->lastInputAt >= idleTicks && drainable &&
-                (!oldestIdle || (s->finished && !oldestIdle->finished) ||
-                 (s->finished == oldestIdle->finished && s->lastInputAt < oldestIdle->lastInputAt)))
+                (!oldestIdle || (done(s) && !done(oldestIdle)) ||
+                 (done(s) == done(oldestIdle) && s->lastInputAt < oldestIdle->lastInputAt)))
                 oldestIdle = s;
         }
         // Never one with more than EvictFrames still to hand over, but for a device refusal: the player shows a clip seconds
@@ -3375,6 +3723,7 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     trace("vt configuration: codec %08x NAL bytes %u length %u temporal layers %u delivery limit %u",
           d.codec, s->parameterSetsSize, s->nalLength, s->temporalLayers, s->deliveryLimitFps);
     teardown(s);
+    if (fresh) { s->begun = false; s->failures = 0; }
     s->lastInputAt = mach_absolute_time();
     s->width = d.width;
     s->height = d.height;
@@ -3468,7 +3817,7 @@ bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
         return !showExisting && !interFrame;
     }
     if (s->codec == cc("av01")) {
-        if (s->statIn == 0) return true;
+        if (!s->begun) return true;
         return av1HasSequenceHeader(p, end);
     }
     while (uint32_t(end - p) > s->nalLength) {
@@ -3530,9 +3879,56 @@ int refuseFrame(Session *s, int64_t frame, int32_t error) {
     return error;
 }
 
+// Whether a sync sample comes after a drain, into a device session still open: it gets a new one, like every jump that comes after the
+// worker has let the old one go (workerMain; that takes it a few milliseconds, and most players are slower). Told to go on instead
+// (DEC_CMD_START), the firmware keeps the motion vector buffers of the pictures that were references when the drain ended. It has 7 of them
+// for 1080p HEVC: with two gone the sixth picture waited for one for ever, and the film stood still ("No colmv buffer available" in its
+// log). A drain under way is waited for first, no longer than an evicted session's, and not while the worker waits for the guest: its answer
+// comes on this thread. One that does not end by then may never end (the firmware says nothing any more), and no frame is fed till it does:
+// the worker lets the device session go at once then, as an evicted one's, with what is still inside handed over as dropped. Without its
+// start message a session cannot begin anew (keepStartMessage had no memory).
+// `jump`: it comes after a dfin and does not go on with the stream (goesOn): the same without a drain, as the device session is not closed at
+// the dfin any more. Pictures that belong before the sync sample would be decoded with those of the old place.
+__attribute__((noinline)) bool beginsAnew(Session *s, bool jump) {
+    if (!vt_host_anew && !jump) return false;
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(EvictDrainMs, kMillisecondScale, &deadline);
+    IOLockLock(s->lock);
+    while (s->draining && s->workerRunning && !s->stopping && (!s->awaitedRequest || s->replied) && mach_absolute_time() < deadline) {
+        AbsoluteTime soon;   // who else ends a drain wakes nobody
+        clock_interval_to_deadline(20, kMillisecondScale, &soon);
+        IOLockSleepDeadline(s->lock, &s->drained, soon < deadline ? soon : deadline, THREAD_UNINT);
+    }
+    if (s->draining && s->workerRunning && !s->stopping) {
+        s->evict = true;
+        s->evictDrainUntil = mach_absolute_time();   // it had its time to drain (evictNow)
+        IOLockWakeup(s->lock, &s->events, false);
+        IOLockWakeup(s->lock, &s->replied, false);
+        while (s->workerRunning) IOLockSleep(s->lock, &s->workerRunning, THREAD_UNINT);
+        IOLockUnlock(s->lock);
+        return true;
+    }
+    const bool anew = s->startMessage && (s->drained || jump) && !s->idleClosed && s->inputHead == s->inputTail && !s->outstandingCount && s->lastInputAt >= s->resumeAfter;
+    if (anew) s->idleClosed = s->resync = true;
+    IOLockUnlock(s->lock);
+    return anew;
+}
+
+// Whether a sync sample after a dfin goes on with the stream. It is shown after everything given before it, and at most 16 pictures are shown
+// between two that follow each other in decode order. A step of less than a second counts as going on whatever the period: a jump that short leaves out
+// pictures the player does not show either. Without times (ffmpeg, which leaves out by itself what a jump makes undecodable) nobody can tell:
+// then it goes on if the player waits every few frames, and a whole clip before the dfin was read to its end.
+bool goesOn(const Session *s, const Atom &sbuf) {
+    const int64_t at = presentationUs(sbuf);
+    if (at < 0 || s->lastInputUs == INT64_MIN) return s->sinceFinish <= MaxReplay;
+    const int64_t step = at - s->lastInputUs;
+    return step > 0 && (step < 1000000 || (s->steps && step / 17 <= s->minStepUs));
+}
+
 int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     IOLockLock(s->lock);   // the worker's idle close reads them
     s->lastInputAt = mach_absolute_time();
+    const bool afterFinish = s->finished;
     s->finished = false;
     s->idleDrained = false;
     IOLockUnlock(s->lock);
@@ -3546,6 +3942,14 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         return named ? refuseFrame(s, frame, -12902) : -12902;
     }
     const bool sync = syncSample(s, sdat.body, sdat.body + sdat.size);
+    s->begun = true;
+    const bool on = !sync || goesOn(s, sbuf);
+    if (afterFinish) {
+        s->waits = on;
+        s->sinceFinish = 0;
+    }
+    if (++s->sinceFinish > MaxReplay) s->waits = false;
+    if (sync) beginsAnew(s, afterFinish && !on);
     // Its device session let go, or behind: nothing till a sync sample, which (re)starts the device session as the dsta did.
     // A session let go with every frame since its last sync sample kept starts again at any frame, from those.
     if (s->resync) {
@@ -3554,9 +3958,8 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             vt_host_frames_in = vt_host_frames_in + 1;
             return 0;
         }
-        if (s->idleClosed) {
-            if (s->lastInputAt >= s->resumeAfter) resumeSession(s);
-            if (!s->outputStreaming) {   // the device would not: a sync sample a second later tries again
+        if (s->idleClosed && (sync || s->failures < MaxFailures || !(s->replayCount & (s->replayCount - 1)))) {   // otherwise the frame is only kept, below
+            if (s->lastInputAt < s->resumeAfter || !resumeSession(s)) {   // the device would not: a sync sample a second later tries again
                 s->idleClosed = s->resync = true;
                 if (s->lastInputAt >= s->resumeAfter) {
                     uint64_t second;
@@ -3575,9 +3978,11 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             IOLog("vt %u again at %lld (%u replayed)\n", s->v4l2, frame,
                   sync ? 0 : s->replayCount);
         }
-        s->resync = false;
+        IOLockLock(s->lock);
+        if (!s->idleClosed) s->resync = false;   // otherwise its worker has let the new one go already: the next frame starts another
+        IOLockUnlock(s->lock);
     }
-    if (!s->outputStreaming) return refuseFrame(s, frame, -12902);
+    if (!s->outputStreaming && !s->resync) return refuseFrame(s, frame, -12902);
     const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
     if (!bytes) return refuseFrame(s, frame, -12904);
@@ -3590,11 +3995,17 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
     // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
     uint8_t tid = 0;
+    bool hidden = false, blank = false;
     if (rawBitstreamSession(s)) {
-        /* AV1 (OBU) and VP9 (uncompressed/compressed frame) are passed verbatim without Annex B start codes! */
-        if (at + sdat.size <= capacity) {
-            memcpy(bytes + at, sdat.body, sdat.size);
-            at += sdat.size;
+        /* AV1 (OBU) and VP9 (uncompressed/compressed frame) are passed without Annex B start codes; behind a hidden picture on its own
+         * goes the request to show it (VtHidden.h) */
+        if (at + sdat.size + vthidden::MaxExtra <= capacity) {
+            const bool av1 = s->codec == cc("av01");
+            const vthidden::Plan plan = av1 ? vthidden::av1Plan(sdat.body, sdat.size, s->av1) : vthidden::vp9Plan(sdat.body, sdat.size);
+            blank = plan.kind == vthidden::Sample::Blank;
+            hidden = plan.kind != vthidden::Sample::Shows;
+            if (hidden) vt_host_frames_hidden = vt_host_frames_hidden + 1;
+            at += vthidden::withShow(bytes + at, sdat.body, sdat.size, plan, av1);
         } else {
             failed(7, int32_t(sdat.size));
         }
@@ -3669,7 +4080,16 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             clearReplay(s);
         }
     }
-    s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid};
+    if (s->resync) {
+        // It has no device session: let go since the look at it above, or none is started yet (MaxFailures). No worker takes a frame then, and left
+        // for one all the same VideoToolbox waited for it for ever. A later frame starts a device session, from those kept for that.
+        IOLockUnlock(s->lock);
+        IOFree(bytes, capacity);
+        handOverDropped(s, frame, false);
+        vt_host_frames_in = vt_host_frames_in + 1;
+        return 0;
+    }
+    s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid, hidden, blank};
     ++s->pendingFrames;
     ++s->statIn;
     if (s->outstandingCount < MaxInputs) s->outstanding[s->outstandingCount++] = frame;
@@ -3722,10 +4142,7 @@ void vt_host_client_close(void *host) {
         if (!s) break;
         teardown(s);
         answerAllFrames(s, -12903);
-        IOLockFree(s->lock);
-        IOLockFree(s->surfaceLock);
-        forgetStartMessage(s);
-        delete s;
+        freeSession(s);
     }
     if (c->lock) IOLockFree(c->lock);
     if (c->listLock) IOLockFree(c->listLock);
@@ -3799,6 +4216,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             answerFrame(s, 0, 0, h.request);   // a dropped frame's sent from here (sendDemt)
             forgetDemt(s, h.request);
             releaseAsync(s);
+            demtDone(s);
         }
         IOLockUnlock(c->listLock);
         return 0;
@@ -3846,13 +4264,8 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     case cc("esta"): replyStatus(c, h, s ? startEncoder(s, m, n) : -12903); break;
     case cc("efrm"): {
-        const int error = s ? queueEncodeFrame(s, m, n, surfaces, surfaceCount) : -12903;
-        uint8_t buffer[128];
-        Writer w(buffer, sizeof buffer);
-        w.header(h.type, FlagReply, h.uuid, h.request);
-        w.s32(cc(",err"), error);
-        w.u32(cc(",inf"), 1);
-        sendToGuest(c, w, buffer);
+        const int error = s ? queueEncodeFrame(s, m, n, surfaces, surfaceCount, h.request) : -12903;
+        if (error != EncodeDeferred) answerEncode(c, h.uuid, h.request, error);
         break;
     }
     case cc("ecfr"):
@@ -3860,7 +4273,9 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             IOLockLock(s->lock);
             s->finishWanted = true;
             s->finishRequest = h.request;
-            clock_interval_to_deadline(2000, kMillisecondScale, &s->finishDeadline);
+            s->pendingAtDeadline = s->frameHead - s->frameTail;
+            clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+            clock_interval_to_deadline(EncodeKeptMs, kMillisecondScale, &s->encDrainAt);
             IOLockUnlock(s->lock);
             IOLockWakeup(s->lock, &s->events, false);
         } else {
@@ -3878,10 +4293,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             for (Session **at = &c->sessions; *at; at = &(*at)->next)
                 if (*at == s) { *at = s->next; break; }
             IOLockUnlock(c->listLock);
-            IOLockFree(s->lock);
-            IOLockFree(s->surfaceLock);
-            forgetStartMessage(s);
-            delete s;
+            freeSession(s);
         }
         break;
     case cc("+dec"): createDecoder(c, h, m, n); break;
@@ -3910,7 +4322,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             } else {
                 const bool hevc = s && hevcSession(s);
                 if (!strcmp(name, "UsingHardwareAcceleratedVideoEncoder")) top = p->boolean(true);
-                else if (!strcmp(name, "ProfileLevel")) top = p->string(s && s->encProfileLevelName && !s->encTenRefused ? s->encProfileLevelName : (hevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel"));
+                else if (!strcmp(name, "ProfileLevel")) top = p->string(s && s->encProfileSet && !s->encTenRefused ? s->encAsked.canonical : (hevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel"));
                 else if (!strcmp(name, "H264EntropyMode") && !hevc) top = p->string(s && s->encEntropyMode == 0 ? "CAVLC" : "CABAC");
                 else if (!strcmp(name, "AverageBitRate")) top = p->integer(effectiveEncoderBitrate(s));
                 else if (!strcmp(name, "ConstantBitRate") && s && s->encBitrateMode == 1) top = p->integer(effectiveEncoderBitrate(s));
@@ -3980,25 +4392,29 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         sendToGuest(c, w, buffer);
         break;
     }
-    case cc("dfin"):
-        if (s && s->workerRunning) {
+    case cc("dfin"): {
+        bool waits = false;
+        if (s) {
             IOLockLock(s->lock);
-            s->finishWanted = true;
-            s->finishRequest = h.request;
-            clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
-            s->pendingAtDeadline = s->pendingFrames;
+            waits = s->workerRunning;   // under the lock: the worker's last look is under it too
+            if (waits) {
+                s->finishWanted = true;
+                s->finishRequest = h.request;
+                clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+                s->pendingAtDeadline = s->pendingFrames;
+                IOLockWakeup(s->lock, &s->events, false);
+            }
             IOLockUnlock(s->lock);
-            IOLockWakeup(s->lock, &s->events, false);
-        } else {
-            replyStatus(c, h, 0);
         }
+        if (!waits) replyStatus(c, h, 0);
         break;
+    }
     case cc("dinv"):
         if (s) logEnd(s, "dinv");
-        if (s) teardown(s);
+        if (s) teardown(s, true);
         if (s) answerAllFrames(s, -12903);   // kVTInvalidSessionErr: never coming (not at startSession's teardown: a resume's)
         if (s) s->pieces.drop();
-        replyStatus(c, h, 0);
+        if (!s || !closeLater(s, h.request)) replyStatus(c, h, 0);
         break;
     case cc("-dec"):
         if (s) {
@@ -4009,10 +4425,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             for (Session **at = &c->sessions; *at; at = &(*at)->next)
                 if (*at == s) { *at = s->next; break; }
             IOLockUnlock(c->listLock);
-            IOLockFree(s->lock);
-            IOLockFree(s->surfaceLock);
-            forgetStartMessage(s);
-            delete s;
+            freeSession(s);
         }
         break;
     default:

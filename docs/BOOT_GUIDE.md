@@ -35,6 +35,7 @@ bash scripts/check_prereqs.sh
 2. **按住「音量上键」进入 Boot Menu**：
    - 关机状态下，**先按住「音量上键（Vol+）」不放，再按「电源键」开机**（重启时则在屏幕黑屏/刚亮起时持续按住「音量上键」）。
    - 待屏幕黑底白字出现 **`Entering Boot Menu`** 时**立即松开所有按键**，静等约 3 秒保护延时（避免按住的按键误触菜单）。
+   - **冷启动漏检时的备选时机**：如果关机按键直接出现 `Booting Normal Boot` 进了 ColorOS，可先正常进入 Android，再在**触发正常重启前就按住「音量上键」**，看到 `Entering Boot Menu` 立刻松手（无需切换 Android A/B 槽位）。
 3. **选中 `Enter Fastboot`**：
    - 屏幕出现 **`Boot Menu`** 后，使用 **音量上 / 下键** 移动光标至 **`Enter Fastboot`**，按 **电源键** 确认。
    - 屏幕切换为黑底白字 **`FASTBOOT MODE`**，此时用 USB-C 数据线连接电脑。
@@ -113,6 +114,7 @@ zstd -d releases/companion/OPDTouchControl.app.tar.zst -c | tar -xf - -C /tmp/
 - 首次打开后，在菜单栏右上角会出现**手势图标**，点击即可弹出 1:1 清透 Liquid Glass 控制中心。
 - 如需「点击输入框自动弹出虚拟键盘」，请在 **系统设置 → 隐私与安全性 → 辅助功能** 中勾选 `OPDTouchControl`。
 - 可在 **系统设置 → 通用 → 登录项** 中将 `OPDTouchControl` 设为开机自启。
+- **自动深睡（`opd-sleepd` 替换 `caffeinate`）**：`OPDTouchControl.app` 已内置 `opd-sleepd`；在执行 `sudo opd-updater install-daemon` 或通过 OTA 升级套件时会自动启用 `org.unixnu.opd-sleepd` 并停用 `org.unixnu.desktop-awake`（`caffeinate`），也可在控制中心 **设置 → 显示与传感器 → 自动深睡（opd-sleepd）** 一键开启或恢复常亮。
 
 ### 2. 安装 `OPDUnlock`（8.8 寸大按钮 Liquid Glass PIN & 九宫格手势锁屏解锁）
 
@@ -146,11 +148,20 @@ zstd -dc releases/companion/opd-hw-check.tar.zst | tar -xf - -C /tmp/
    ```
    常用内置只读体检命令：
    - `sys snap`：一键打印电量、功耗、TSENS 温度、CPU/GPU 频率、IFPC/C-state 占比、背光与 SMMU 错账（健康态 `smmu_err=0`）。
+   - `s6 why`：电源芯片自己的记录：最近几次为什么关机、为什么开机（长按电源键、欠压、过流、过热、芯片自己的看门狗、插充电器等）。分不出“有人要求重启”和“卡死后被看门狗重启”，这两种的记录一样。开机时也会写进系统日志，过几天仍能查：`log show --last 3d --predicate "processID == 0" | grep "last run ended"`。
    - `reboot`：干净软断开 USB 并重启回原厂 Android。
    - `reboot gbl`：0 按键直进 GBL Fastboot（无需长按实体按键）。
 
 2. **免路由器 USB-C 直连 SSH（IPv6 Link-Local）**：
    - 插入 USB-C 线后，Mac 宿主机将自动出现 `OPD2515` 以太网口（无需配置 IPv4、不抢默认上网路由），可直接用 `ping6 ff02::1%<enX>` 发现平板 IPv6 地址并 `ssh -6 macos@fe80::...%<enX>` 登录。
+   - **注意**：USB 网卡就绪与平板 SSH 服务开启是两个独立前提。若首次连接提示 `Connection refused`，请先在平板 **「系统设置 → 通用 → 共享」** 中临时开启 **「远程登录」**（限制授权用户，用完可关闭）。
+
+3. **无实体键盘时通过 Mac USB 实时转发键盘输入**：
+   - 首次开机尚未安装 `OPDTouchControl` 虚拟键盘且停留在锁屏密码框时，可在宿主机仓库根目录运行：
+     ```bash
+     python3 scripts/usb_console.py --kbd
+     ```
+   - 确认平板输入框已获得焦点、宿主机切至英文输入法并保持终端在前台即可直接打字；完成后按 **`Ctrl + ]`**，松开再按 **`q`** 退出。
 
 ---
 

@@ -30,7 +30,19 @@ struct Opd2515BatteryTelemetry {
     int32_t  vbusMv;       // USB VBUS mV
     int32_t  ibusMa;       // USB IBUS mA
     uint64_t vbusAtMs;     // when vbusMv was read, 0 = never
+    uint32_t usbAgeMs;     // age of the older one of vbusMv and ibusMa, counted in sleep too; opd2515_watch::kNever = one was not answered, its 0 means nothing
+    uint8_t  pumps;        // the charge pumps carry the current: the charger's own input is held off then, and ibusMa is about 0
+    uint32_t pumpMv, pumpMa;   // what the pumps measure at the socket meanwhile, 0 = not yet
     opd2515_watch::BatterySample watch;   // for everything that charges: the last good values with their age
+};
+
+// What the thermal governor has measured last. The ages count on in sleep; UINT32_MAX = never.
+struct Opd2515ThermalSeen {
+    int16_t  dieDeciC[49];   // in the order of kTsensCtrls
+    int32_t  caseDeciC;      // what the policy takes for the case, from the next two
+    int32_t  boardDeciC;
+    int32_t  displayDeciC;
+    uint32_t dieAgeMs, caseAgeMs, boardAgeMs, displayAgeMs;
 };
 
 struct Opd2515DpuTelemetry {
@@ -995,7 +1007,17 @@ struct DiskFloor {
         return ((mhz != 0u ? mhz : kDiskFloorMhz) + (run < 4u ? 0u : run < 12u ? 500u : 1000u)) * 1000u;
     }
 };
-// For how many ms from now no core goes into the deep idle state; khz: what DiskFloor said. Longer than two looks of the governor (12 ms).
+// Video decoded or coded as fast as it goes (WorkPace in qcom_iris/kernel/VtWire.h says when): for every picture several programs and the driver wait
+// for each other, so that every core looks idle and gets a low clock.
+constexpr uint32_t kVideoFloorMhz = 2016u, kVideoFloorOff = 1u;
+// mhz: `s6 tune cpu.video`, 0 = the default, kVideoFloorOff = none. The lowest clock in kHz, 0 = any.
+inline uint32_t videoFloorKhz(bool fast, uint32_t mhz) {
+    const uint32_t least = mhz == 0u ? kVideoFloorMhz : mhz;
+    if (!fast || least <= kVideoFloorOff) return 0u;
+    return (least < 600u ? 600u : least) * 1000u;
+}
+
+// For how many ms from now no core goes into the deep idle state; khz: what DiskFloor or videoFloorKhz said. Longer than two looks of the governor (12 ms).
 inline uint32_t diskAwakeMs(uint32_t khz, bool dark, uint8_t pressure, bool lowest) { return khz != 0u && !dark && pressure < 2u && !lowest ? 30u : 0u; }
 
 // The stock kernel's cpufreq_bouncing with this tablet's parameters: a clock at or above the limit for 50 ms brings the ceiling down one step
@@ -1808,6 +1830,14 @@ struct GpuPairTime {
     }
     uint64_t ms() const { return __atomic_load_n(&totalNs, __ATOMIC_RELAXED) / 1000000ULL; }
 };
+// The vote for the least bandwidth of a GPU without work. Two rounds of the same thread decide about it, one after the other: the clock's
+// (gpuDcvsTick) and the supply's (gpuIfpcTick). Whoever gave it, the first one only takes it back for work, a touch or another clock;
+// otherwise the second one gives it again at once, two votes in every round for as long as the GPU has nothing to do.
+constexpr uint64_t kGpuRestMs = 80ULL;
+inline bool gpuLeastBwStays(bool wanted, bool given, bool sameClock, uint64_t idleMs, bool fenceMoved, bool uiActive) {
+    return (wanted || given) && sameClock && idleMs >= kGpuRestMs && !fenceMoved && !uiActive;
+}
+inline bool gpuLeastBwGoesIn(bool given, uint64_t idleNs) { return !given && idleNs >= kGpuRestMs * 1000000ULL; }
 
 inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
                             uint64_t busyNs, uint64_t spanNs, bool fenceMoved,
@@ -3117,6 +3147,19 @@ inline const char *consoleWordAllowed(const char *line) {
     return nullptr;
 }
 
+// Two lines about the external screen go the same way: the screen has the only USB-C port, so there is no cable for the console. They change
+// nothing: one prints the list of modes, the other asks the screen for its error counters. The whole line has to match: `dp wide <level>`
+// changes something and stays with the cable (here it is `s6 tune display.wide`).
+inline bool screenLineAllowed(const char *line) {
+    static constexpr const char *kLines[] = { "dp wide", "dp errors" };
+    for (const char *l : kLines) {
+        uint32_t n = 0u;
+        while (l[n] != '\0' && line[n] == l[n]) ++n;
+        if (l[n] == '\0' && line[n] == '\0') return true;
+    }
+    return false;
+}
+
 // ============================================================================
 // 17. Battery TimeRemaining / AvgTimeToEmpty / AvgTimeToFull / AtWarnLevel
 //     Pure integer, zero kernel deps; matches powerd & AppleSmartBattery semantics:
@@ -3286,5 +3329,14 @@ struct BatteryTimeEstimator {
         return { m, m, kBatteryTimeUnknown, warn };
     }
 };
+
+// The waits of the policy that starts by itself (opd-stage7): the governor with the CPU and case limits first, the rest when the desktop has
+// settled. Without the governor the cores stay at the clock the firmware left them at, through the whole start of the system. `asked`: the
+// boot argument opd-gov-early in ms; 0, or longer than the rest waits, = together with the rest.
+struct PolicyStart { uint32_t governorMs, thenMs; };
+constexpr uint32_t kPolicyRestMs = 75000u, kPolicyGovernorMs = 6000u;
+static constexpr PolicyStart policyStart(uint32_t asked) {
+    return asked == 0u || asked > kPolicyRestMs ? PolicyStart{ kPolicyRestMs, 0u } : PolicyStart{ asked, kPolicyRestMs - asked };
+}
 
 } // namespace opd2515_power

@@ -7,7 +7,8 @@
 //   - how deep the boot core waits (kern.opd2515.sleep_depth, boot-arg opd-sleep-depth): 0 WFI, 1 C4, 2 CL5, 3 SS3 through PSCI CPU_SUSPEND
 //     in OS-initiated mode, the states and numbers of the live device tree; all of them keep the core's context;
 //   - with depth 3 the sleep and wake votes for the power controller go out as well (Opd2515SleepVotes.h);
-//   - what ends a sleep: the power key, a charger, a time limit, the PMIC's clock alarm, and with `slp cover 1` the cover;
+//   - what ends a sleep: the power key, a charger, a time limit, the PMIC's clock alarm, with `slp cover 1` the cover, and with
+//     a double tap (controlled by `s6 tune touch.wake`, default 1);
 //   - a guard (kern.opd2515.sleep_guard): a watchdog of 30 s, from prepare() until the parts are back in comeUp(), pinged on the way. A hang there
 //     ends in a restart, not in the memory dump, which is switched off at the start (Opd2515SleepGuard.h). 1 = the hypervisor's (Gunyah), 2 = the
 //     SoC's own. The hypervisor's does not count while the SoC is in its deepest states, and nothing watches over goDown();
@@ -24,6 +25,7 @@
 #include <pexpert/pexpert.h>
 #include "Opd2515Sleep.h"
 #include "Opd2515SleepGuard.h"
+#include "Opd2515AodProto.h"
 #include "Opd2515SleepPlan.h"
 #include "Opd2515PmicIrq.h"
 #include "Opd2515PowerProto.h"
@@ -81,6 +83,13 @@ void opd2515_dpu_set_panel_sleep(int sleep);
 int opd2515_dpu_power_save(void);
 int opd2515_dpu_power_back(void);
 uint32_t opd2515_dpu_rest_state(void);        // bit 0 the panel sleeps, bit 1 the display is stored and off
+void opd2515_aod_before_sleep(void);          // Opd2515Aod.cpp
+void opd2515_aod_after_sleep(void);
+uint64_t opd2515_aod_next(void);              // the counter's value at the clock's next minute, ~0 = no clock in this sleep
+void opd2515_aod_minute(void);
+void opd2515_aod_stands(void);
+uint32_t opd2515_dpu_aod_shown(void);
+int opd2515_aod_sleep_over(void);
 int opd2515_dispcold_line(char *out, size_t cap);
 int opd2515_gpu_sleep_vote(void);
 int opd2515_gpu_park(int on, uint32_t ms);
@@ -102,6 +111,7 @@ int opd2515_buttons_sleep_poll(void);
 int opd2515_buttons_sleep_pending(void);
 void opd2515_buttons_wake_by_power(void);
 int opd2515_sleep_screen_later(void);
+int opd2515_touch_tap_pending(void);
 void sm8845_ufs_coherent_check(void);              // kernel patch 0081
 extern unsigned int opd2515_sleep_ready;           // kernel patch 0050: macOS is refused every sleep until this is 1
 }
@@ -132,9 +142,11 @@ volatile uint32_t gSleeping;     // between will-sleep and has-powered-on
 volatile uint32_t gEntriesBefore;
 volatile int32_t  gPollSays;     // what ended the wait: OpdPmic..., 2 = the key could not be read, kSaysAgain
 constexpr int32_t kSaysAgain = 6;      // nobody: this sleep saves little, the system goes down once more
+static_assert(kSaysAgain != OpdPmicTap, "both are answers in gPollSays");
 volatile uint32_t gDown;               // the parts are put to rest: from the system's message to its end
 volatile uint32_t gWaking;             // comeUp() is at work
-volatile uint32_t gScreenWanted;       // the power key, the cover or a charger asked for the screen meanwhile
+volatile uint32_t gScreenWanted;       // the power key, the cover, a charger or a double tap asked for the screen meanwhile
+volatile uint32_t gTapWaits;           // the touch controller's line fell while the last cores went off
 volatile uint32_t gCut;                // enum Cut of Opd2515SleepPlan.h: what is left of the plan when the cores go off
 volatile uint32_t gCutRow;             // so many shallow sleeps one after the other: each lasts longer than the one before
 volatile uint32_t gPollMs = kPollMs, gPollFixed;   // now, and set by hand (0 = automatic)
@@ -169,8 +181,8 @@ volatile uint32_t gBlankHeld;          // meanwhile the screen was blanked, and 
 volatile uint32_t gCharging;           // a fast charging session did not end before this sleep
 volatile uint32_t gDepthNow;           // what goDown() took of it: the plan of a sleep is made and carried out for the same depth
 volatile uint32_t gDeepWaits, gDeepRefused;
-volatile int32_t  gDeepLastErr, gOsiRc = 1, gVotesRc;
-bool gOsiOurs = false;
+volatile int32_t  gDeepLastErr, gVotesRc;
+opd2515_sleep::SuspendMode gSuspendMode;
 volatile uint32_t gCaps;         // last capability change: from << 16 | to << 8 | flags
 
 int32_t smcCall(uint32_t fn, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2) {
@@ -355,26 +367,21 @@ void prepare(void) {
     opd2515_buttons_sleep_begin();
     if (opd2515_buttons_sleep_pending() != 0) gScreenWanted = 1u;
     readModes(gModeBefore);
-    gCut = opd2515_sleep::cutOf(gDown != 0u && gWaking == 0u, gScreenWanted != 0u, opd2515_dpu_rest_state(), gDispRc[0], gCharging != 0u);
+    gTapWaits = opd2515_tap_should_wake() != 0 && opd2515_touch_tap_pending() != 0 ? 1u : 0u;   // fell just now, and nobody has looked
+    gCut = opd2515_sleep::cutOf(gDown != 0u && gWaking == 0u, gScreenWanted != 0u || gTapWaits != 0u, opd2515_dpu_rest_state(), gDispRc[0], gCharging != 0u);
     if (gCut == opd2515_sleep::kSomebodyWaits) {   // ArmCpu reads the interval after this
         gPollMs = kPollMs;
         (void)armcpu_sleep_register_poll(poll, kPollMs);
     }
     gUfsRc[0] = gUfsGroups && gCut == 0u ? opd2515_ufs_park(gUfsGroups) : 1;
     gVotesRc = 0;
-    gOsiRc = 1;
+    gSuspendMode.begin();
     if (gDepthNow < 2u || gCut != 0u) return;
-    // OS-initiated mode is refused while another core is on its way out, so it is asked for a few times.
-    for (uint32_t i = 0; i < 200u; ++i) {
-        gOsiRc = psci(kPsciSetMode, 1u);
-        if (gOsiRc == 0) break;
-        const uint64_t t0 = nowTicks();
-        while (nowTicks() - t0 < 1920u) {}   // 100 us
-    }
-    gOsiOurs = gOsiRc == 0;
+    gSuspendMode.enter([](uint32_t mode) { return psci(kPsciSetMode, mode); },
+                        [] { const uint64_t t0 = nowTicks(); while (nowTicks() - t0 < 1920u) {} });   // 100 us
     // Never under a storage controller that still works: with the main rail gone it lost its link, and the disk with it.
     // Nor under a video core that is on: goDown() could not switch it off, or somebody has switched it on since.
-    if (opd2515_sleep::votesMayGo(gOsiOurs, gDepthNow, rest, gUfsRc[0], gVideoRest != 0u && opd2515_video_powered() != 0)) gVotesRc = opd2515_rpmh_sleep_votes_write();
+    if (opd2515_sleep::votesMayGo(gSuspendMode.ours(), gDepthNow, rest, gUfsRc[0], gVideoRest != 0u && opd2515_video_powered() != 0)) gVotesRc = opd2515_rpmh_sleep_votes_write();
     if (gDepthNow == 3u && (gVotesRc <= 0 || gParkRc < 0 || gDispRc[0] < 0)) gCut = opd2515_sleep::kPartRefused;
 }
 // The next wake for the power controller: the virtual timer's own deadline, or "not planned" while the timer is off.
@@ -383,10 +390,28 @@ void tellNextWake(void) {
     __asm__ volatile("isb\n\tmrs %0, cntv_ctl_el0\n\tmrs %1, cntv_cval_el0" : "=r"(ctl), "=r"(cval));
     opd2515_rpmh_next_wake((ctl & 3u) == 1u ? cval : ~0ULL);
 }
+// The clock on the dark screen (Opd2515Aod.cpp). Between two waits the display comes up for one picture; the other cores and macOS stay off. Then the
+// timer is set to the next minute if that comes first: ArmCpu takes such an interrupt for an early one, sets the timer to its own time again and
+// comes back here.
+void clockMinute(void) {
+    using opd2515_aod::Night;
+    if (opd2515_aod_sleep_over() != 0) return;
+    const Night n = opd2515_aod::nightOf(opd2515_dpu_aod_shown() != 0u, gCut == opd2515_sleep::kSomebodyWaits, opd2515_aod_next() != opd2515_aod::kNever,
+                                         gDispRc[0] != -4 && gCut != opd2515_sleep::kDisplayRestless);
+    if (n == Night::kEnd) opd2515_aod_stands();
+    if (n != Night::kDraw) return;
+    opd2515_aod_minute();
+    const uint64_t next = opd2515_aod_next();
+    uint64_t ctl = 0, cval = 0;
+    __asm__ volatile("isb\n\tmrs %0, cntv_ctl_el0\n\tmrs %1, cntv_cval_el0" : "=r"(ctl), "=r"(cval));
+    if ((ctl & 3u) == 1u && next < cval) __asm__ volatile("msr cntv_cval_el0, %0\n\tisb" :: "r"(next) : "memory");
+}
 // Instead of one WFI; 0 = not done, the caller waits with WFI.
 int deepWait(void) {
     const uint32_t depth = gDepthNow;
-    if (depth == 0u || depth > kDepthMax || (depth >= 2u && !gOsiOurs) || gDeepRefused >= 64u) return 0;
+    clockMinute();
+    if (opd2515_aod_sleep_over() != 0) return 0;   // until poll() ends the sleep, 10 s at most
+    if (depth == 0u || depth > kDepthMax || (depth >= 2u && !gSuspendMode.ours()) || gDeepRefused >= 64u) return 0;
     if (depth == 3u) tellNextWake();
     const int32_t rc = psci(kPsciSuspend, kStates[depth]);
     if (rc == 0) { gDeepWaits = gDeepWaits + 1u; return 1; }
@@ -399,7 +424,6 @@ void restore(void) {
     if (gAlarmRc != 1) (void)opd2515_pmic_alarm(0u);
     if (gVotesRc > 0) opd2515_rpmh_sleep_votes_drop();
     opd2515_video_slept();   // here, with the other cores off: afterwards somebody may switch it on at any time
-    if (gOsiOurs) { (void)psci(kPsciSetMode, 0u); gOsiOurs = false; }   // the kernel's own idle code runs platform-coordinated
     gUfsRc[1] = opd2515_ufs_unpark();
     const uint64_t t0 = nowTicks();
     do { gUfsLink = opd2515_ufs_link(); } while (diskLost() && gUfsRc[1] >= 0 && nowTicks() - t0 < 19200u * 50u);   // 50 ms
@@ -407,10 +431,10 @@ void restore(void) {
     readModes(gModeAfter);
     guardPing();   // it stays on until the drivers are up again
 }
-const uint32_t kWakeLines[] = {OPD_PMIC_INTID, OPD_COVER_INTID, OPD_PLUG_INTID};
+const uint32_t kWakeLines[] = {OPD_PMIC_INTID, OPD_COVER_INTID, OPD_PLUG_INTID, OPD_TAP_INTID};
 int shouldWake(uint32_t intid) {
     const int says = intid == OPD_PMIC_INTID ? opd2515_pmic_irq_should_wake() : intid == OPD_COVER_INTID ? opd2515_cover_should_wake() :
-                     intid == OPD_PLUG_INTID ? opd2515_plug_should_wake() : 0;
+                     intid == OPD_PLUG_INTID ? opd2515_plug_should_wake() : intid == OPD_TAP_INTID ? opd2515_tap_should_wake() : 0;
     if (says != 0) gPollSays = says;
     return says;
 }
@@ -418,12 +442,13 @@ int poll(void) {
     gPollNo = gPollNo + 1u;
     drainSample();
     int says = opd2515_buttons_sleep_poll();
-    if (says == 0 && gCut == opd2515_sleep::kSomebodyWaits) says = OpdPmicPowerKey;
+    if (says == 0 && gCut == opd2515_sleep::kSomebodyWaits) says = gScreenWanted != 0u ? OpdPmicPowerKey : OpdPmicTap;
+    if (says == 0 && opd2515_aod_sleep_over() != 0) says = kSaysAgain;
     if (says == 0 && opd2515_sleep::again(gCut, gCutRow, gPollNo * gPollMs)) says = kSaysAgain;
     if (says != 0) gPollSays = says;
     return says;
 }
-const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeLines, 3u, guardPing, guard::kPingS};
+const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeLines, sizeof(kWakeLines) / sizeof(kWakeLines[0]), guardPing, guard::kPingS};
 
 uint64_t counterMs(uint64_t ticks) {   // counter ticks (CNTFRQ), not the Mach timebase
     uint64_t hz = 0;
@@ -438,12 +463,15 @@ const char *wokeBy(uint32_t reason) {
     case OpdPmicAlarm: return "clock alarm";
     case OpdPmicCover: return "cover";
     case OpdPmicPlug: return "charger";
+    case OpdPmicTap: return "touch controller";
     case kSaysAgain: return "itself, to try again";
     default: return "key read errors";
     }
 }
 bool wokeByPerson(void) { return armcpu_sleep_stats.last_reason == kReasonSource && gPollSays != OpdPmicAlarm && gPollSays != kSaysAgain; }
-const char *personName(void) { return gPollSays == OpdPmicPlug ? "opd2515 charger" : "opd2515 power key"; }
+const char *personName(void) {
+    return gPollSays == OpdPmicPlug ? "opd2515 charger" : gPollSays == OpdPmicTap ? "opd2515 double tap" : "opd2515 power key";
+}
 
 // ---- The votes of a deep sleep ----
 // Everything the main processor asks of the buses is given back while it sleeps, and asked for again by the power controller itself as it
@@ -537,6 +565,7 @@ void goDown(void) {
     gDepthNow = gDepth;
     gEntriesBefore = armcpu_sleep_stats.entries;
     gVideoRc = gVideoRest == 0u ? 1 : gVideoRest == 2u ? -1 : opd2515_video_sleep(1);
+    opd2515_aod_before_sleep();
     gDispRc[0] = gDispOff && gDepthNow == 3u ? opd2515_dpu_power_save() : 1;
     if (opd2515_buttons_is_screen_off() == 0) __atomic_store_n(&gScreenWanted, 1u, __ATOMIC_SEQ_CST);   // a key press lit it just before this
     // Charging while everything still works: nobody follows a fast charging session in the sleep. With a charger the sleep is short, so that
@@ -599,7 +628,7 @@ void comeUp(const char *how) {
         calledOff(how);
         guardOff();
         const uint32_t entries = armcpu_sleep_stats.entries;
-        const bool missed = entries != gEntriesSeen && wokeByPerson();
+        const bool missed = entries != gEntriesSeen && wokeByPerson() && gPollSays != OpdPmicTap;   // a double tap: see Reason::kTouch
         gEntriesSeen = entries;
         if (missed && root) root->requestUserActive(root, personName());
         if (missed) opd2515_buttons_wake_by_power();
@@ -618,6 +647,7 @@ void comeUp(const char *how) {
     opd2515_battery_refresh_now();   // no charging by what was read before the sleep
     (void)opd2515_fastchg_sleep(0);
     gDispRc[1] = gDispRc[0] == 0 || gDispRc[0] == -4 ? opd2515_dpu_power_back() : 1;
+    opd2515_aod_after_sleep();
     gUsbRc[1] = opd2515_usb_console_sleep(0);
     (void)opd2515_gpu_park(0, 0u);   // the first frame brings it back
     guardOff();
@@ -633,11 +663,12 @@ void comeUp(const char *how) {
     const bool slept = armcpu_sleep_stats.entries != gEntriesBefore;
     using opd2515_sleep::Reason;
     const Reason who = reason == kReasonTimer ? (ours ? Reason::kTimerLongest : Reason::kTimerTest) : reason != kReasonSource ? Reason::kNone :
-                       gPollSays == OpdPmicAlarm ? Reason::kAlarm : gPollSays == kSaysAgain ? Reason::kAgain : Reason::kKey;
+                       gPollSays == OpdPmicAlarm ? Reason::kAlarm : gPollSays == kSaysAgain ? Reason::kAgain :
+                       gPollSays == OpdPmicTap ? Reason::kTouch : Reason::kKey;
     const opd2515_sleep::Wake wake = opd2515_sleep::wakeOf(slept, wanted, who);
     if (slept) gCutRow = opd2515_sleep::nextRow(gCutRow, gCut, who);
     // Whoever woke it is a person at the tablet (or a test): ask for a full wake, or the system goes back to sleep in the dark.
-    if (wake.active && root) root->requestUserActive(root, who == Reason::kKey ? personName() : "opd2515 wake timer");
+    if (wake.active && root) root->requestUserActive(root, who == Reason::kKey || who == Reason::kTouch ? personName() : "opd2515 wake timer");
     if (wake.screen) opd2515_buttons_wake_by_power();   // the timer wake exists for tests: the panel stays off then
     (void)opd2515_video_sleep(0);   // before the radios: whoever has pictures for it waits until here, and Wi-Fi may take seconds
     (void)opd2515_bt_sleep(0);
@@ -728,7 +759,7 @@ void sleepThread(void *, wait_result_t) {
         IOLog("opd2515 sleep: no early notice, a sleep with the screen on may be undone\n");
     gStage = notifier ? 2 : -3;
     if (notifier) opd2515_sleep_ready = 1u;
-    IOLog("opd2515 sleep: %s\n", notifier ? "ready (power key, charger, timer)" : "no sleep/wake interest");
+    IOLog("opd2515 sleep: %s\n", notifier ? "ready (power key, charger, touch, timer)" : "no sleep/wake interest");
     thread_terminate(current_thread());
 }
 
@@ -989,7 +1020,7 @@ extern "C" void opd2515_sleep_format_status(char *buf, size_t cap) {
     snprintf(buf + n, cap - static_cast<size_t>(n),
         "depth=%u deep=%u refused=%u err=%d osi=%d votes=%d rest=%ums/0x%x gpu=%d/%d ufs=%d/%d disp=%d/%d audio=%d bt=%d pcie=%d guard=%u/%d "
         "caps=0x%x cut=%u/%u aosd=+%u cxsd=+%u ddr=+%u ibat=%d,%d,%d/100x%u video=%d",
-        gDepth, gDeepWaits, gDeepRefused, gDeepLastErr, gOsiRc, gVotesRc, gRestMs, gRestAwake, gGpuRc, gParkRc, gUfsRc[0], gUfsRc[1], gDispRc[0],
+        gDepth, gDeepWaits, gDeepRefused, gDeepLastErr, gSuspendMode.rc(), gVotesRc, gRestMs, gRestAwake, gGpuRc, gParkRc, gUfsRc[0], gUfsRc[1], gDispRc[0],
         gDispRc[1], gAudioRc, gBtRc, gPcieRc, gGuard, gGuardRc, gCaps, gCut, gCutRow, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
         gModeAfter[2].count - gModeBefore[2].count, drainAverage(0), drainAverage(1), drainAverage(2), gDrain.n, gVideoRc);
 }

@@ -441,6 +441,11 @@ inline void fillChannel(WifiChannel &c, uint32_t mhz) {
     }
 }
 
+// The width of the connection in the record of its channel: one flag each for 20, 40, 80 and 160 MHz. A list of channels keeps 20 MHz.
+inline void setChannelWidth(WifiChannel &c, uint32_t mhz) {
+    c.flags = (c.flags & ~0xc06u) | (mhz >= 160u ? 0x800u : mhz >= 80u ? 0x400u : mhz >= 40u ? 0x4u : 0x2u);
+}
+
 inline uint32_t channelToMhz(uint32_t channel, uint32_t flags) {
     if (flags & 0x2000u) {
         if (channel == 2u) return 5935u;
@@ -487,6 +492,12 @@ static const uint32_t kDefaultScanFreqs[kDefaultScanFreqCount] = {
     5500u, 5520u, 5540u, 5560u, 5580u, 5600u, 5620u, 5640u, 5660u, 5680u, 5700u, 5720u,
     5745u, 5765u, 5785u, 5805u, 5825u,
 };
+
+// A wildcard still requests a sweep even if airportd also supplies named SSIDs.
+// Keep directed-only and short scans eligible during AWDL transfers.
+inline bool scanBypassesAwdlGuard(uint32_t numSsids, bool wildcard, uint32_t numFreqs) {
+    return (numSsids > 0u && !wildcard) || (numFreqs > 0u && numFreqs <= 3u);
+}
 
 // A single channel sweep is not evidence that the whole band was scanned.
 // Accessed under the Wi-Fi lock. Only completed wildcard sweeps can satisfy

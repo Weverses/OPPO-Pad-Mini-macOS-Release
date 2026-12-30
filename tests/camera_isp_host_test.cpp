@@ -2,6 +2,7 @@
 // Mac host ASan+UBSan unit test for OPDRaw10Isp.h (real-source Gate C verification).
 #include "../tools/tablet/OPDCamera/OPDRaw10Isp.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -165,14 +166,116 @@ static void testFourWayRotationsAndPillarbox() {
     EXPECT_TRUE(yHd[(hdH - 3u) * hdW + (hdW - 3u)] == 16u);
 }
 
+// Back to RGB as an app does it: the published matrices (Kr, Kb) in floating point, not the integers under test.
+static void toRgb(bool bt709, const uint8_t yuv[3], double rgb[3]) {
+    const double kr = bt709 ? 0.2126 : 0.299, kb = bt709 ? 0.0722 : 0.114;
+    const double y = (yuv[0] - 16.0) / 219.0, cb = (yuv[1] - 128.0) / 224.0, cr = (yuv[2] - 128.0) / 224.0;
+    rgb[0] = 255.0 * (y + 2.0 * (1.0 - kr) * cr);
+    rgb[2] = 255.0 * (y + 2.0 * (1.0 - kb) * cb);
+    rgb[1] = (255.0 * y - kr * rgb[0] - kb * rgb[2]) / (1.0 - kr - kb);
+}
+
+// The same patch in every format the extension offers, each read with the matrix that its number of lines stands for: the colour that went in.
+static void testColourIsTheSameInEveryFormat() {
+    const struct { uint32_t rawW, rawH, w, h; bool bt709; } formats[] = {
+        { 1632u, 1224u, 1280u, 720u, true }, { 1632u, 1224u, 640u, 480u, false }, { 1632u, 1224u, 816u, 612u, false },
+        { 2104u, 1560u, 1280u, 720u, true }, { 2104u, 1560u, 1052u, 780u, true },
+    };
+    const uint16_t patches[][3] = { { 700u, 200u, 150u }, { 200u, 650u, 180u }, { 160u, 220u, 700u }, { 600u, 520u, 160u }, { 450u, 450u, 450u } }; // R, G, B
+    for (const auto &f : formats) {
+        const uint32_t stride = ((f.rawW + 3u) / 4u) * 5u;
+        for (const auto &p : patches) {
+            for (uint32_t rot = 0u; rot < 360u; rot += 90u) {
+                std::vector<uint8_t> raw, y(static_cast<size_t>(f.w) * f.h), uv(static_cast<size_t>(f.w) * f.h / 2u);
+                packBggr10Patch(raw, f.rawW, f.rawH, stride, p[2], p[1], p[0]);
+                IspState st = {};
+                initIspState(&st);
+                double want[3] = { 0.0, 0.0, 0.0 }, got[3];
+                const uint32_t gain[3] = { st.gainRQ10, 1094u, st.gainBQ10 };   // green has a fixed gain in the sampling functions
+                for (int c = 0; c < 3; ++c) want[c] = st.gammaLut[clampU32(((p[c] - 64u) * gain[c]) >> 10, 0u, 1023u)];
+                AwbAccum acc = {};
+                EXPECT_TRUE(debayerRaw10ToNv12Slice(raw.data(), f.rawW, f.rawH, stride, 64u, rot, y.data(), f.w, uv.data(), f.w,
+                                                    f.w, f.h, 0u, f.h, &st, &acc));
+                const size_t row = f.h / 2u, col = f.w / 2u;
+                for (size_t i = 0u; i < 4u; ++i) {   // the four pixels that share a pair of colour values
+                    const uint8_t yuv[3] = { y[(row + i / 2u) * f.w + col + i % 2u], uv[row / 2u * f.w + col], uv[row / 2u * f.w + col + 1u] };
+                    toRgb(f.bt709, yuv, got);
+                    for (int c = 0; c < 3; ++c) {
+                        if (std::fabs(got[c] - want[c]) > 3.0) {
+                            std::fprintf(stderr, "FAIL %ux%u rot %u: colour %d is %.1f, not %.1f\n", f.w, f.h, rot, c, got[c], want[c]);
+                            ++gFail;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Grey has no colour in either matrix, at any brightness: 128, 128 exactly.
+static void testGreyStaysGrey() {
+    for (uint32_t v = 0u; v < 256u; ++v) {
+        for (const YuvMatrix &m : { kBt601, kBt709 }) {
+            uint8_t cb = 0u, cr = 0u;
+            rgbToCbCr(m, v, v, v, &cb, &cr);
+            EXPECT_TRUE(cb == 128u && cr == 128u);
+            EXPECT_TRUE(std::fabs(rgbToY(m, v, v, v) - (16.0 + 219.0 * v / 255.0)) <= 1.0);
+        }
+    }
+}
+
+static void testHdMhcCcmBilinearAndSharpen() {
+    const uint32_t W = 64u, H = 48u, stride = 80u;
+    std::vector<uint8_t> raw;
+    packBggr10Patch(raw, W, H, stride, 576u, 576u, 576u); // neutral grey (512 + blackLevel 64)
+    std::vector<uint16_t> unpacked(W * H, 0u);
+    std::vector<uint8_t> yPlane(W * H, 0u), uvPlane(W * (H / 2u), 0u), rgb(W * H * 3u, 0u), yCopy(W * H, 0u);
+
+    IspState st = {};
+    opd2515_isp::hd::initHdIspState(&st);
+    st.gainRQ10 = 1094u;
+    st.gainBQ10 = 1094u;
+
+    for (uint32_t rot : { 0u, 90u, 180u, 270u }) {
+        opd2515_isp::hd::unpackRaw10Slice(raw.data(), W, H, stride, 64u, unpacked.data(), 0u, H);
+        AwbAccum acc = {};
+        if (opd2515_isp::hd::isDirect1To1Path(W, H, rot, W, H)) {
+            EXPECT_TRUE(opd2515_isp::hd::demosaicDirect1To1ToNv12Slice(
+                unpacked.data(), W, H, rot, yPlane.data(), W, uvPlane.data(), W, 0u, H, &st, &acc, false));
+        } else {
+            opd2515_isp::hd::demosaicBayerToRgb888Slice(unpacked.data(), W, H, rgb.data(), 0u, H, &st, &acc);
+            EXPECT_TRUE(opd2515_isp::hd::scaleRotateRgb888ToNv12Slice(
+                rgb.data(), W, H, rot, yPlane.data(), W, uvPlane.data(), W, W, H, 0u, H, false));
+        }
+        const auto ar = opd2515_isp::hd::computeActiveRect(W, H, rot, W, H);
+        std::memcpy(yCopy.data(), yPlane.data(), yPlane.size());
+        opd2515_isp::hd::sharpenYPlaneSlice(yCopy.data(), W, yPlane.data(), W, ar, 0u, H);
+
+        // Row-normalized CCM keeps neutral grey exact (Cb/Cr ~ 128) and preserves portrait pillarbox bars
+        const uint8_t midY  = yPlane[(H / 2u) * W + (W / 2u)];
+        const uint8_t midCb = uvPlane[(H / 4u) * W + (W / 2u)];
+        const uint8_t midCr = uvPlane[(H / 4u) * W + (W / 2u) + 1u];
+        EXPECT_TRUE(midY > 150u && midY < 220u);
+        EXPECT_TRUE(midCb >= 126u && midCb <= 130u);
+        EXPECT_TRUE(midCr >= 126u && midCr <= 130u);
+        if (rot == 90u || rot == 270u) {
+            EXPECT_TRUE(yPlane[(H / 2u) * W + 0u] == 16u);
+            EXPECT_TRUE(yPlane[(H / 2u) * W + (W - 1u)] == 16u);
+        }
+    }
+}
+
 int main() {
     testFlatGreyAndAwbConvergence();
     testBlackLevelFloor();
     testFourWayRotationsAndPillarbox();
+    testColourIsTheSameInEveryFormat();
+    testGreyStaysGrey();
+    testHdMhcCcmBilinearAndSharpen();
     if (gFail != 0) {
         std::fprintf(stderr, "camera_isp_host_test: %d FAILURES\n", gFail);
         return 1;
     }
-    std::printf("camera_isp_host_test: ALL 3 SUITES PASSED (RAW10->NV12 + AWB + 4-way rotation)\n");
+    std::printf("camera_isp_host_test: ALL 5 SUITES PASSED (RAW10->NV12 + AWB + 4-way rotation + colour + grey)\n");
     return 0;
 }

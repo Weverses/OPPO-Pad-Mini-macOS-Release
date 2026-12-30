@@ -142,7 +142,7 @@ static int ctl(const char *name, bool set, int value) {      // the value it had
 #define UNCACHED_VA ((vm_offset_t)1 << 61)    // memory past the caches
 #define SMMU_VA ((vm_offset_t)1 << 59)        // the translation unit, 1 MB
 static uint8_t *a_cpu, *a_mem, *a_last; static size_t a_used; static pthread_mutex_t a_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool c_one_slot, c_no_gear, c_coherent = true, c_half, c_half_data;     // does the controller look into the caches? c_half: only when it writes to memory; c_half_data: not for the data of a write
+static bool c_one_slot, c_no_gear, c_no_autoh8, c_no_hclkdiv, c_coherent = true, c_half, c_half_data;     // does the controller look into the caches? c_half: only when it writes to memory; c_half_data: not for the data of a write
 static vm_offset_t take(size_t n) {
     pthread_mutex_lock(&a_lock); CHECK(a_used + n <= ARENA, "arena"); const size_t at = a_used; a_used += (n + 4095u) & ~(size_t)4095u; pthread_mutex_unlock(&a_lock);
     return (vm_offset_t)(a_cpu + at);
@@ -185,6 +185,14 @@ static uint32_t sim_rd32(vm_offset_t a); static void sim_wr32(vm_offset_t a, uin
 static pthread_mutex_t c_lock = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t c_cond = PTHREAD_COND_INITIALIZER;
 static uint32_t c_reg[0x3000 / 4], c_attr[0x10000], c_boot_attr[0x10000], c_pending;
 static uint8_t (*c_disk)[4096], c_head[8][4096]; static bool c_ready, c_cached, c_wb[3];
+static int c_efisp_mode; /* 0=none, 1=stock BDS + macOS slot0, 2=LUN0 EF00 conflict, 3=foreign slot0 */
+static uint8_t c_lun4_head[8][4096];
+static uint8_t c_efisp_head[4][4096];
+static uint8_t c_efisp_tail[4096];
+static unsigned c_efisp_writes;
+#define SIM_EFISP_FIRST 100ull
+#define SIM_EFISP_BLOCKS 768ull
+#define SIM_EFISP_TAIL (SIM_EFISP_FIRST + SIM_EFISP_BLOCKS - 1ull)
 static unsigned c_init, c_ua[8];                        // reads of fDeviceInit until it is done; UNIT ATTENTION still to be reported, per unit
 struct req { uint64_t utrd, ucd, at; uint32_t dw6, dw7, entries; uint8_t u[32]; struct { uint64_t pa; uint32_t bytes; } e[64]; };
 static struct req c_kept[32]; static uint32_t c_held;   // never answered, but the controller still has them: carried out six seconds later, unless it is stopped or told to forget
@@ -194,7 +202,7 @@ static unsigned f_together, f_gather;                   // keep an answer back u
 static uint64_t f_busy_until, f_busy_after, f_bad_lba = ~0ull;         // BUSY or TASK SET FULL until then, and so long after a reset; a block that cannot be read or written
 static int f_busy, f_ocs, f_mute, f_mute_after, f_op, f_nolink, f_nostop, f_noclear; static unsigned f_rate; static bool f_each; static uint32_t c_each;    // f_each: only reads and writes stay without an answer, and each group of 16 blocks once
 static uint32_t c_seed = 99u;
-static unsigned c_resets, c_syncs, c_most, c_count[256], c_fua, c_lates;
+static unsigned c_resets, c_syncs, c_most, c_count[256], c_fua, c_lates, c_ahit_writes;
 #define R(o) c_reg[(o) / 4u]
 static uint32_t rnd(uint32_t *s) { *s = *s * 1103515245u + 12345u; return *s >> 8; }
 static uint8_t *block_at(uint64_t lba) { return lba < 8u ? c_head[lba] : lba - WIN_FIRST < DISK_BLOCKS ? c_disk[lba - WIN_FIRST] : NULL; }
@@ -259,6 +267,19 @@ static void sim_wr32(vm_offset_t a, uint32_t v) {
     pthread_mutex_lock(&c_lock);
     switch (a - IO_VA) {
     case REG_IS: R(REG_IS) &= ~v; break;
+#ifdef REG_AHIT
+    case REG_AHIT:
+        if (v != 0u || !g_resetting) {
+            CHECK(R(REG_UTRLDBR) == 0u && c_pending == 0u,
+                  "REG_AHIT written (%#x) with active UTP transfer (DBR=%#x pending=%#x)",
+                  v, R(REG_UTRLDBR), c_pending);
+            CHECK((R(REG_HCS) & HCS_UCRDY) != 0u,
+                  "REG_AHIT written (%#x) while HCS.UCRDY=0 (HCS=%#x)", v, R(REG_HCS));
+            ++c_ahit_writes;
+        }
+        R(REG_AHIT) = v;
+        break;
+#endif
     case REG_HCE:
         if ((v & 1u) == 0u && f_nostop) break;          // it goes on with what it has
         if ((v & 1u) == 0u && (R(REG_HCE) & 1u)) c_stop();
@@ -295,14 +316,29 @@ static unsigned c_multi_io(uint32_t mask) {     // pending multi-block READ(16)/
     return n;
 }
 static uint64_t c_lba(const struct req *q) { return ((uint64_t)cdb32(q->u + 18) << 32) | cdb32(q->u + 22); }
+static uint8_t *lun4_block_at(uint64_t lba) {
+    if (!c_efisp_mode) return NULL;
+    if (lba < 8u) return c_lun4_head[lba];
+    if (lba >= SIM_EFISP_FIRST && lba < SIM_EFISP_FIRST + 4u) return c_efisp_head[lba - SIM_EFISP_FIRST];
+    if (lba == SIM_EFISP_TAIL) return c_efisp_tail;
+    return NULL;
+}
 static void c_data(const struct req *q, bool half) {    // READ(16) or WRITE(16); half: it gives up in the middle
-    const bool write = q->u[16] == 0x8au; const uint64_t lba = c_lba(q); uint32_t left = cdb32(q->u + 26) * 4096u, entry = 0, room = 0; uint64_t at = 0;
-    CHECK(q->u[2] == 0u && left == cdb32(q->u + 12), "length"); if (half) left = left / 2u & ~4095u;      // a block is written whole or not at all
+    const bool write = q->u[16] == 0x8au; const uint8_t lun = q->u[2]; const uint64_t lba = c_lba(q); uint32_t left = cdb32(q->u + 26) * 4096u, entry = 0, room = 0; uint64_t at = 0;
+    CHECK((lun == 0u || (lun >= 1u && lun <= 5u && (!write || (lun == 4u && c_efisp_mode != 0)))) && left == cdb32(q->u + 12), "lun/length");
+    if (half) left = left / 2u & ~4095u;      // a block is written whole or not at all
     for (uint32_t off = 0; left; left -= MIN(left, 4096u), ++off) {
         if (!room) { CHECK(entry < q->entries, "scatter list too short"); at = q->e[entry].pa; room = q->e[entry++].bytes; }
-        uint8_t b[4096] = { 0 }, *d = block_at(lba + off); const uint32_t n = MIN(left, 4096u);
-        if (write) { CHECK(lba + off - WIN_FIRST < DISK_BLOCKS, "write outside the window"); dma_out_as(at, b, n, !c_half && !c_half_data); CHECK(c_may_write(lba + off - WIN_FIRST, b), "block %u: nobody asked for this, or something newer was reported as done", (unsigned)(lba + off - WIN_FIRST)); memcpy(d, b, n); c_cached = true; }
-        else { if (d) memcpy(b, d, n); dma_in(at, b, n); }
+        uint8_t b[4096] = { 0 }; const uint32_t n = MIN(left, 4096u);
+        if (lun == 0u) {
+            uint8_t *d = block_at(lba + off);
+            if (write) { CHECK(lba + off - WIN_FIRST < DISK_BLOCKS, "write outside the window"); dma_out_as(at, b, n, !c_half && !c_half_data); CHECK(c_may_write(lba + off - WIN_FIRST, b), "block %u: nobody asked for this, or something newer was reported as done", (unsigned)(lba + off - WIN_FIRST)); memcpy(d, b, n); c_cached = true; }
+            else { if (d) memcpy(b, d, n); dma_in(at, b, n); }
+        } else {
+            uint8_t *d = (lun == 4u) ? lun4_block_at(lba + off) : NULL;
+            if (write) { CHECK(lun == 4u && lba + off == SIM_EFISP_TAIL && cdb32(q->u + 26) == 1u, "illegal LUN4 write lba=%llu", (unsigned long long)(lba + off)); dma_out_as(at, b, n, !c_half && !c_half_data); memcpy(c_efisp_tail, b, n); ++c_efisp_writes; }
+            else { if (d) memcpy(b, d, n); dma_in(at, b, n); }
+        }
         at += n; room -= n;
     }
 }
@@ -372,17 +408,51 @@ static void *c_run(void *arg) {
 static void put64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; ++i) p[i] = (uint8_t)(v >> (8 * i)); }
 static void sim_start(void) {
     a_cpu = aligned_alloc(4096, ARENA); a_mem = calloc(1, ARENA); a_last = calloc(1, ARENA); c_disk = calloc(DISK_BLOCKS, 4096); memset(a_cpu, 0, ARENA); (void)take(4096); t_start();
-    c_attention(); R(REG_CAP) = (c_one_slot ? 0u : 31u) | (1u << 23); R(REG_HCE) = 1u; R(REG_HCS) = HCS_UCRDY | HCS_DP | (1u << 8); R(0xc4) = 0x15u; R(0xe0) = 0x77u; R(0x284c) = 3u; c_ready = true;
+    c_attention(); R(REG_CAP) = (c_one_slot ? 0u : 31u) | (c_no_autoh8 ? 0u : (1u << 23)); R(REG_HCE) = 1u; R(REG_HCS) = HCS_UCRDY | HCS_DP | (1u << 8); R(0xc0) = 0x13u; R(0xc4) = 0x15u; R(0xe0) = 0x77u; R(0xfc) = c_no_hclkdiv ? 0u : 0x19u; R(0x284c) = 3u; c_ready = true;
     static const uint16_t set[] = { 0xd002, 0x9007, 0x155e, 0xa00b, 0x9004, 0x15a8, 0x15a7, 0x1568, 0x1583, 0x1560, 0x1580, 0x1569, 0x1584, 0x156a, 0x15b0, 0x15b1, 0x15b2, 0x15b3, 0x15b4, 0x15b5, 0xd041, 0xd042, 0xd043 };
     for (unsigned i = 0; i < sizeof set / sizeof set[0]; ++i) c_attr[set[i]] = 3u + i;
     c_attr[0x1568] = c_no_gear ? 0u : 4u; c_attr[0x1583] = 4u; c_attr[0x15d4] = 1u; c_attr[0x1571] = 0x11u; memcpy(c_boot_attr, c_attr, sizeof c_attr);
     uint8_t *h = c_head[1], *e = c_head[2]; memcpy(h, "EFI PART", 8); h[12] = 92; h[72] = 2; h[80] = 4; h[84] = 128;
     put64(e + 32, 300000u); put64(e + 40, 300000u + (24ull << 30) / 4096u); for (int i = 0; i < 6; ++i) e[56 + 2 * i] = (uint8_t)"unixnu"[i]; e[0] = 1;
-    const uint32_t ec = crc32_le(e, 512); memcpy(h + 88, &ec, 4); const uint32_t hc = crc32_le(h, 92); memcpy(h + 16, &hc, 4);
+    if (c_efisp_mode == 2) {
+        static const uint8_t ef00[16] = { 0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b };
+        uint8_t *e2 = e + 128; memcpy(e2, ef00, 16); put64(e2 + 32, 1000u); put64(e2 + 40, 2000u);
+        for (int i = 0; i < 10; ++i) e2[56 + 2 * i] = (uint8_t)"unixnu_esp"[i];
+    }
+    const uint32_t ec = crc32_le(e, 512); memcpy(h + 88, &ec, 4); uint32_t hc = crc32_le(h, 92);
+    if (c_efisp_mode == 5) hc ^= 0xffffffffu;
+    memcpy(h + 16, &hc, 4);
+    if (c_efisp_mode != 0) {
+        static const uint8_t ef00[16] = { 0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b };
+        uint8_t *h4 = c_lun4_head[1], *e4 = c_lun4_head[2];
+        memcpy(h4, "EFI PART", 8); h4[12] = 92; h4[72] = 2; h4[80] = 4; h4[84] = 128;
+        memcpy(e4, ef00, 16); put64(e4 + 32, SIM_EFISP_FIRST); put64(e4 + 40, SIM_EFISP_TAIL);
+        for (int i = 0; i < 5; ++i) e4[56 + 2 * i] = (uint8_t)"efisp"[i];
+        const uint32_t ec4 = crc32_le(e4, 512); memcpy(h4 + 88, &ec4, 4);
+        uint32_t hc4 = crc32_le(h4, 92);
+        if (c_efisp_mode == 4) hc4 ^= 0xffffffffu;
+        memcpy(h4 + 16, &hc4, 4);
+        c_efisp_head[0][0] = 'M'; c_efisp_head[0][1] = 'Z';
+        memcpy(c_efisp_head[1] + 16, "SFB1", 4);
+        memset(c_efisp_tail, 0, sizeof(c_efisp_tail));
+        for (unsigned i = 0; i < 2048u; ++i) c_efisp_tail[i] = (uint8_t)(0x33u ^ (i & 0xffu));
+        const char *slot1 = "SFB1|USB|\\EFI\\CUSTOM.EFI|Custom";
+        memcpy(c_efisp_tail + 3072u, slot1, strlen(slot1));
+        if (c_efisp_mode == 3) {
+            memset(c_efisp_tail + 2048u, 0xdd, 64);
+        } else {
+            const char *macRec = "SFB1||\\efisp\\UniXNU.efi|macOS 27.3";
+            memcpy(c_efisp_tail + 2048u, macRec, strlen(macRec));
+        }
+    }
     pthread_t t; pthread_create(&t, NULL, c_run, NULL);
     sm8845_ufs_init(); uint64_t blocks = 0; uint32_t size = 0;
     CHECK(sm8845_ufs_wait_ready(60000, &blocks, &size) == 0 && size == 4096u, "the driver does not start"); sm8845_ufs_enable_irq(1);
-    CHECK(sm8845_ufs_set_data_window(WIN_FIRST, DISK_BLOCKS, 1) == 0, "window"); real_sleep(30000000);
+    if (c_efisp_mode == 5)
+        CHECK(sm8845_ufs_set_data_window(WIN_FIRST, DISK_BLOCKS, 1) != 0, "window must fail without LUN0 GPT");
+    else
+        CHECK(sm8845_ufs_set_data_window(WIN_FIRST, DISK_BLOCKS, 1) == 0, "window");
+    real_sleep(30000000);
 }
 
 // ---- what the disk is used for
@@ -624,7 +694,182 @@ static void s_sleep(void) {     // the platform sleeps under four writers, and t
     CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 1u, p) != 0 && sm8845_ufs_write_blocks(WIN_FIRST, 1u, p, 0) != 0 && sm8845_ufs_sync() != 0 && all_sent() == sent, "a disk that was given up answers");
 }
 #endif
+#ifdef HAVE_EFISP_SWITCH
+static void s_efisp_switch_stock(void) {
+    uint8_t orig_prefix[2048], orig_slot1[1024];
+    memcpy(orig_prefix, c_efisp_tail, 2048);
+    memcpy(orig_slot1, c_efisp_tail + 3072, 1024);
+    int probed = 0, ok = 0, lun0_ef00 = 0, d3d = 0, d3e = 0, kind = 0;
+    sm8845_ufs_efisp_get_caps(&probed, &ok, &lun0_ef00, &d3d, &d3e, &kind);
+    CHECK(probed == 1 && ok == 1 && lun0_ef00 == 0 && d3d == 0 && d3e == 0 && kind == OPD_EFISP_SLOT_MACOS,
+          "bad stock probe: probed=%d ok=%d ef00=%d 3d=%d 3e=%d kind=%d", probed, ok, lun0_ef00, d3d, d3e, kind);
+    CHECK(c_efisp_writes == 0u, "writes before switch");
+    CHECK(sm8845_ufs_efisp_switch_to_android() == OPD_EFISP_SW_OK, "switch failed");
+    CHECK(c_efisp_writes == 1u, "expected 1 efisp write, got %u", c_efisp_writes);
+    CHECK(!g_efisp_tail_armed, "tail arm left open!");
+    CHECK(memcmp(c_efisp_tail, orig_prefix, 2048) == 0, "prefix corrupted");
+    CHECK(memcmp(c_efisp_tail + 3072, orig_slot1, 1024) == 0, "slot1 corrupted");
+    CHECK(strcmp((const char *)(c_efisp_tail + 2048), OPD_EFISP_ANDROID_RECORD) == 0, "slot0 mismatch");
+    CHECK(sm8845_ufs_efisp_switch_to_android() == OPD_EFISP_SW_ALREADY, "second call not idempotent");
+    CHECK(c_efisp_writes == 1u, "second call should perform 0 writes");
+}
+static void s_efisp_lun0_ef00(void) {
+    int probed = 0, ok = 0, lun0_ef00 = 0, d3d = 0, d3e = 0, kind = 0;
+    sm8845_ufs_efisp_get_caps(&probed, &ok, &lun0_ef00, &d3d, &d3e, &kind);
+    CHECK(probed == 1 && ok == 0 && lun0_ef00 == 1, "LUN0 EF00 not detected");
+    CHECK(sm8845_ufs_efisp_switch_to_android() == OPD_EFISP_SW_UNAVAIL, "must refuse on LUN0 EF00");
+    CHECK(c_efisp_writes == 0u, "must perform 0 writes on LUN0 EF00");
+}
+static void s_efisp_foreign_slot0(void) {
+    int probed = 0, ok = 0, lun0_ef00 = 0, d3d = 0, d3e = 0, kind = 0;
+    sm8845_ufs_efisp_get_caps(&probed, &ok, &lun0_ef00, &d3d, &d3e, &kind);
+    CHECK(probed == 1 && ok == 0 && kind == OPD_EFISP_SLOT_FOREIGN, "foreign slot0 not detected");
+    CHECK(sm8845_ufs_efisp_switch_to_android() == OPD_EFISP_SW_UNAVAIL, "must refuse foreign slot0");
+    CHECK(c_efisp_writes == 0u, "must perform 0 writes on foreign slot0");
+}
+static void s_efisp_bad_lun4_crc(void) {
+    int probed = 0, ok = 0, lun0_ef00 = 0, d3d = 0, d3e = 0, kind = 0;
+    sm8845_ufs_efisp_get_caps(&probed, &ok, &lun0_ef00, &d3d, &d3e, &kind);
+    CHECK(probed == 1 && ok == 0 && lun0_ef00 == 0, "corrupt LUN4 GPT CRC must fail closed");
+    CHECK(sm8845_ufs_efisp_switch_to_android() == OPD_EFISP_SW_UNAVAIL, "must refuse corrupt LUN4 GPT");
+    CHECK(c_efisp_writes == 0u, "must perform 0 writes on corrupt LUN4 GPT");
+}
+static void s_efisp_bad_lun0_gpt(void) {
+    int probed = 0, ok = 0, lun0_ef00 = 0, d3d = 0, d3e = 0, kind = 0;
+    sm8845_ufs_efisp_get_caps(&probed, &ok, &lun0_ef00, &d3d, &d3e, &kind);
+    CHECK(probed == 1 && ok == 0, "unverified LUN0 GPT must fail closed");
+    CHECK(sm8845_ufs_efisp_switch_to_android() == OPD_EFISP_SW_UNAVAIL, "must refuse when LUN0 GPT unverified");
+    CHECK(c_efisp_writes == 0u, "must perform 0 writes when LUN0 GPT unverified");
+}
+static void s_efisp_write_error(void) {
+    /* First fail pre-arm read, then fail post-arm WRITE(16) (0x8a) to prove disarm on write error. */
+    f_bad_lba = SIM_EFISP_TAIL;
+    CHECK(sm8845_ufs_efisp_switch_to_android() == OPD_EFISP_SW_IO_ERR, "expected IO error on bad tail read");
+    CHECK(!g_efisp_tail_armed, "tail arm must remain cleared on read error");
+    f_bad_lba = ~0ull;
+    f_op = 0x8a; f_ocs = 100;
+    CHECK(sm8845_ufs_efisp_switch_to_android() == OPD_EFISP_SW_IO_ERR, "expected IO error on post-arm WRITE(16)");
+    CHECK(!g_efisp_tail_armed, "tail arm must be cleared on post-arm WRITE(16) error");
+    f_op = 0; f_ocs = 0;
+    CHECK(sm8845_ufs_efisp_switch_to_android() == OPD_EFISP_SW_OK, "subsequent switch must succeed after error");
+    CHECK(!g_efisp_tail_armed, "tail arm must be cleared after retry success");
+    CHECK(strcmp((const char *)(c_efisp_tail + 2048), OPD_EFISP_ANDROID_RECORD) == 0, "slot0 mismatch after retry");
+}
+#endif
+#ifdef HAVE_AH8
+static void s_ah8_basic(void) {
+    uint32_t st[9] = { 0 }, out[9] = { 0 };
+    (void)coherent_now();
+    CHECK(sm8845_ufs_ah8_status(st) == 0, "status failed");
+    CHECK(st[2] == 0u && R(REG_AHIT) == 0u, "AHIT must default OFF at boot (got %#x)", st[2]);
+    CHECK(c_ahit_writes == 0u, "unexpected AHIT write at boot");
+
+    CHECK(sm8845_ufs_ah8_set(10u, out) == 0, "enable 10ms failed");
+    CHECK(out[1] == 0u && out[2] == ((3u << 10) | 10u) && R(REG_AHIT) == ((3u << 10) | 10u), "10ms AHIT mismatch: %#x", out[2]);
+
+    CHECK(sm8845_ufs_ah8_set(150u, out) == 0, "update 150ms failed");
+    CHECK(out[1] == ((3u << 10) | 10u) && out[2] == ((3u << 10) | 150u), "150ms AHIT mismatch: %#x", out[2]);
+
+    CHECK(sm8845_ufs_ah8_set(1024u, out) == -2, "req_ms=1024 must be rejected");
+    CHECK(R(REG_AHIT) == ((3u << 10) | 150u), "rejected set mutated AHIT");
+
+    write_and_look(11u);
+    CHECK(ask_reset() >= 0 && c_resets >= 1u, "reset with AH8 active failed");
+    CHECK(sm8845_ufs_ah8_status(st) == 0 && st[2] == ((3u << 10) | 150u), "reset lost AHIT: %#x", st[2]);
+    write_and_look(12u);
+
+    CHECK(sm8845_ufs_ah8_set(0u, out) == 0, "disable failed");
+    CHECK(out[1] == ((3u << 10) | 150u) && out[2] == 0u && R(REG_AHIT) == 0u, "disable AHIT mismatch: %#x", out[2]);
+}
+static void s_ah8_reject(void) {
+    uint32_t out[9] = { 0 };
+    (void)coherent_now();
+    CHECK(sm8845_ufs_ah8_set(10u, out) == -2, "unsupported controller/zero HCLKDIV must reject enable");
+    CHECK(R(REG_AHIT) == 0u && c_ahit_writes == 0u, "rejected enable wrote AHIT");
+    if (c_no_autoh8) {
+        CHECK(sm8845_ufs_ah8_set(0u, out) == -2 && c_ahit_writes == 0u, "no-autoh8 must reject disable too");
+    } else {
+        CHECK(sm8845_ufs_ah8_set(0u, out) == 0 && R(REG_AHIT) == 0u, "zero-hclkdiv must still allow disable (0)");
+    }
+}
+static void *ah8_toggler(void *arg) {
+    (void)arg;
+    static const uint32_t vals[4] = { 10u, 50u, 150u, 0u };
+    for (unsigned i = 0; !g_stop; ++i) {
+        uint32_t out[9] = { 0 };
+        const int rc = sm8845_ufs_ah8_set(vals[i & 3u], out);
+        if (rc != 0 && rc != -3) __atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED);
+        real_sleep(200000);
+    }
+    return NULL;
+}
+static void s_ah8_load(void) {
+    pthread_t r[8]; uint8_t *p = buffer(9);
+    (void)coherent_now();
+    CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 256u, p, 0) == 0, "seed write");
+    g_stop = false; g_errors = 0; c_ahit_writes = 0u;
+    for (int i = 0; i < 8; ++i) pthread_create(&r[i], NULL, reader, NULL);
+    real_sleep(3000000);
+    for (unsigned i = 0; i < 20u; ++i) {
+        uint32_t out[9] = { 0 };
+        const uint32_t ms = (i % 2u) ? 0u : (10u + (i * 5u));
+        int rc = -3;
+        for (int tries = 0; tries < 5 && rc == -3; ++tries) rc = sm8845_ufs_ah8_set(ms, out);
+        CHECK(rc == 0, "ah8 toggle %u under load failed (rc=%d)", i, rc);
+        const uint32_t want = ms ? ((3u << 10) | ms) : 0u;
+        CHECK(out[2] == want && R(REG_AHIT) == want, "ah8 toggle %u readback %#x != %#x", i, out[2], want);
+        const unsigned was = c_count[0x88];
+        for (int k = 0; k < 1000 && c_count[0x88] == was; ++k) real_sleep(100000);
+        CHECK(c_count[0x88] != was, "readers stalled after ah8 toggle %u", i);
+    }
+    g_stop = true;
+    for (int i = 0; i < 8; ++i) pthread_join(r[i], NULL);
+    CHECK(!g_errors && c_ahit_writes >= 20u, "errors=%d writes=%u", g_errors, c_ahit_writes);
+    CHECK(sm8845_ufs_ah8_set(0u, NULL) == 0 && R(REG_AHIT) == 0u, "final disable failed");
+}
+static void s_ah8_resets(void) {
+    pthread_t tog;
+    (void)coherent_now();
+    g_stop = false; g_errors = 0; c_ahit_writes = 0u;
+    pthread_create(&tog, NULL, ah8_toggler, NULL);
+    load(true);
+    pthread_join(tog, NULL);
+    CHECK(!g_errors && c_resets >= 3u && c_ahit_writes > 0u, "errors=%d resets=%u ahit_writes=%u", g_errors, c_resets, c_ahit_writes);
+    CHECK(sm8845_ufs_ah8_set(0u, NULL) == 0 && R(REG_AHIT) == 0u, "final disable failed");
+}
+static void s_ah8_timeout(void) {
+    pthread_t t; uint8_t *q = buffer(0); uint32_t out[9] = { 0 };
+    (void)coherent_now();
+    g_mine = buffer(6); g_rc = 99; c_ahit_writes = 0u;
+    pthread_mutex_lock(&c_lock); f_hold = true; pthread_mutex_unlock(&c_lock);
+    pthread_create(&t, NULL, one_write, NULL);
+    while (!pending() && g_rc == 99) real_sleep(20000);
+    CHECK(sm8845_ufs_ah8_set(10u, out) == -3, "held transfer must cause AH8 drain timeout (-3)");
+    CHECK(R(REG_AHIT) == 0u && c_ahit_writes == 0u, "timed-out AH8 set wrote REG_AHIT");
+    pthread_mutex_lock(&c_lock); f_hold = false; pthread_cond_signal(&c_cond); pthread_mutex_unlock(&c_lock);
+    pthread_join(t, NULL);
+    CHECK(g_rc == 0, "held write failed after AH8 timeout: %d", g_rc);
+    CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 64u, q) == 0 && !memcmp(g_mine, q, 64u * 4096u), "data mismatch after timeout recovery");
+    CHECK(sm8845_ufs_ah8_set(10u, out) == 0 && R(REG_AHIT) == ((3u << 10) | 10u), "AH8 set after timeout recovery failed");
+    CHECK(sm8845_ufs_ah8_set(0u, out) == 0 && R(REG_AHIT) == 0u, "AH8 disable failed");
+}
+#endif
 static const struct { const char *name; void (*fn)(void); int want; } g_all[] = {
+#ifdef HAVE_AH8
+    { "ah8_basic", s_ah8_basic, 0 },
+    { "ah8_reject", s_ah8_reject, 0 },
+    { "ah8_load", s_ah8_load, 0 },
+    { "ah8_resets", s_ah8_resets, 0 },
+    { "ah8_timeout", s_ah8_timeout, 0 },
+#endif
+#ifdef HAVE_EFISP_SWITCH
+    { "efisp_switch_stock", s_efisp_switch_stock, 0 },
+    { "efisp_lun0_ef00", s_efisp_lun0_ef00, 0 },
+    { "efisp_foreign_slot0", s_efisp_foreign_slot0, 0 },
+    { "efisp_bad_lun4_crc", s_efisp_bad_lun4_crc, 0 },
+    { "efisp_bad_lun0_gpt", s_efisp_bad_lun0_gpt, 0 },
+    { "efisp_write_error", s_efisp_write_error, 0 },
+#endif
 #ifdef HAVE_SLEEP
     { "sleep", s_sleep, 0 },
 #endif
@@ -641,7 +886,7 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof g_all / sizeof g_all[0] && argc > 1; ++i) if (!strcmp(argv[1], g_all[i].name)) { fn = g_all[i].fn; want = g_all[i].want; }
     if (!fn) return 2;
     g_loud = getenv("UFS_SIM_LOG") != NULL;
-    for (int i = 2; i < argc; ++i) { char *v = strchr(argv[i], '='); if (!v) { if (!strcmp(argv[i], "half-controller")) c_half = true; else if (!strcmp(argv[i], "data-controller")) c_half_data = true; else if (!strcmp(argv[i], "one-slot")) c_one_slot = true; else if (!strcmp(argv[i], "unknown-link")) c_no_gear = true; else if (!strncmp(argv[i], "stream-", 7)) t_wrong = atoi(argv[i] + 7);
+    for (int i = 2; i < argc; ++i) { char *v = strchr(argv[i], '='); if (!v) { if (!strcmp(argv[i], "half-controller")) c_half = true; else if (!strcmp(argv[i], "data-controller")) c_half_data = true; else if (!strcmp(argv[i], "one-slot")) c_one_slot = true; else if (!strcmp(argv[i], "unknown-link")) c_no_gear = true; else if (!strcmp(argv[i], "no-autoh8")) c_no_autoh8 = true; else if (!strcmp(argv[i], "no-hclkdiv")) c_no_hclkdiv = true; else if (!strncmp(argv[i], "stream-", 7)) t_wrong = atoi(argv[i] + 7); else if (!strncmp(argv[i], "efisp-", 6)) c_efisp_mode = atoi(argv[i] + 6);
 #ifdef HAVE_SLEEP
         else if (!strncmp(argv[i], "forgets-", 8)) g_lost = atoi(argv[i] + 8);
 #endif

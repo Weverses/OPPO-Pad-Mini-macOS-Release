@@ -21,7 +21,7 @@
 |---|---|
 | `board/sm8845/` | SM8845P 公共 DTSI、内核配置片段与 SoC 级 XNU 补丁 |
 | `board/opd2515/` | OPD2515 `board.toml`、DTS、驱动源码（`package/`）、`unixnu.lock`、固件 `.pins` 与 XNU 补丁（`patches/xnu/`） |
-| `tools/tablet/` | 随行应用与工具源码：`OPDTouchControl`、`OPDUpdater`、`OPDCamera`、`OPDUnlock`、`OPDPenBridge`、`OPDInputMethod`、`opd-hw-check.c`、`opd-colorspace`、`opd-tuned` |
+| `tools/tablet/` | 随行应用与工具源码：`OPDTouchControl`、`OPDUpdater`、`OPDCamera`、`OPDUnlock`、`OPDPenBridge`、`OPDInputMethod`、`opd-hw-check.c`、`opd-colorspace`、`opd-tuned`、`opd-hotspot` |
 | `tests/` | 宿主机同源 C/C++/Swift/Python 单元测试（Gate C，直接 `#include` 生产源码并以 ASan/UBSan 编译） |
 | `scripts/setup_build.sh` | 一键拉取 OPD2515 `UniXNU` Fork（`opd2515` 分支，锁 `ec9c337`）并初始化子模块 |
 | `scripts/extract_vendor_fw.sh` | 100% 只读从本机原厂 Android 提取运行期与构建期专有固件并对照 `.pins` 校验 |
@@ -146,6 +146,19 @@ python3 scripts/prepare_runtime_inputs.py import-from-esp --boot-img /path/to/yo
    # 并自动编入 BlueTool、OPDCamera.systemextension 信任 CDHash 与 Apple 官方 3 份 TrustCache
    python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust --build-plugin
    ```
+
+   信任的 `OPDCamera` CDHash 来自 `releases/companion/OPDCamera-kit.tar.zst`，再加上以前每次构建信任过的（记在 `runtime/opd2515-owner-trust-gpu.camera`，每行一个，套件里那份也记进去），所以换了套件版本后，平板上还没重装的旧 `OPDCamera` 照样能启动。平板上装的 `OPDCamera` 不在信任缓存里时，AMFI 拒绝启动它（`launchctl print gui/501/org.unixnu.opd-camera` 显示 `spawn failed`、`OS_REASON_EXEC`），整台机器没有摄像头。部署新的载荷前可以只读核对：
+   ```bash
+   # 通过 ssh 读平板上每个用户 ~/Library/OPDCamera 里那份的 CDHash，和 runtime/ 里的信任包比
+   python3 scripts/prepare_runtime_inputs.py check-camera --pad <ssh 主机名>
+   ```
+   报 `FAIL` 时，要么用套件里的 `install.sh` 把平板上的 `OPDCamera` 换成套件那份，要么带上 `--camera-cdhash <报错里的哈希>` 重跑 `build-gpu-and-trust`，这个哈希之后的构建都会保留。以 `root@<主机>` 登录能读到所有用户的那份；普通用户只读得到自己的，其他用户的看不到。
+
+   不再需要信任某个相机（比如 `--camera-cdhash` 打错了）时，带上 `--forget-camera-cdhash <哈希>` 重跑 `build-gpu-and-trust`：这个哈希从记录里删掉，这次和之后的构建都不再信任它。也可以直接删掉记录里那一行再重跑。套件里那份每次构建都会信任，删不掉。
+
+   `check-camera` 退出码：`0` 在信任包里，`1` 不在，`3` 读不到相机签名（ssh 连不上或 60 秒内没结束、平板上没装 `OPDCamera`、`codesign` 读失败），`4` 核对本身没法做（信任包不存在或格式不对、`--cdhash` 不是 40 位十六进制）；`3`、`4` 都只打印一行 `ERROR`。`deploy_esp_kernel.sh` 在写载荷前自动跑这项核对，比的是要部署的 `kernel.macho.trustcache`：带 `--pad <ssh 主机名>`（或设 `OPD_PAD_HOST`）时经 ssh 读平板，在平板上运行时读本机各用户 `~/Library/OPDCamera` 里的那份。结果为 `1` 或 `4` 时停下不写，为 `3` 或没有可核对的平板时打印 `WARNING` 后照常部署。
+
+   平板本机构建时，`ota_local_build.py init` 在构建工作区里维护同一份记录：把 `--runtime-dir` 里的记录合并进来（ESP 上没有这份记录），再加上本机已装 `OPDCamera` 的 CDHash；记录或相机读不到时在日志里报 `WARNING`，不中断。`ota-gpu` 也信任记录里的相机，记录有坏行时报一行 `ERROR` 停下。
 
 ### 第 5 步：只读自检构建输入就绪度
 
@@ -284,8 +297,16 @@ bash tools/tablet/OPDInputMethod/build_and_install.sh
 clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
 
 # 7. opd-tuned（可选：把系统设置里的能源模式交给驱动，并保存控制中心里的性能设置；不安装时驱动保持默认行为）
-clang -arch arm64e -O2 -Wall tools/tablet/opd-tuned/opd-tuned.c -framework CoreFoundation -framework IOKit -o out/opd-tuned
+clang -arch arm64e -O2 -Wall tools/tablet/opd-tuned/opd-tuned.c -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework IOKit -o out/opd-tuned
 # 在平板上：sudo sh tools/tablet/opd-tuned/install.sh install out/opd-tuned    （撤销：install.sh remove）
+
+# 8. opd-sleepd（已内置于 OPDTouchControl.app，并在安装/OTA 升级后台服务时默认启用以替换 caffeinate）
+clang -arch arm64e -O2 -Wall tools/tablet/opd-sleepd/opd-sleepd.c -framework CoreFoundation -framework IOKit -o out/opd-sleepd
+# 在平板上：sudo sh tools/tablet/opd-sleepd/install.sh install out/opd-sleepd    （恢复常亮：install.sh remove）
+
+# 9. opd-hotspot（可选：个人热点，在控制中心里开关；安装后默认关闭）
+clang -arch arm64e -O2 -Wall tools/tablet/opd-hotspot/opd-hotspot.c -framework vmnet -framework IOKit -framework CoreFoundation -o out/opd-hotspot
+# 在平板上：sudo sh tools/tablet/opd-hotspot/install.sh install out/opd-hotspot    （撤销：install.sh remove）
 ```
 
 > 签名提示：各 `build_and_install.sh` 会自动查找本机 `Developer ID Application` 或 `Apple Development` 证书，未找到时自动回退为 ad-hoc 签名（也可显式设置 `OPD_CODESIGN_ID="-"`）。这些脚本和 `scripts/package_companions.sh`（OPDCamera-kit、opd-hw-check）在钥匙串里有多个团队的 `Developer ID Application` 时，优先用 `tools/tablet/OPDUpdater/OPDUpdaterCore.swift` 中 `expectedTeamID` 那个团队的证书（顺序见 `scripts/codesign_identity.sh`）。`scripts/package_companions.sh` 打发布包时只用这个团队的证书或显式设置的 `OPD_CODESIGN_ID`（`"-"` 为 ad-hoc），找不到就报错停下，因为 opd-updater 拒收别的团队签名或 ad-hoc 签名的包。

@@ -12,7 +12,7 @@ public enum OPDUpdaterConstants {
     public static let githubRepo = "GuangYiDing/OPPO-Pad-Mini-macOS-Release"
     public static let githubReleasesAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases"
     public static let githubCommitsAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commits"
-    public static let updaterVersion = "2.2.0"
+    public static let updaterVersion = "2.2.1"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
     public static let expectedTeamID = "NCZGHKR266"
@@ -2021,5 +2021,130 @@ public enum OPDGitMainHelper {
             for d in absExisting { appendAbs(d) }
         }
         return out.joined(separator: ":")
+    }
+
+    /// Parse the newest `Command Line Tools` package label from `/usr/sbin/softwareupdate -l` output.
+    public static func parseSoftwareUpdateCLILabel(_ output: String) -> String? {
+        var found: [String] = []
+        for raw in output.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let range = line.range(of: "Label:") {
+                let label = line[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if label.hasPrefix("Command Line Tools") {
+                    found.append(label)
+                }
+            } else if line.hasPrefix("* ") {
+                let label = line.dropFirst(2).trimmingCharacters(in: .whitespacesAndNewlines)
+                if label.hasPrefix("Command Line Tools") {
+                    found.append(label)
+                }
+            }
+        }
+        return found.last
+    }
+}
+
+// MARK: - Companion kit install ownership
+
+// launchd rejects /Library/LaunchDaemons plists whose files are not root-owned
+// (bootstrap fails with EIO), which silently kills the daemon — and with it
+// autologin/unlock handoff — after every companion update that re-swaps the
+// plist with a user-owned inode. Kit installs must therefore normalize the
+// owner of system-domain destinations instead of inheriting the /tmp staging
+// directory's owner.
+
+public struct OPDKitOwner: Equatable, Sendable {
+    public let uid: UInt32
+    public let gid: UInt32
+}
+
+public enum OPDKitOwnership {
+    /// Ownership a staged kit member must carry at `targetPath`, or `nil` when
+    /// the install should keep the staged owner. System domains (`/Library/`,
+    /// `/usr/`) are root:wheel so launchd accepts LaunchDaemons/LaunchAgents
+    /// plists across reboots; `~/...` user-home targets are wired separately
+    /// to `inheritKitOwner` (destination-parent owner), and other paths (e.g.
+    /// `/Applications/...`) keep the staged owner.
+    public static func ownerFor(targetPath: String) -> OPDKitOwner? {
+        if targetPath.hasPrefix("/Library/") || targetPath.hasPrefix("/usr/") {
+            return OPDKitOwner(uid: 0, gid: 0)
+        }
+        return nil
+    }
+}
+
+// A directory swap installs the WHOLE bundle tree, so normalizing only the
+// top-level member would leave every inner file (Contents/MacOS/<exe>,
+// _CodeSignature, …) on the staging owner inside /Library/. Shared by the
+// system-domain install path and the staged updater helpers; never follows a
+// kit symlink (lchown everywhere, matching the /tmp staging contract).
+public enum OPDKitOwnerAssignment {
+    public static func apply(_ file: URL, uid: UInt32, gid: UInt32) throws {
+        let fm = FileManager.default
+        guard lchown(file.path, uid, gid) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard try file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { return }
+        var traversalError: Error?
+        guard let entries = fm.enumerator(at: file, includingPropertiesForKeys: nil, errorHandler: { _, error in
+            traversalError = error
+            return false
+        }) else {
+            throw POSIXError(POSIXErrorCode(rawValue: EIO) ?? .EIO)
+        }
+        for case let member as URL in entries {
+            guard lchown(member.path, uid, gid) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        if let traversalError { throw traversalError }
+    }
+}
+
+/// Validates that a staged `OPDTouchControl.app` bundle has no symlinks anywhere along
+/// the path chains to `Contents/Helpers/opd-sleepd` and `Contents/Resources/opd-sleepd/install.sh`,
+/// preventing symlink TOCTOU escapes when `opd-updater` runs `install.sh` as root.
+public enum OPDSleepdBundleValidator {
+    public struct ValidatedPaths: Equatable, Sendable {
+        public let binary: URL
+        public let installer: URL
+    }
+
+    private static func isRealDirectory(_ url: URL) -> Bool {
+        guard let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else {
+            return false
+        }
+        return vals.isDirectory == true && vals.isSymbolicLink == false
+    }
+
+    private static func isRealRegularFile(_ url: URL) -> Bool {
+        guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else {
+            return false
+        }
+        return vals.isRegularFile == true && vals.isSymbolicLink == false
+    }
+
+    public static func validateAppBundle(_ appURL: URL) -> ValidatedPaths? {
+        guard isRealDirectory(appURL) else { return nil }
+        let contents = appURL.appendingPathComponent("Contents")
+        let helpers = contents.appendingPathComponent("Helpers")
+        let resources = contents.appendingPathComponent("Resources")
+        let sleepdDir = resources.appendingPathComponent("opd-sleepd")
+        guard isRealDirectory(contents),
+              isRealDirectory(helpers),
+              isRealDirectory(resources),
+              isRealDirectory(sleepdDir) else {
+            return nil
+        }
+        let binary = helpers.appendingPathComponent("opd-sleepd")
+        let installer = sleepdDir.appendingPathComponent("install.sh")
+        let fm = FileManager.default
+        guard isRealRegularFile(binary),
+              isRealRegularFile(installer),
+              fm.isExecutableFile(atPath: binary.path),
+              fm.isReadableFile(atPath: installer.path) else {
+            return nil
+        }
+        return ValidatedPaths(binary: binary, installer: installer)
     }
 }

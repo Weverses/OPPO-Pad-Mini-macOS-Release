@@ -1681,6 +1681,7 @@ bool hfiSend(const char *what, uint32_t id, uint32_t *msg, uint32_t words, uint3
 bool              gIfpcArmed       = false;
 volatile uint32_t gGpuMinbwWant    = 0u;
 volatile uint32_t gGpuMinbwActive  = 0u;
+volatile uint32_t gGpuVotes        = 0u;   // votes for clock and bandwidth sent to the GMU: stands still while the GPU has nothing to do
 volatile uint32_t gGpuIfpcWant     = 0u;
 volatile uint32_t gGpuIfpcOn       = 0u;
 volatile uint32_t gGpuIfpcFast     = 1u; // 1=stock-KGSL per-frame autonomous IFPC (OOB_GPU_CLEAR always released), 0=legacy 120ms hold
@@ -1928,6 +1929,7 @@ bool gpuVoteOppBwLocked(uint32_t opp, uint32_t bwIdx, uint32_t measuredAbMbps, b
     gHfiQuiet = quiet;
     const bool ok = hfiSend("GX_BW_PERF_VOTE", 30, vote, 4);
     gHfiQuiet = false;
+    gGpuVotes = gGpuVotes + 1u;   // under gHfiLock
     if (ok) {
         __atomic_store_n(&gCurGpuOpp, opp, __ATOMIC_RELEASE);
         __atomic_store_n(&gCurGpuMhz, gGpuMhz[opp], __ATOMIC_RELEASE);
@@ -2169,11 +2171,8 @@ void gpuDcvsTick() {
         const uint32_t high = chain ? opd2515_power::gpuOppForMhz(gGpuMhz, gDcvs.maxOpp, pair.gpuMhz) : 0u;
         nextOpp = opd2515_power::gpuLaunchStep(nextOpp, actual, limit, hold, high);
     }
-    const bool wantMinBw = !hold && !chain && (nextOpp == prevOpp) &&
-        (__atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u) &&
-        gDcvs.idleMs >= 80ULL && !fenceMoved && !uiActive;
-    const bool leaveMinBw = prevMinBw && (nextOpp != prevOpp || fenceMoved || uiActive || !wantMinBw);
-    const bool effMinBw = wantMinBw ? true : (prevMinBw && !leaveMinBw);
+    const bool effMinBw = !hold && !chain && opd2515_power::gpuLeastBwStays(__atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u, prevMinBw,
+                                                        nextOpp == prevOpp, gDcvs.idleMs, fenceMoved, uiActive);
 
     const uint32_t nextBaseBw = gpuDefaultBwIdxForOpp(nextOpp);
     const bool abqOn = (__atomic_load_n(&gGpuAbqOn, __ATOMIC_ACQUIRE) != 0u);
@@ -3291,8 +3290,7 @@ void gpuIfpcTick() {
             gIfpcIdleSinceNs = 0ULL;
         } else {
             if (gIfpcIdleSinceNs == 0ULL) gIfpcIdleSinceNs = nowNs;
-            if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) == 0u &&
-                (nowNs - gIfpcIdleSinceNs) >= 80ULL * NSEC_PER_MSEC) {
+            if (opd2515_power::gpuLeastBwGoesIn(__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u, nowNs - gIfpcIdleSinceNs)) {
                 if (!submitLockAwake()) return;
                 const uint32_t iss2 = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
                 const uint32_t ret2 = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
@@ -5734,6 +5732,7 @@ void opd2515_gpu_set_ifpc(int on) {
     thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
 }
 
+
 void opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -5752,12 +5751,16 @@ void opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out) {
         gxOn = ((pwrClk & 3u) == 0u);
         uint32_t cxBusy = rdG(GPU_GMU_AO_GPU_CX_BUSY_STATUS);
         if (cxBusy & kCxBusyGpu) busy = true;
-        if (gxOn && tryLockGx()) {
-            uint32_t rbbm = rdG(RBBM_STATUS);
-            uint32_t rptr = rdG(CP_RB_RPTR);
-            uint32_t wptr = rdG(CP_RB_WPTR);
-            IOLockUnlock(gSubmitLock);
-            if (((rbbm & ~1u) != 0u) || (rptr != wptr)) busy = true;
+        if (gxOn && gCoreOob) {
+            if (tryLockGx()) {
+                uint32_t rbbm = rdG(RBBM_STATUS);
+                uint32_t rptr = rdG(CP_RB_RPTR);
+                uint32_t wptr = rdG(CP_RB_WPTR);
+                IOLockUnlock(gSubmitLock);
+                if (((rbbm & ~1u) != 0u) || (rptr != wptr)) busy = true;
+            } else if (gCoreOob) {
+                busy = true;   // somebody submits right now
+            }
         }
     }
     out->gxOn    = gxOn ? 1u : 0u;
@@ -5941,7 +5944,7 @@ static int opd2515GpuUsbconCmd(const char *line) {
     }
     if (strcmp(arg, "dcvs status") == 0 || strcmp(arg, "dcvs") == 0) {
         sm8845_usbcon_printf(
-            "\r\n[gpu] dcvs=%u opp=%u(%uMHz) busy_pct=%u%% changes=%u idle_ms=%llu least=%u npu_ticks=%u tcap=%u minbw=%u bwdcvs=%u(bw_idx=%u gbif=%uMB/s wait=%u%% ab=%uMB/s gxcap=%u ent=%u abt=%u)\r\n",
+            "\r\n[gpu] dcvs=%u opp=%u(%uMHz) busy_pct=%u%% changes=%u idle_ms=%llu least=%u npu_ticks=%u tcap=%u minbw=%u bwdcvs=%u(bw_idx=%u gbif=%uMB/s wait=%u%% ab=%uMB/s gxcap=%u ent=%u abt=%u) votes=%u\r\n",
             __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gCurGpuMhz, __ATOMIC_ACQUIRE),
@@ -5952,7 +5955,7 @@ static int opd2515GpuUsbconCmd(const char *line) {
             __atomic_load_n(&gGpuBwDcvsOn, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE),
             gBwDcvs.lastBwMbps, gBwDcvs.lastWaitPct, gBwDcvs.lastAbMbps,
-            gBwDcvs.gxCapOpp, gBwDcvs.capEntries, gBwDcvs.bwGuardAborts);
+            gBwDcvs.gxCapOpp, gBwDcvs.capEntries, gBwDcvs.bwGuardAborts, gGpuVotes);
         return 1;
     }
     if (strncmp(arg, "bwdcvs", 6) == 0 && (arg[6] == '\0' || arg[6] == ' ')) {
@@ -6202,7 +6205,8 @@ static int opd2515GpuUsbconCmd(const char *line) {
         uint32_t rptr = 0, wptr = 0, rbbm = 0, int0 = 0, cpInt = 0, fsr = 0, farH = 0, farL = 0;
         Opd2515GpuTelemetry gt = {};
         opd2515_gpu_get_telemetry(&gt);
-        if (up && gt.gxOn && tryLockGx()) {
+        const bool read = up && gGpu && gt.gxOn && tryLockGx();
+        if (read) {
             rptr  = rdG(CP_RB_RPTR);
             wptr  = rdG(CP_RB_WPTR);
             rbbm  = rdG(RBBM_STATUS);
@@ -6232,6 +6236,7 @@ static int opd2515GpuUsbconCmd(const char *line) {
             __atomic_load_n(&gDisplayWatch.fires, __ATOMIC_RELAXED),
             __atomic_load_n(&gCcLive, __ATOMIC_ACQUIRE),
             gCcProbeK[0], gCcProbeK[1], gCcProbeK[2], gCcProbeK[3]);
+        if (up && !read) sm8845_usbcon_printf("[gpu] rptr, wptr, rbbm, int0 and cpInt were not read: the core has no supply or somebody submits\r\n");
         return 1;
     }
     if (strncmp(line, "gpu idle_util", 13) == 0 && (line[13] == '\0' || line[13] == ' ')) {

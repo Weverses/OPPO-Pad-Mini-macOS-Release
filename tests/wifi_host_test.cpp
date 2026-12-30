@@ -24,6 +24,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <utility>
 
 using namespace opd2515_wmi;
 using namespace opd2515_dp;
@@ -331,6 +332,43 @@ static void testCeHtcWmiWire() {
     assert(rc.alpha2[0] == 'C' && rc.alpha2[1] == 'N');
     assert(rc.dfsRegion == 1u && rc.domainCode == 0x3au && rc.num2gRules == 2u && rc.num5gRules == 5u);
 
+    // Its rules: what the tablet's firmware sent (console log of 2026-12-27: US, 144 bytes), and the same in the event with longer entries
+    {
+        const uint32_t sentRules[5][4] = { { 2402u, 2472u, 40u, 0u }, { 5170u, 5250u, 80u, 0u }, { 5250u, 5330u, 80u, 8u }, { 5490u, 5710u, 160u, 8u }, { 5735u, 5835u, 80u, 0u } };
+        for (uint32_t size : { 16u, 20u }) {
+            const uint32_t fixed = size == 16u ? 0x38u : 0x114u, first = 4u + fixed + 4u, whole = first + 6u * size;   // the sixth is for 6 GHz
+            uint8_t ev[512] = {};
+            opd2515_wmi::wrLe32(ev, makeTlvHdr(0x025eu, uint16_t(fixed)));
+            opd2515_wmi::wrLe32(ev + 0x34u, 1u);
+            opd2515_wmi::wrLe32(ev + 0x38u, 4u);
+            opd2515_wmi::wrLe32(ev + 4u + fixed, makeTlvHdr(kTlvArrayStruc, uint16_t(6u * size)));
+            for (uint32_t i = 0; i < 6u; ++i) {
+                uint8_t *e = ev + first + i * size;
+                opd2515_wmi::wrLe32(e, makeTlvHdr(0x025fu, uint16_t(size - 4u)));
+                opd2515_wmi::wrLe32(e + 4u, i < 5u ? sentRules[i][0] | sentRules[i][1] << 16 : 5925u | 7125u << 16);
+                opd2515_wmi::wrLe32(e + 8u, (i < 5u ? sentRules[i][2] : 320u) | 30u << 16 | 6u << 24);
+                opd2515_wmi::wrLe32(e + 12u, i < 5u ? sentRules[i][3] : 0u);
+            }
+            const auto rules = [&](uint32_t len) { return parseRegRules(ev, len, parseRegChanListCcEvent(ev, len, size == 20u)); };
+            const RegRules r = rules(whole);
+            assert(r.count == 5u);
+            for (uint32_t i = 0; i < 5u; ++i) {
+                assert(r.rule[i].firstMhz == sentRules[i][0] && r.rule[i].lastMhz == sentRules[i][1] && r.rule[i].widestMhz == sentRules[i][2] && r.rule[i].conditions == sentRules[i][3]);
+            }
+            assert(r.mayBegin(5745u, 20u) && r.mayBegin(5775u, 80u) && r.mayBegin(5210u, 80u) && !r.mayBegin(5290u, 80u) && !r.mayBegin(5260u, 20u) && !r.mayBegin(6115u, 20u));
+            assert(r.mayBegin(2412u, 20u) && !r.mayBegin(2467u, 20u) && !r.mayBegin(5210u, 160u) && !r.mayBegin(0u, 20u) && !RegRules{}.mayBegin(5745u, 20u));
+            for (uint32_t len = 0; len < whole; ++len) {   // cut off: all the rules it is about, or none
+                std::vector<uint8_t> part(ev, ev + len);
+                assert(parseRegRules(part.data(), len, parseRegChanListCcEvent(part.data(), len, size == 20u)).count == (len >= first + 5u * size ? 5u : 0u));
+            }
+            opd2515_wmi::wrLe32(ev + 0x38u, 0xffffffffu);
+            assert(rules(whole).count == 0u);
+            opd2515_wmi::wrLe32(ev + 0x38u, 4u);
+            opd2515_wmi::wrLe32(ev + 4u, 1u);              // the firmware could not do it
+            assert(rules(whole).count == 0u);
+        }
+    }
+
     memset(buf, 0, 64u);
     opd2515_wmi::wrLe32(buf + 0x00u, makeTlvHdr(kTlvArrayByte, 20u));
     opd2515_wmi::wrLe32(buf + 0x04u, (8u << 16) | 0x01u); // type=1, plen=8
@@ -365,6 +403,405 @@ static void testCeHtcWmiWire() {
     assert(opd2515_wmi::rdLe32(pa80 + vhtOff + 0x08u) == 0xfffau);
     assert(opd2515_wmi::rdLe32(pa80 + vhtOff + 0x0cu) == 0x030cu);
     assert(opd2515_wmi::rdLe32(pa80 + vhtOff + 0x10u) == 0xfffau);
+}
+
+// A ring filled by a chip whose register runs ahead of the entries, and whose copy of the head in memory comes after them. Each entry
+// carries its number, so that a second reading, a skipped entry and one that was not written yet all show.
+struct RingChip {
+    static constexpr uint32_t kEntries = 64u, kStride = 8u, kWords = kEntries * kStride;
+    uint64_t entry[kEntries] = {};
+    uint64_t counted = 0u, written = 0u, copied = 0u;   // by the register, in the ring, by the copy
+    uint64_t taken = 0u, wrong = 0u, asked = 0u;
+    uint32_t tail = 0u;
+    RingHead head = {};
+
+    void write() { for (; written < counted; ++written) entry[written % kEntries] = written + 1u; }
+    void comes(uint32_t n) { counted += n; write(); }
+    static uint32_t at(uint64_t n) { return static_cast<uint32_t>(n % kEntries) * kStride; }
+    void take(uint32_t h, uint32_t most) {
+        for (uint32_t n = 0u; tail != h && n < most; ++n) {
+            if (entry[tail / kStride] != taken + 1u) wrong++;
+            taken++;
+            tail = (tail + kStride) % kWords;
+        }
+    }
+    void look(uint64_t nowMs, uint32_t most = 256u) {
+        const RingLook l = head.look(at(copied), tail, kWords, kStride, nowMs, [this] { asked++; return at(counted); });
+        assert(l.src == RingValid);
+        take(l.head, most);
+    }
+    void lookAsBefore(uint32_t most = 256u) { take(at(copied) != tail ? at(copied) : at(counted), most); }
+    bool allRight() const { return wrong == 0u && taken == counted; }
+};
+
+static void runRing(RingChip &c, bool before, uint32_t seed, uint32_t steps) {
+    uint32_t x = seed;
+    const auto dice = [&](uint32_t n) { x = x * 1103515245u + 12345u; return (x >> 16) % n; };
+    const auto look = [&](uint64_t ms) { if (before) c.lookAsBefore(16u); else c.look(ms, 16u); };
+    for (uint32_t i = 0u; i < steps; ++i) {
+        if (dice(2) == 0u) {
+            const uint64_t read = c.taken < c.counted ? c.taken : c.counted;
+            for (uint32_t n = dice(6); n != 0u && c.counted - read < RingChip::kEntries - 1u; --n) c.counted++;
+        }
+        if (dice(2) == 0u) c.write();
+        if (dice(2) == 0u) c.copied = c.written;
+        look(1000u + i / 8u);
+    }
+    c.write();
+    c.copied = c.written;
+    for (uint32_t i = 0u; i < 2u * RingChip::kEntries; ++i) look(5000u + steps + i);
+}
+
+static void testRingHead() {
+    for (uint32_t seed = 1u; seed <= 50u; ++seed) {
+        RingChip now;   // no entry is taken twice or left out
+        runRing(now, false, seed, 4000u);
+        assert(now.allRight() && now.counted > 3000u && now.head.late != 0u && now.head.rescues == 0u);
+        RingChip was;
+        runRing(was, true, seed, 4000u);
+        assert(was.wrong != 0u && was.taken > was.counted && (was.taken - was.counted) % RingChip::kEntries == 0u);
+    }
+    {   // As it was, step by step: the register is believed, the copy is still the old one, 63 finished entries are read again
+        RingChip c;
+        c.comes(10u);
+        c.copied = 10u;
+        c.lookAsBefore();
+        c.comes(1u);
+        c.lookAsBefore();
+        assert(c.taken == 11u && c.wrong == 0u);
+        c.lookAsBefore();
+        assert(c.taken == 11u + 63u && c.wrong != 0u);
+        // Now, in the same place: the entry waits for the copy
+        RingChip n;
+        n.comes(10u);
+        n.copied = 10u;
+        n.look(100u);
+        n.comes(1u);
+        n.look(101u);
+        n.look(102u);
+        assert(n.taken == 10u && n.head.late == 1u);
+        n.copied = 11u;
+        n.look(103u);
+        assert(n.allRight());
+    }
+    {   // The copy never moves: after 20 ms the register helps out, and the standing copy is not taken for a new head
+        RingChip c;
+        c.comes(5u);
+        c.look(100u);
+        c.look(119u);
+        assert(c.taken == 0u);
+        c.look(120u);
+        assert(c.allRight() && c.head.rescues == 1u);
+        c.look(121u);
+        c.look(300u);
+        assert(c.taken == 5u);
+        c.comes(3u);
+        c.look(301u);
+        c.look(320u);
+        assert(c.taken == 5u);
+        c.look(321u);
+        assert(c.allRight() && c.head.rescues == 2u);
+        c.look(321u);   // the copy still stands where it stood before the first time
+        assert(c.taken == 8u);
+        // It moves again, to a place behind the tail first, then past it
+        c.copied = 7u;
+        c.look(322u);
+        assert(c.taken == 8u);
+        c.comes(1u);
+        c.copied = 9u;
+        c.look(323u);
+        assert(c.allRight() && c.head.ahead == 0u);
+    }
+    {   // A copy that never moves, an entry every other millisecond, written one millisecond after the register: none is read too early
+        RingChip c;
+        for (uint64_t t = 1000u; t < 3000u; ++t) {
+            c.write();
+            if (t % 2u == 0u) c.counted++;
+            c.look(t);
+        }
+        assert(c.wrong == 0u && c.taken > 950u && c.head.rescues > 50u);
+    }
+    {   // What the register was believed for is read in portions without another wait
+        RingChip c;
+        c.comes(40u);
+        uint64_t t = 1000u;
+        for (; c.taken != 40u && t < 2000u; ++t) c.look(t, 1u);
+        assert(c.allRight() && t == 1000u + 20u + 40u && c.head.rescues == 1u && c.asked == 21u);
+        // The copy catches up in the middle of the next ones
+        c.comes(20u);
+        for (; c.taken != 45u && t < 2000u; ++t) c.look(t, 1u);
+        c.copied = 45u;
+        c.look(++t, 1u);
+        c.copied = 60u;
+        for (uint32_t n = 0u; n < 15u; ++n) c.look(++t, 1u);
+        assert(c.allRight() && c.head.ahead == 0u);
+    }
+    {   // The copy follows a part of the way and stands again, for several laps
+        RingChip c;
+        uint64_t t = 1000u;
+        c.comes(5u);
+        for (; c.taken != 5u; ++t) c.look(t);
+        c.copied = 3u;
+        c.look(++t);
+        for (uint32_t n = 0u; n < 200u; ++n, t += 100u) {
+            c.comes(1u);
+            for (uint32_t k = 0u; k < 90u; ++k) c.look(t + k);
+            assert(c.allRight());
+        }
+    }
+    {   // A copy that moves, however slowly, gets its 20 ms again each time
+        RingChip c;
+        uint64_t t = 1000u;
+        c.comes(40u);
+        for (; c.taken != 40u; ++t) c.look(t);
+        c.comes(1u);
+        for (; c.copied != 41u; ++c.copied) for (uint32_t k = 0u; k < 15u; ++k) c.look(++t);
+        c.look(++t);
+        assert(c.allRight() && c.head.rescues == 1u && c.head.ahead == 0u);
+    }
+    {   // Caught up once: a copy at an old place is a new lap. Also when the old stretch goes over the end of the ring
+        RingChip c;
+        uint64_t t = 1000u;
+        c.comes(60u);
+        c.copied = 60u;
+        c.look(t);
+        c.comes(10u);
+        for (; c.taken != 70u; ++t) c.look(t);
+        for (uint32_t k = 0u; k < 60u; ++k) c.look(++t);
+        c.copied = 63u;
+        c.look(++t);
+        c.copied = 66u;
+        c.look(++t);
+        assert(c.allRight() && c.head.ahead != 0u);
+        c.copied = 70u;
+        c.look(++t);
+        assert(c.allRight() && c.head.ahead == 0u);
+        c.comes(60u);
+        c.copied = 128u;
+        c.look(++t);
+        assert(c.taken == 128u && c.wrong == 0u);
+    }
+    {   // The register was believed for more than a whole ring; the copy then follows to a place of the lap before
+        RingChip c;
+        uint64_t t = 1000u;
+        for (; c.taken < 72u; ++t) {
+            if (c.taken == c.counted) c.comes(c.taken < 64u ? 16u : 8u);
+            c.look(t);
+        }
+        for (uint32_t at : {56u, 60u, 63u, 64u, 71u}) {
+            c.copied = at;
+            for (uint32_t k = 0u; k < 60u; ++k) c.look(++t);
+            assert(c.allRight());
+        }
+        c.copied = 72u;
+        c.look(++t);
+        const uint32_t helped = c.head.rescues;
+        c.comes(5u);
+        c.copied = 77u;
+        c.look(++t);   // caught up: the copy decides again, at once
+        assert(c.allRight() && c.head.rescues == helped);
+    }
+    {   // The tail comes by the copy's place in the middle of a portion: the rest needs no other wait
+        RingChip c;
+        uint64_t t = 1000u;
+        c.comes(40u);
+        for (; c.taken != 40u; ++t) c.look(t);
+        c.comes(40u);
+        for (; c.taken == 40u; ++t) c.look(t, 8u);
+        const uint64_t began = t;
+        for (; c.taken != 80u; ++t) c.look(t, 8u);
+        assert(c.allRight() && t - began == 4u && c.head.rescues == 2u);
+    }
+    for (uint32_t lead = 1u; lead < 200u; ++lead) {   // it stands at 0, the tail goes any way ahead, and it follows in steps of 1 to 13
+        RingChip c;
+        uint64_t t = 1000u;
+        while (c.taken < lead) {
+            if (c.taken == c.counted) c.comes(lead - c.taken < 30u ? static_cast<uint32_t>(lead - c.taken) : 30u);
+            c.look(++t);
+        }
+        for (uint32_t at = 1u + lead % 7u; at < lead; at += 1u + (at * 5u + lead) % 13u) {
+            c.copied = at;
+            for (uint32_t k = 0u; k < 25u; ++k) c.look(++t);
+            assert(c.allRight());
+        }
+        c.copied = lead;
+        c.look(++t);
+        c.comes(3u);
+        c.copied += 3u;
+        c.look(++t);
+        assert(c.allRight() && t < 1000000u);
+    }
+    // The copy stood until the tail was more than a ring ahead, and is there again at once. Its step then looks like a short one
+    const auto stood = [](RingChip &c, uint64_t &t, uint32_t lead) {
+        while (c.taken < lead) {
+            if (c.taken == c.counted) c.comes(lead - c.taken < 30u ? static_cast<uint32_t>(lead - c.taken) : 30u);
+            c.look(++t);
+        }
+    };
+    for (uint32_t lead : {70u, 130u, 200u, 1000u}) for (uint32_t gap : {1u, 5u, 10u, 16u, 19u, 40u}) {   // an entry every `gap` ms, no pause
+        RingChip c;
+        uint64_t t = 1000u, slow = 0u, longest = 0u;
+        stood(c, t, lead);
+        c.copied = c.written;
+        c.look(++t);
+        for (uint32_t n = 0u; n < 500u; ++n) {
+            c.comes(1u);
+            c.copied = c.written;
+            uint64_t wait = 0u;
+            for (uint32_t k = 0u; k < gap; ++k) { c.look(++t); wait += c.taken != c.counted; }
+            assert(c.wrong == 0u);
+            slow += wait != 0u;
+            if (wait > longest) longest = wait;
+        }
+        assert(c.taken == c.counted && slow <= 1u && longest <= 20u);
+    }
+    for (uint32_t every : {2u, 3u}) {   // the same, and the copy goes on being 25 ms late now and then: no longer than that
+        RingChip c;
+        uint64_t t = 1000u;
+        uint32_t slow = 0u;
+        stood(c, t, 72u);
+        c.copied = c.written;
+        c.look(++t);
+        for (uint32_t n = 0u; n < 300u; ++n) {
+            c.comes(1u + n % 7u);
+            const uint32_t late = n % every == 0u ? 25u : 0u;
+            uint32_t wait = 0u;
+            for (uint32_t k = 0u; k < 100u; ++k) {
+                if (k >= late) c.copied = c.written;
+                c.look(++t);
+                if (c.taken != c.counted) wait = k + 1u;
+            }
+            assert(c.allRight());
+            slow += wait > late;
+        }
+        assert(slow == 0u);
+    }
+    {   // It follows a part of the way again and again while entries come, stands elsewhere than the register, and is more than a ring behind
+        RingChip c;
+        uint64_t t = 1000u;
+        stood(c, t, 100u);
+        for (uint32_t n = 1u; n <= 12u; ++n) {
+            c.copied += 2u;
+            c.comes(3u);
+            for (uint32_t k = 0u; k < 60u; ++k) c.look(++t);
+            assert(c.allRight());
+        }
+        // Whole rings behind once and twice: that is not enough to be taken for caught up
+        for (uint32_t n = 0u; n < 2u; ++n) {
+            c.comes(1u);
+            c.copied = c.counted - RingChip::kEntries;
+            for (uint32_t k = 0u; k < (n == 0u ? 60u : 2u); ++k) c.look(++t);
+            assert(c.wrong == 0u && c.head.ahead == RingChip::kWords - (n == 0u ? 0u : RingChip::kStride));
+        }
+        // It comes all the way in one step before the third time: the count begins anew with the next time it stands
+        c.comes(RingChip::kEntries - 2u);
+        c.copied += RingChip::kEntries - 1u;
+        c.look(++t);
+        c.copied = c.counted;
+        c.look(++t);
+        c.look(++t);
+        assert(c.allRight() && c.head.ahead == 0u);
+        stood(c, t, static_cast<uint32_t>(c.taken) + 70u);
+        c.comes(1u);
+        c.copied = c.counted - RingChip::kEntries;
+        for (uint32_t k = 0u; k < 60u; ++k) c.look(++t);
+        assert(c.allRight() && c.head.ahead == RingChip::kWords);
+        c.comes(RingChip::kEntries / 8u + 2u);
+        c.copied += 1u;
+        for (uint32_t k = 0u; k < 60u; ++k) c.look(++t);
+        assert(c.allRight() && c.head.agreed == 0u && c.head.ahead != 0u);
+    }
+    {   // Back at once, and then so much traffic that the register is often a few entries ahead while it is read
+        RingChip c;
+        uint64_t t = 1000u;
+        uint32_t wait = 0u, longest = 0u;
+        stood(c, t, 200u);
+        c.copied = c.written;
+        for (uint32_t n = 0u; n < 2000u; ++n) {
+            c.comes(4u);
+            c.copied = c.counted - n * 7u % 4u;
+            c.look(++t);
+            wait = c.taken < c.copied ? wait + 1u : 0u;
+            if (wait > longest) longest = wait;
+            assert(c.wrong == 0u);
+        }
+        assert(longest <= 12u && c.head.ahead == 0u);
+    }
+    {   // It stood, nothing came for eleven seconds, it is back: the third entry decides, five milliseconds after the second. The register is asked in time
+        RingChip c;
+        uint64_t t = 1000u;
+        uint32_t wait = 0u, longest = 0u;
+        stood(c, t, 200u);
+        for (uint32_t k = 0u; k < 11000u; ++k) c.look(++t);
+        c.copied = c.written;
+        for (uint32_t n = 0u; n < 200u; ++n) {
+            c.comes(1u);
+            c.copied = c.written;
+            for (uint32_t k = 0u; k < 5u; ++k) { c.look(++t); wait = c.taken != c.counted ? wait + 1u : 0u; if (wait > longest) longest = wait; }
+            assert(c.wrong == 0u);
+        }
+        assert(longest <= 11u && c.head.ahead == 0u);
+    }
+    {   // A wrong word of the register is not believed 20 ms later when it has said something nearer since
+        RingHead h = {};
+        uint32_t reads = 0u;
+        // The nearer one comes 19 ms after the wrong one, and has 20 ms of its own
+        for (uint32_t k = 0u; k < 39u; ++k) assert(h.look(80u, 80u, 512u, 8u, 1000u + k, [&reads] { return reads++ < 19u ? 72u : 88u; }).head == 80u);
+        assert(h.look(80u, 80u, 512u, 8u, 1039u, [] { return 88u; }).head == 88u);
+    }
+    {   // The register is not read while the copy brings something, and for a quiet ring every 50 ms
+        RingChip c;
+        c.comes(1u);
+        c.copied = 1u;
+        c.look(1000u);
+        assert(c.taken == 1u && c.asked == 0u);
+        for (uint64_t t = 1001u; t <= 2000u; ++t) for (uint32_t k = 0u; k < 4u; ++k) c.look(t);
+        assert(c.asked == 20u);
+        // Ahead of the copy: every millisecond, until the copy is there
+        c.counted++;
+        c.look(2001u);
+        assert(c.asked == 21u && c.head.late == 1u);
+        c.asked = 0u;
+        for (uint64_t t = 2002u; t <= 2010u; ++t) for (uint32_t k = 0u; k < 4u; ++k) c.look(t);
+        assert(c.asked == 9u && c.taken == 1u);
+        c.write();
+        c.copied = 2u;
+        c.look(2011u);
+        c.look(2011u);
+        c.look(2012u);
+        assert(c.allRight() && c.asked == 9u && c.head.rescues == 0u);
+        // After a rescue every millisecond for ten seconds, then rarely again
+        c.comes(1u);
+        uint64_t t = 3000u;
+        for (; c.taken != 3u; ++t) c.look(t);
+        assert(t == 3021u);
+        c.asked = 0u;
+        for (; t < 13020u; ++t) c.look(t);
+        assert(c.asked == 9999u);
+        for (; t < 14020u; ++t) c.look(t);
+        assert(c.asked == 9999u + 20u);
+    }
+    {   // A copy that stands still for good: a frame waits 75 ms the first time and 25 ms after that, looked at every 4 ms
+        RingChip c;
+        for (uint32_t n = 0u; n < 40u; ++n) {
+            c.comes(1u);
+            uint32_t wait = 0u;
+            for (; c.taken != c.counted && wait < 400u; wait += 4u) c.look(5000u + n * 200u + wait);
+            assert(c.allRight() && wait <= (n == 0u ? 76u : 28u));
+        }
+    }
+    // A place that is none stops the ring; the record has the register's value, read for it if need be
+    const auto fault = [](uint32_t dma, uint32_t tail, uint32_t reg) {
+        RingHead h = {};
+        const RingLook l = h.look(dma, tail, 64u, 8u, 1000u, [reg] { return reg; });
+        assert(l.head == tail && (l.src == RingValid || (l.dma == dma && l.reg == reg)));
+        return l.src;
+    };
+    for (uint32_t bad : {0xffffffffu, 64u, 7u}) {
+        assert(fault(bad, 8u, 16u) == RingDma && fault(8u, bad, 16u) == RingSoftware && fault(8u, 8u, bad) == RingBar);
+        assert(fault(bad, 8u, bad) == RingBar);
+    }
+    assert(fault(8u, 8u, 16u) == RingValid);
 }
 
 static void testDpAndHttCodecs() {
@@ -436,16 +873,12 @@ static void testDpAndHttCodecs() {
         assert(qs[2] == 0xb016e200u);
         assert(qs[3] == (1u | 0x100u));
     }
-    uint32_t head = 0;
-    assert(readRingHead(8, 16, 0, 32, 8, head) && head == 8);
-    assert(readRingHead(24, 0, 24, 32, 8, head) && head == 0);
-    assert(readRingHead(8, 8, 8, 32, 8, head) && head == 8);
+    assert(invalidRingHead(8, 16, 0, 32, 8) == RingValid && invalidRingHead(24, 0, 24, 32, 8) == RingValid);
     for (uint32_t bad : {0xffffffffu, 32u, 7u}) {
-        assert(!readRingHead(8, bad, 8, 32, 8, head));
-        assert(!readRingHead(16, bad, 8, 32, 8, head));
-        assert(!readRingHead(bad, 8, 8, 32, 8, head));
-        assert(!readRingHead(0, 8, bad, 32, 8, head));
+        assert(invalidRingHead(8, bad, 8, 32, 8) == RingBar && invalidRingHead(16, bad, 8, 32, 8) == RingBar);
+        assert(invalidRingHead(bad, 8, 8, 32, 8) == RingDma && invalidRingHead(0, 8, bad, 32, 8) == RingSoftware);
     }
+    testRingHead();
     assert(!validRingOffset(0, 32, 0));
     assert(!validRingOffset(0, 0, 8));
     // 1. BAR window translator (hal_get_window_address_7750)
@@ -512,6 +945,19 @@ static void testDpAndHttCodecs() {
     encodeTclDataCmd(tclData, 0xb0600000ULL, 0x3ffu, 1514u, 0u, 0u, false);
     assert(tclData[2] == 0u && tclData[4] == 1514u && tclData[5] == 0x00000001u); // hlos_tid_overwrite=1, tid=0 (BE)
 
+    // The hotspot: only the word for the firmware is its own (tcl_data_cmd.h of the wcn7750: command number 0x0c[31:16]).
+    assert(tclVdevWord(0u) == 0x401u && tclVdevWord(1u) == 0x405u && tclVdevWord(2u) == 0x409u);
+    for (bool key : { true, false }) {
+        uint32_t stock[8], ap[8];
+        encodeTclDataCmd(stock, 0xb0600000ULL, 7u, key ? 113u : 1514u, 2u, 2u, key);
+        assert(stock[2] == (key ? 0x308u : 0x008u) && stock[3] == 0u && stock[4] == (key ? 113u : 1514u) && stock[5] == (key ? 0x02000067u : 0x02000001u));
+        std::memcpy(ap, stock, sizeof(ap));
+        tclForApVdev(ap, 2u);
+        assert(ap[3] == 0x04090000u);
+        ap[3] = 0u;
+        assert(std::memcmp(ap, stock, sizeof(ap)) == 0);
+    }
+
     // Verified WBM active-ring enable & REO PN-in-dest BAR offsets (wpss_seg06.elf @ 0xc0138a5c, hal_reo_enable_pn_in_dest_7750)
     assert(kBarWbmGlobalCtrl == 0x0b4000u && kBarWbmInRelEn == 0x0b4014u);
     assert(kBarWbmLinkEn == 0x0b4020u && kBarWbmOutRelEn == 0x0b4030u);
@@ -527,7 +973,10 @@ static void testDpAndHttCodecs() {
     // True MSDU_LINK_DESC has buffer_or_desc_type=1 at bits[8:6] (0x40), e.g. w2=0x00000044
     uint32_t wbmErr[8] = { 0xb03a0000u, (1u << 8) | (35u << 12), 0x00000044u };
     WbmRxErrInfo we = decodeWbmRxErrDesc(wbmErr);
-    assert(we.swCookie == 35u && we.errSrc == 4u && we.isLinkDesc);
+    assert(we.swCookie == 35u && we.errSrc == 4u && we.isLinkDesc && we.peerId == 0u);
+    // Peer meta data at byte 16 (wbm_release_ring_rx.h of the wcn7750); peer id in bits 12:0, multi-link flag in bit 13
+    wbmErr[4] = 0xffffe005u;
+    assert(decodeWbmRxErrDesc(wbmErr).peerId == 5u);
 
     uint32_t wbm[8] = {};
     wbm[0] = tcl[0];
@@ -550,6 +999,12 @@ static void testDpAndHttCodecs() {
     reo[7] = (2u << 1);                    // push_reason=fast_path, buf_type=0
     ReoDestInfo ri = decodeReoDestDesc(reo);
     assert(!ri.isLinkDesc && ri.swCookie == 0x45u && ri.firstMsdu && ri.lastMsdu && ri.msduLen == 60u && ri.pushReason == 2u);
+    // Peer meta data at byte 12 (reo_destination_ring.h of the wcn7750)
+    assert(ri.peerId == 0u);
+    reo[3] = 0xffffe009u;
+    assert(decodeReoDestDesc(reo).peerId == 9u);
+    // hal_be_tx.h, bank configuration: encapsulation type in bits 2:1 (2 = Ethernet), look-up by the receiver in bit 10
+    assert(kBarTclBank2 == 0x0c408cu + 8u && kTclBank2ApEthVal == ((2u << 1) | (1u << 10)));
 
     uint32_t qdesc[128] = {};
     encodeReoQdescBe(qdesc, 0u, 1u, 0u);
@@ -576,6 +1031,71 @@ static void testDpAndHttCodecs() {
     assert(tlv.msduDone && tlv.decryptedOk && !tlv.hasErr);
     assert(tlv.msduLen == 60u && tlv.l3Pad == 2u && tlv.decapFmt == 2u && tlv.ethOffset == 122u);
     assert(rxBuf[tlv.ethOffset + 12u] == 0x08u && rxBuf[tlv.ethOffset + 13u] == 0x06u);
+
+    // 6b. Sender and receiver of a frame nobody could be assigned to. An open data frame (802.11-2020 9.3.2.1) to the access point
+    //     02:11:22:33:44:55 from 06:aa:bb:cc:dd:ee, put where rx_mpdu_info.h of the chip has the fields: the word mask 0x7b8 keeps the eight
+    //     byte words 2, 3, 4, 6, 7, 8, 9, and 0x115ca keeps 0, 2, 5, 6, 7, 9, 11, 15 of rx_msdu_end.h.
+    {
+        const auto mpduAt = [](uint32_t offset) {
+            const uint32_t kept[7] = { 2u, 3u, 4u, 6u, 7u, 8u, 9u };
+            for (uint32_t i = 0u; i < 7u; ++i) {
+                if (kept[i] == offset / 8u) return 0x40u + i * 8u + offset % 8u;
+            }
+            assert(false);
+            return 0u;
+        };
+        const auto msduAt = [](uint32_t offset) {
+            const uint32_t kept[8] = { 0u, 2u, 5u, 6u, 7u, 9u, 11u, 15u };
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                if (kept[i] == offset / 8u) return i * 8u + offset % 8u;
+            }
+            assert(false);
+            return 0u;
+        };
+        uint8_t b[512];
+        const auto set = [&b](uint32_t at, uint32_t bit, uint32_t v) {
+            uint32_t w;
+            std::memcpy(&w, b + at, 4u);
+            w |= v << bit;
+            std::memcpy(b + at, &w, 4u);
+        };
+        const uint8_t air[16] = { 0x08, 0x01, 0x2c, 0x00, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+        const auto fill = [&]() {
+            std::memset(b, 0, sizeof(b));
+            set(msduAt(0x28u), 28u, 1u);                                    // FIRST_MSDU
+            set(msduAt(0x7cu), 31u, 1u);                                    // MSDU_DONE
+            set(mpduAt(0x20u), 0u, 1u); set(mpduAt(0x20u), 2u, 1u); set(mpduAt(0x20u), 3u, 1u);
+            std::memcpy(b + mpduAt(0x38u), air, 8u);                        // frame control, duration, start of address 1
+            std::memcpy(b + mpduAt(0x40u), air + 8u, 8u);
+        };
+        fill();
+        RxSender s = decodeRxSender(b);
+        assert(s.good && s.control == 0x0108u && std::memcmp(s.to, air + 4, 6) == 0 && std::memcmp(s.from, air + 10, 6) == 0);
+        set(msduAt(0x78u), 29u, 1u);                                        // DECRYPT_ERR: no key for a stranger
+        set(msduAt(0x78u), 28u, 1u);
+        assert(decodeRxSender(b).good);
+        fill(); set(msduAt(0x78u), 31u, 1u); assert(!decodeRxSender(b).good);   // FCS_ERR
+        fill(); set(msduAt(0x78u), 27u, 1u); assert(!decodeRxSender(b).good);   // MPDU_LENGTH_ERR
+        fill(); b[msduAt(0x28u) + 3u] = 0u;  assert(!decodeRxSender(b).good);   // a later packet of the frame: what follows is an old one's
+        fill(); b[msduAt(0x7cu) + 3u] = 0u;  assert(!decodeRxSender(b).good);
+        for (uint32_t bit : { 0u, 2u, 3u }) {
+            fill();
+            b[mpduAt(0x20u)] = static_cast<uint8_t>(b[mpduAt(0x20u)] & ~(1u << bit));
+            assert(!decodeRxSender(b).good);
+        }
+        // hal_rx.h: source 1 RXDMA, 2 REO; pushed with an error 0; REO error 0 no queue; RXDMA error 3 decryption, 5 not encrypted, 8 parsing
+        for (uint32_t src = 0u; src < 5u; ++src) {
+            for (uint32_t push = 0u; push < 3u; ++push) {
+                for (uint32_t code = 0u; code < 32u; ++code) {
+                    const uint32_t reo[8] = { 0u, 0u, src | push << 24 | code << 26 }, dma[8] = { 0u, 0u, src | push << 17 | code << 19 };
+                    assert(rxErrorNoSender(decodeWbmRxErrDesc(reo)) == (src == 2u && push == 0u && code == 0u));
+                    if (src == 1u) assert(rxErrorNoSender(decodeWbmRxErrDesc(dma)) == (push == 0u && (code == 3u || code == 5u || code == 8u)));
+                    const uint32_t dest[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, push << 1 | code << 3 };
+                    assert(rxErrorNoSender(decodeReoDestDesc(dest)) == (push == 0u && code == 0u));
+                }
+            }
+        }
+    }
 
     // 7. WBM Idle Link scatter entry, scatter registers, and SW2WBM_RELEASE return
     uint32_t ldEnt[2] = {};
@@ -722,10 +1242,10 @@ static void testEapolSource() {
     assert(arrives(keyMessage(sta, ap, 0x008a, 1, anonce, {}, nullptr)).sendReply);
     const EapolAction third = arrives(keyMessage(sta, ap, 0x13ca, 2, anonce, gtk(1, 0x21), ptk));
     assert(third.installPtk && third.installGtk && third.completed);
-    // Proof that the message is dangerous: the engine by itself answers it and forgets the session key
+    // The second line of defence: the engine by itself answers it, too, but the session key stays until a message 3 proves another one
     Wpa2Session copy = s;
     const auto bad = keyMessage(sta, other, 0x008a, 9, foreignNonce, {}, nullptr);
-    assert(wpa2ProcessEapol(&copy, bad.data(), uint32_t(bad.size()), reply, sizeof(reply), scratch).sendReply && memcmp(copy.ptk, ptk, 48) != 0);
+    assert(wpa2ProcessEapol(&copy, bad.data(), uint32_t(bad.size()), reply, sizeof(reply), scratch).sendReply && memcmp(copy.ptk, ptk, 48) == 0);
     const EapolAction foreign = arrives(bad);
     assert(!foreign.sendReply && from.foreign == 1 && memcmp(s.ptk, ptk, 48) == 0);
     const EapolAction group = arrives(keyMessage(sta, ap, 0x1382, 3, nullptr, gtk(2, 0x43), ptk));
@@ -778,6 +1298,15 @@ static void testApple80211Abi() {
     fillChannel(ch6g, 6135u);
     assert(ch6g.channel == 37u && ch6g.flags == 0x2002u);
     assert(channelToMhz(37u, 0x2002u) == 6135u);
+    // The channel of the connection names its width; the band's flag stays. System Information showed 20 MHz for every connection.
+    for (const auto &w : { std::pair<uint32_t, uint32_t>{ 20u, 0x2u }, { 40u, 0x4u }, { 80u, 0x400u }, { 160u, 0x800u } }) {
+        WifiChannel c = {};
+        fillChannel(c, 5745u);
+        setChannelWidth(c, w.first);
+        assert(c.channel == 149u && c.flags == (0x10u | w.second) && channelToMhz(c.channel, c.flags) == 5745u);
+        setChannelWidth(c, 20u);   // and back
+        assert(c.flags == 0x12u);
+    }
 
     // DRIVER_AVAILABLE (event 55: offset +0 must remain 0, +8 = available) & CHANNELS_INFO (207)
     DriverAvailableEvent dav = {};
@@ -859,6 +1388,18 @@ static void testApple80211Abi() {
     assert(parseScanFrequencies(mult, sizeof(mult), kScanMultChanCountOff, kScanMultChansOff, freqs) == 2u);
     assert(freqs[0] == 2437u && freqs[1] == 5745u);
 
+    // #357: airportd mixed three named SSIDs with a wildcard on 25 and 13 channels.
+    assert(!scanBypassesAwdlGuard(3u, true, 25u));
+    assert(!scanBypassesAwdlGuard(3u, true, 13u));
+    assert(!scanBypassesAwdlGuard(1u, true, 0u)); // default channel list
+    assert(!scanBypassesAwdlGuard(1u, true, 4u));
+    assert(!scanBypassesAwdlGuard(0u, true, 4u));
+    assert(scanBypassesAwdlGuard(1u, true, 1u)); // Instant Hotspot
+    assert(scanBypassesAwdlGuard(3u, true, 3u));
+    assert(scanBypassesAwdlGuard(0u, true, 3u));
+    assert(scanBypassesAwdlGuard(1u, false, 0u));
+    assert(scanBypassesAwdlGuard(3u, false, 25u));
+
     // Multi-SSID WMI_START_SCAN + targeted connected 110ms dwell (Instant Hotspot ch 149)
     {
         uint8_t ssids[2][32] = {};
@@ -911,7 +1452,16 @@ static void testHttAddbaAndReoCmd() {
     const uint8_t pm[12] = { 30u, 1u, 0x2a, 0x00, 0x26, 0xd8, 0x41, 0x39, 0x58, 0xbe, 0, 0 };
     HttPeerMapInfo pmi = decodeHttT2hPeerMap(pm, sizeof(pm));
     assert(pmi.valid && pmi.vdevId == 1u && pmi.peerId == 0x002au);
-    assert(pmi.mac[0] == 0x26u && pmi.mac[5] == 0xbeu);
+    assert(pmi.mac[0] == 0x26u && pmi.mac[5] == 0xbeu && !pmi.hasAst);
+    // Address entry, htt.h: version 2 has it at 0x08[31:16], the hash at 0x0c[15:0], queues of the first entry at 0x10[19:16];
+    // version 3 at 0x0c[15:0], cache set at 0x0c[19:16], queues at 0x0c[31:24]
+    uint8_t pmLong[32] = { 30u, 2u, 0x07, 0x00, 0x26, 0xd8, 0x41, 0x39, 0x58, 0xbe, 0x34, 0x12, 0xab, 0xcd, 0xfa, 0x04, 0xff, 0xff, 0xf5, 0xff };
+    pmi = decodeHttT2hPeerMap(pmLong, sizeof(pmLong));
+    assert(pmi.valid && pmi.hasAst && pmi.vdevId == 2u && pmi.peerId == 7u && pmi.ast == 0x1234u && pmi.cacheSet == 0xbu && pmi.queues == 5u);
+    pmLong[0] = 43u;
+    pmi = decodeHttT2hPeerMap(pmLong, sizeof(pmLong));
+    assert(pmi.valid && pmi.hasAst && pmi.ast == 0xcdabu && pmi.cacheSet == 0xau && pmi.queues == 4u);
+    assert(!decodeHttT2hPeerMap(pmLong, 19u).hasAst && decodeHttT2hPeerMap(pmLong, 20u).hasAst);
 
     // 2. HTT_T2H_MSG_TYPE_RX_ADDBA (5): win_size=(w0>>8)&0xff + 1, tid=(w0>>16)&0xf, peer_id=(w0>>20)&0xfff
     uint32_t addba1 = 5u | (63u << 8) | (0u << 16) | (0x2au << 20);
@@ -1230,7 +1780,7 @@ static void testWpa3SaePmfAndHe160() {
 
             uint8_t apPtk[48] = {};
             deriveWpa3Ptk(ap.pmk, apMac, staMac, anonce, snonce, apPtk);
-            assert(memcmp(w3.ptk, apPtk, 48u) == 0);
+            assert(memcmp(w3.tptk, apPtk, 48u) == 0 && !w3.hasPtk);   // proven by message 3
 
             // M3 encrypted Key Data containing BOTH GTK KDE (24B) + IGTK KDE (30B) + padding -> 56B plain -> 64B wrapped
             uint8_t plain[56] = {};
@@ -2315,6 +2865,21 @@ static void testBssGuardAfterChannelMove() {
     assert(twice.freqMhz == 5300 && !twice.failedFreqMhz && !twice.failedGuardRemMs);
 }
 
+static void testPowersave() {
+    static constexpr uint32_t kStock[][2] = {{4u, 0u}, {6u, 0u}, {3u, 200u}, {13u, 1u}, {12u, 0u}, {0u, 0u}, {1u, 1u}, {2u, 0u}};   // ColorOS, commands 1429 to 1436 of its trace
+    for (unsigned fails = 0; fails <= 10u; ++fails) {                        // the command that is not sent; 10 = none
+        unsigned n = 0;
+        const bool ok = tellStaPowersave(kListenEvery, [&](uint32_t id, uint32_t val) {
+            assert(n < 8u && id == kStock[n][0] && val == kStock[n][1]);
+            return n++ != fails;
+        }, [&] { assert(n == 8u); return n++ != fails; }, [&](uint32_t id, uint32_t val) {
+            assert(n == 9u && id == 4u && val == 1u);                        // WMI_VDEV_PARAM_LISTEN_INTERVAL: last, as in wma_set_force_sleep
+            return n++ != fails;
+        });
+        assert(ok == (fails >= 9u) && n == (ok ? 10u : fails + 1u));         // without the last one power save is on all the same
+    }
+}
+
 static void testAuthTxTracker() {
     AuthTxTracker tx = {};
     tx.begin();
@@ -2655,6 +3220,58 @@ static void testWifiRecovery() {
     assert(intent != m.intent && m.cancelled);
 }
 
+// What airportd is told of a restart, whatever it or the user does meanwhile, in any order. Wi-Fi may be off when it begins.
+static void testRestartIsTold() {
+    enum Act { None, PowerOff, PowerOn, Leave, Acts };   // Leave: `s6 wifi leave`, the system sleep, or airportd lets go of the network
+    for (unsigned code = 0; code < 8u * Acts * Acts * Acts; ++code) {
+        const bool tell = code & 1u, ready = code & 2u, startOn = code & 4u;
+        unsigned rest = code / 8u;
+        OpdWifiRecovery m;
+        m.tell = tell;
+        bool power = startOn, suppressed = true, closed = !startOn;   // closed: the last word was "off" or "leave"
+        if (!startOn) m.setPower(false);
+        std::vector<bool> heard;
+        const auto say = [&](bool available) { m.gone = !available; heard.push_back(available); };
+        const auto epoch = m.begin();
+        if (m.sayGone(power, true, false)) say(false);
+        const bool told = tell && startOn;
+        assert(heard == std::vector<bool>(told ? 1u : 0u, false));
+        for (unsigned k = 0; k < 3u; ++k, rest /= Acts) {
+            switch (rest % Acts) {
+            case PowerOff: power = false; m.setPower(false); closed = true; break;
+            case PowerOn:  power = true; m.setPower(true); closed = false; break;
+            case Leave:    m.disconnect(); closed = true; break;
+            default: break;
+            }
+        }
+        opdWifiNotify(m.finish(epoch, ready, power, suppressed), ready, say, [] {});
+        assert(m.acceptsRequests(true) == ready);
+        if (!ready) assert(heard.size() == (told ? 2u : 1u) && !heard.back() && m.gone);
+        // "Gone" is always taken back once the driver runs. If it was not said, everything is as without it.
+        if (ready && told) assert(heard == std::vector<bool>({false, true}) && !m.gone);
+        if (ready && !told) assert(heard == std::vector<bool>(closed ? 0u : 1u, true));
+        // The news does not open a network that was switched off or left
+        if (ready) assert(suppressed == closed && m.cancelled == closed);
+    }
+    // airportd hears of the beginning only if it can use it: every combination of the driver's state
+    for (unsigned bits = 0; bits < 64u; ++bits) {
+        OpdWifiRecovery m;
+        m.tell = bits & 1u;
+        m.cancelled = !(bits & 2u);   // the network was left before the restart
+        m.gone = !(bits & 4u);        // it has heard so already
+        assert(m.sayGone(bits & 8u, bits & 16u, !(bits & 32u)) == (bits == 63u));
+    }
+    assert(OpdWifiRecovery().tell);   // on by default
+    bool suppressed = true;
+    OpdWifiRecovery m;            // the restart failed; Wi-Fi is switched on again, and off before the next restart is over
+    m.gone = true;
+    assert(!m.finish(m.begin(), false, true, suppressed));
+    m.setPower(true);
+    const auto epoch = m.begin();
+    m.setPower(false);
+    assert(m.finish(epoch, true, false, suppressed) && suppressed);
+}
+
 static void testBootAndRestartTickets() {
     using State = OpdWpssState;
     OpdWpssTickets q;
@@ -2766,14 +3383,23 @@ void testWifiSuspendCommands() {
     assert(kHtcMsgSuspendDone == 6u && kHtcMsgSuspendRefused == 7u);
 }
 
+// The line `s6 wifi join <network> <passphrase>` reaches the log without the two. Every other line is logged whole, scripts look for them.
+static void testConsoleLineInLog() {
+    const char *shown = opd2515_wmi::loggedConsoleLine("join Lab secret-12");
+    assert(std::strstr(shown, "Lab") == nullptr && std::strstr(shown, "secret") == nullptr && std::strncmp(shown, "join", 4) == 0);
+    for (const char *other : { "stats", "temp", "status", "leave", "joined", "scan 5180", "ps on" }) assert(std::strcmp(opd2515_wmi::loggedConsoleLine(other), other) == 0);
+}
+
 int main() {
     testWifiSuspendCommands();
     wifi_queue_test::testDisconnectOrdering();
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();
+    testConsoleLineInLog();
     testBootAndRestartTickets();
     testWpssRestart();
     testWifiRecovery();
+    testRestartIsTold();
     testAwdlQuiesceDuringRestart();
     testScanCacheRefresh();
     testScanCoverage();
@@ -2781,6 +3407,7 @@ int main() {
     testFullCacheRevalidationGuard();
     testBssRevalidationGuard();
     testBssGuardAfterChannelMove();
+    testPowersave();
     testAuthTxTracker();
     testBssChannelGrid();
     testBssPrimaryChannelAndBleed();

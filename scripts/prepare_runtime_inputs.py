@@ -18,8 +18,13 @@ Subcommands:
   build-data-seed      [New users, 0->1] Build data-ram2g.dbr + data-<N>g.dbr from local decrypted OS DMG.
   build-gpu-and-trust  [New users, 0->1] Compile BlueTool, fetch 26C5035r IPSW trustcaches via HTTP Range,
                        and assemble opd2515-gpu-addon.bin + opd2515-owner-trust-gpu.bundle.
+  check-camera         Read-only: is the CDHash of an OPDCamera build (a file, a hash, or those installed on the
+                       tablet over ssh) in the owner trust bundle? AMFI refuses to start one that is not. Exit status
+                       0 when it is, 1 when it is not, 3 when a camera's signature cannot be read, 4 when the
+                       check cannot run.
 
-Safety guarantee: 100% host-side. NEVER flashes, formats, or writes to any connected tablet or block device.
+Safety guarantee: 100% host-side. NEVER flashes, formats, or writes to any connected tablet or block device
+(check-camera --pad only reads the installed extensions' signatures over ssh).
 """
 from __future__ import annotations
 
@@ -30,6 +35,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -40,7 +46,25 @@ import zlib
 from contextlib import ExitStack
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Never write root-owned __pycache__/*.pyc inside signed app bundles when invoked by opd-updaterd.
+sys.dont_write_bytecode = True
+
+
+def _add_ota_helper_search_path(script_dir: Path, app_ota_dir: Path) -> None:
+    sys.path.insert(0, str(script_dir))
+    # During v2.2.0 -> v2.2.1 transition, an older daemon copies prepare_runtime_inputs.py
+    # without newer sibling ota_toolchain.py; fall back to the copy bundled inside the app.
+    if (
+        not (script_dir / "firmware_pins.py").is_file()
+        or not (script_dir / "ota_toolchain.py").is_file()
+    ) and app_ota_dir.is_dir():
+        sys.path.insert(1, str(app_ota_dir))
+
+
+_add_ota_helper_search_path(
+    Path(__file__).resolve().parent,
+    Path("/Applications/OPDTouchControl.app/Contents/Resources/ota"),
+)
 from firmware_pins import describe_pins, fingerprint_file, matches_pin, read_pins
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -87,6 +111,28 @@ PINNED_IPSW_TRUSTCACHES = (
     ("Cryptex1,SystemOS", "28053cd170ead6c723f1d9e27ea8a0a5f94af91f19b961319751cfd8aa7b3eb3"),
     ("Cryptex1,AppOS", "1db4326f40b9e7a81d58da167bfc448a2f22479854beab0132ee18dd2e004c58"),
 )
+# Pinned macOS 27.3 (26C5035r) Apple-signed universal (x86_64/arm64/arm64e/arm64e.x1)
+# libsystem dylibs from the official OS DMG (/usr/lib/system/). SystemOS Cryptex only
+# ships thin arm64e slices, so iOS Simulator arm64 processes require these universal
+# dylibs under /private/var/ngpu/lib/system/ (bindfs-unioned onto /usr/lib).
+PINNED_SIM_LIBSYSTEM: tuple[dict[str, object], ...] = (
+    {
+        "name": "libsystem_kernel.dylib",
+        "size": 1856768,
+        "sha256": "d6d2d014175f479723ca1cf65c7aa4f93456d0c1142096ec6779c6c6efa005e1",
+    },
+    {
+        "name": "libsystem_platform.dylib",
+        "size": 694272,
+        "sha256": "9bdecfcda1e1d01c4c11d9ac3e13a4efb779a0d3115315ab52492aeec6dbe6e3",
+    },
+    {
+        "name": "libsystem_pthread.dylib",
+        "size": 689888,
+        "sha256": "62753609695e6809d11d7777604506382e75ad587e303c0b42245163769724d3",
+    },
+)
+DEFAULT_SIM_LIBSYSTEM_DIR = ROOT / ".shngroot-cache/26C5035r/sim-libsystem"
 GIB = 1024**3
 PAGE = 4096
 VROOT_HEADER_BYTES = 160
@@ -238,6 +284,7 @@ def validate_gpu_addon(path: Path) -> dict:
     has_metal = any(e.endswith("NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal") for e in entries)
     has_bluetool = "sbin/BlueTool" in entries
     has_boot_shim = "bootshim/apfs_boot_util" in entries
+    has_sim_libsystem = all(f"lib/system/{spec['name']}" in entries for spec in PINNED_SIM_LIBSYSTEM)
     return {
         "path": str(path),
         "bytes": path.stat().st_size,
@@ -246,6 +293,7 @@ def validate_gpu_addon(path: Path) -> dict:
         "has_native_adreno_metal": has_metal,
         "has_bluetool": has_bluetool,
         "has_boot_shim": has_boot_shim,
+        "has_sim_libsystem": has_sim_libsystem,
         "entries": entries,
     }
 
@@ -848,29 +896,299 @@ def cmd_import_from_esp(args: argparse.Namespace) -> int:
     return 0
 
 
+_CPU_TYPE_X86_64 = 0x01000007
+_CPU_TYPE_ARM64 = 0x0100000C
+_CPU_SUBTYPE_MASK = 0x00FFFFFF
+_CPU_SUBTYPE_ARM64_ALL = 0
+_CPU_SUBTYPE_ARM64E = 2
+
+
+def parse_macho_fat_slices(data: bytes) -> list[tuple[int, int, int, int]]:
+    """Parse a Mach-O universal (FAT) binary header.
+
+    Returns a list of ``(cputype, cpusubtype, offset, size)`` tuples and raises
+    ``ValueError`` on thin Mach-O files, truncated headers, or out-of-bounds slices.
+    """
+    if len(data) < 8:
+        raise ValueError(f"Mach-O FAT buffer too small ({len(data)} B)")
+    magic = data[:4]
+    if magic == b"\xca\xfe\xba\xbe":
+        endian, is_64 = ">", False
+    elif magic == b"\xbe\xba\xfe\xca":
+        endian, is_64 = "<", False
+    elif magic == b"\xca\xfe\xba\xbf":
+        endian, is_64 = ">", True
+    elif magic == b"\xbf\xba\xfe\xca":
+        endian, is_64 = "<", True
+    else:
+        raise ValueError(f"Not a Mach-O universal (FAT) binary (magic={magic.hex()})")
+
+    nfat = struct.unpack_from(f"{endian}I", data, 4)[0]
+    if not (1 <= nfat <= 32):
+        raise ValueError(f"Invalid Mach-O FAT slice count: {nfat}")
+
+    entry_size = 32 if is_64 else 20
+    header_end = 8 + nfat * entry_size
+    if len(data) < header_end:
+        raise ValueError(f"Truncated Mach-O FAT header ({len(data)} < {header_end})")
+
+    slices: list[tuple[int, int, int, int]] = []
+    for i in range(nfat):
+        at = 8 + i * entry_size
+        if is_64:
+            cputype, cpusubtype, offset, size, _align, _res = struct.unpack_from(f"{endian}IIQQII", data, at)
+        else:
+            cputype, cpusubtype, offset, size, _align = struct.unpack_from(f"{endian}IIIII", data, at)
+        if offset < header_end or size == 0 or offset + size > len(data):
+            raise ValueError(f"Mach-O FAT slice[{i}] out of bounds (offset={offset}, size={size}, total={len(data)})")
+        slices.append((cputype, cpusubtype, offset, size))
+    return slices
+
+
+def fat_slice_names(data: bytes) -> set[str]:
+    """Return canonical architecture names present in a Mach-O FAT binary."""
+    names: set[str] = set()
+    for cputype, cpusubtype, _, _ in parse_macho_fat_slices(data):
+        sub = cpusubtype & _CPU_SUBTYPE_MASK
+        if cputype == _CPU_TYPE_ARM64:
+            if sub == _CPU_SUBTYPE_ARM64_ALL:
+                names.add("arm64")
+            elif sub == _CPU_SUBTYPE_ARM64E:
+                names.add("arm64e")
+            else:
+                names.add(f"arm64_sub{sub}")
+        elif cputype == _CPU_TYPE_X86_64:
+            names.add("x86_64")
+        else:
+            names.add(f"cpu_0x{cputype:x}_sub{sub}")
+    return names
+
+
+def validate_sim_libsystem_dir(directory: Path, check_pins: bool = True) -> dict:
+    """Validate universal Apple-signed libsystem_{kernel,platform,pthread}.dylib files.
+
+    Rejects symlinks, missing files, thin (arm64e-only) binaries, and size/SHA-256
+    mismatches against ``PINNED_SIM_LIBSYSTEM`` (when ``check_pins=True``).
+    """
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError(f"Simulator libsystem directory is not a real directory: {directory}")
+
+    files_meta: dict[str, dict] = {}
+    for spec in PINNED_SIM_LIBSYSTEM:
+        name = str(spec["name"])
+        expected_size = int(spec["size"])
+        expected_sha = str(spec["sha256"])
+        p = directory / name
+        if p.is_symlink() or not p.is_file():
+            raise ValueError(f"Missing or symlinked simulator dylib: {p}")
+        data = p.read_bytes()
+        arches = fat_slice_names(data)
+        if not {"arm64", "arm64e"}.issubset(arches):
+            raise ValueError(f"{p.name}: missing required universal slices arm64+arm64e (found {sorted(arches)})")
+        digest = hashlib.sha256(data).hexdigest()
+        if check_pins:
+            if len(data) != expected_size or digest != expected_sha:
+                raise ValueError(
+                    f"{p.name}: pin mismatch (got size={len(data)} sha256={digest}, "
+                    f"expected size={expected_size} sha256={expected_sha})"
+                )
+        files_meta[name] = {
+            "path": str(p),
+            "size": len(data),
+            "sha256": digest,
+            "arches": sorted(arches),
+        }
+    return {"dir": str(directory), "files": files_meta}
+
+
+def _resolve_os_dmg(explicit: Path | None) -> Path:
+    if explicit is not None:
+        os_dmg = explicit.expanduser().resolve()
+        if not os_dmg.is_file():
+            raise SystemExit(f"ERROR: OS DMG not found: {os_dmg}")
+        return os_dmg
+    default_cache = ROOT / ".shngroot-cache/26C5035r"
+    cands = sorted(default_cache.glob("*.dmg")) if default_cache.is_dir() else []
+    if cands:
+        cands.sort(key=lambda p: p.stat().st_size, reverse=True)
+        return cands[0].resolve()
+    raise SystemExit(
+        "ERROR: No decrypted OS DMG found under .shngroot-cache/26C5035r/.\n"
+        "  Run `python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img` first,\n"
+        "  or pass `--os-dmg /path/to/141-22233-021.dmg` explicitly."
+    )
+
+
+def _abspath_no_deref(path: Path) -> Path:
+    """Expand `~` and normalize to an absolute path without resolving leaf symlinks."""
+    return Path(os.path.abspath(str(path.expanduser())))
+
+
+def _stage_verified_sim_libsystem(
+    source_dir: Path,
+    stage_dir: Path,
+    check_pins: bool = True,
+) -> dict:
+    """Validate and copy ONLY the 3 pinned universal libsystem dylibs into ``stage_dir``.
+
+    Reads each file once, validates Mach-O FAT slices and exact (size, sha256) pins,
+    and writes the verified bytes into ``stage_dir`` (mode 0755), preventing both
+    unfiltered directory packing (e.g. ``.DS_Store`` or extra binaries) and TOCTOU
+    between validation and subsequent packing/codesign steps.
+    """
+    raw_dir = _abspath_no_deref(source_dir)
+    if raw_dir.is_symlink() or not raw_dir.is_dir():
+        raise ValueError(f"Simulator libsystem directory is not a real directory: {raw_dir}")
+
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    files_meta: dict[str, dict] = {}
+    for spec in PINNED_SIM_LIBSYSTEM:
+        name = str(spec["name"])
+        expected_size = int(spec["size"])
+        expected_sha = str(spec["sha256"])
+        p = raw_dir / name
+        if p.is_symlink() or not p.is_file():
+            raise ValueError(f"Missing or symlinked simulator dylib: {p}")
+        data = p.read_bytes()
+        arches = fat_slice_names(data)
+        if not {"arm64", "arm64e"}.issubset(arches):
+            raise ValueError(f"{p.name}: missing required universal slices arm64+arm64e (found {sorted(arches)})")
+        digest = hashlib.sha256(data).hexdigest()
+        if check_pins:
+            if len(data) != expected_size or digest != expected_sha:
+                raise ValueError(
+                    f"{p.name}: pin mismatch (got size={len(data)} sha256={digest}, "
+                    f"expected size={expected_size} sha256={expected_sha})"
+                )
+        dst = stage_dir / name
+        dst.write_bytes(data)
+        os.chmod(dst, 0o755)
+        files_meta[name] = {
+            "path": str(dst),
+            "size": len(data),
+            "sha256": digest,
+            "arches": sorted(arches),
+        }
+    return {"dir": str(stage_dir), "files": files_meta}
+
+
+def extract_sim_libsystem_from_os_dmg(
+    os_dmg: Path,
+    out_dir: Path,
+    check_pins: bool = True,
+) -> dict:
+    """Mount an official macOS 27.3 OS DMG read-only and extract universal libsystem dylibs.
+
+    Uses ``shutil.copyfile`` + ``os.chmod(0o755)`` (never ``cp -p`` / ``chflags``) so APFS
+    restricted/compressed flags on the OS volume never fail extraction. Validates every
+    file in a temporary staging directory before atomically moving them into ``out_dir``.
+    """
+    if not os_dmg.is_file():
+        raise ValueError(f"OS DMG not found: {os_dmg}")
+    out_abs = _abspath_no_deref(out_dir)
+    if out_abs.is_symlink():
+        raise ValueError(f"Refusing to write into symlinked output directory: {out_abs}")
+    if out_abs.exists() and not out_abs.is_dir():
+        raise ValueError(f"Output path exists and is not a directory: {out_abs}")
+    for spec in PINNED_SIM_LIBSYSTEM:
+        dst_check = out_abs / str(spec["name"])
+        if dst_check.is_dir() and not dst_check.is_symlink():
+            raise ValueError(f"Refusing to replace directory at target path: {dst_check}")
+
+    with tempfile.TemporaryDirectory(prefix="opd-sim-libsystem-") as td:
+        td_p = Path(td)
+        mnt = td_p / "mnt"
+        stage = td_p / "stage"
+        mnt.mkdir()
+        stage.mkdir()
+
+        attached = False
+        try:
+            subprocess.run(
+                ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mnt), str(os_dmg)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            attached = True
+            src_sys = mnt / "usr/lib/system"
+            for spec in PINNED_SIM_LIBSYSTEM:
+                name = str(spec["name"])
+                src = src_sys / name
+                if src.is_symlink() or not src.is_file():
+                    raise ValueError(f"OS DMG missing expected file: {src}")
+                dst = stage / name
+                shutil.copyfile(src, dst)
+                os.chmod(dst, 0o755)
+        finally:
+            if attached:
+                det = subprocess.run(["hdiutil", "detach", str(mnt)], capture_output=True, text=True)
+                if det.returncode != 0:
+                    subprocess.run(["hdiutil", "detach", "-force", str(mnt)], capture_output=True, text=True)
+
+        validate_sim_libsystem_dir(stage, check_pins=check_pins)
+
+        out_abs.mkdir(parents=True, exist_ok=True)
+        tmp_written: list[tuple[Path, Path]] = []
+        try:
+            for spec in PINNED_SIM_LIBSYSTEM:
+                name = str(spec["name"])
+                dst = out_abs / name
+                tmp = out_abs / f".{name}.tmp.{os.getpid()}"
+                shutil.copyfile(stage / name, tmp)
+                os.chmod(tmp, 0o755)
+                tmp_written.append((tmp, dst))
+            for tmp, dst in tmp_written:
+                os.replace(tmp, dst)
+        except Exception:
+            for tmp, _ in tmp_written:
+                tmp.unlink(missing_ok=True)
+            raise
+
+    return validate_sim_libsystem_dir(out_abs, check_pins=check_pins)
+
+
+def cmd_extract_sim_dylibs(args: argparse.Namespace) -> int:
+    out_dir = _abspath_no_deref(args.out)
+    if out_dir.is_symlink():
+        raise SystemExit(f"ERROR: Refusing to use symlinked output directory: {out_dir}")
+    if out_dir.exists() and not out_dir.is_dir():
+        raise SystemExit(f"ERROR: Output path exists and is not a directory: {out_dir}")
+    if not args.force and out_dir.is_dir():
+        try:
+            meta = validate_sim_libsystem_dir(out_dir, check_pins=True)
+            print(f"REUSE: Verified universal simulator libsystem dylibs already present at {out_dir}")
+            for name, info in meta["files"].items():
+                print(f"  {name}: {info['size']:,} B sha256={info['sha256'][:16]}... arches={','.join(info['arches'])}")
+            return 0
+        except ValueError:
+            pass
+
+    os_dmg = _resolve_os_dmg(args.os_dmg)
+    print(f"==> Extracting Apple-signed universal libsystem dylibs from {os_dmg.name} -> {out_dir}...")
+    try:
+        meta = extract_sim_libsystem_from_os_dmg(os_dmg, out_dir, check_pins=True)
+    except subprocess.CalledProcessError as err:
+        detail = (err.stderr or err.stdout or "").strip()
+        msg = f"{err} ({detail})" if detail else str(err)
+        raise SystemExit(f"ERROR: extract-sim-dylibs failed: {msg}") from None
+    except ValueError as err:
+        raise SystemExit(f"ERROR: extract-sim-dylibs failed: {err}") from None
+
+    print(f"SUCCESS: Verified 3 universal simulator libsystem dylibs at {out_dir}")
+    for name, info in meta["files"].items():
+        print(f"  {name}: {info['size']:,} B sha256={info['sha256'][:16]}... arches={','.join(info['arches'])}")
+    print(f"\nNext step: pass `--sim-dylibs-dir {out_dir}` to `prepare_runtime_inputs.py build-gpu-and-trust`.")
+    return 0
+
+
 def cmd_build_data_seed(args: argparse.Namespace) -> int:
     unixnu_dir = args.unixnu.resolve()
     runtime_dir = unixnu_dir / RUNTIME_REL
     runtime_dir.mkdir(parents=True, exist_ok=True)
     local_toml = unixnu_dir / "unixnu.local.toml"
 
-    os_dmg = args.os_dmg
-    if os_dmg is None:
-        default_cache = ROOT / ".shngroot-cache/26C5035r"
-        cands = sorted(default_cache.glob("*.dmg")) if default_cache.is_dir() else []
-        # Prefer the ~13.5 GiB OS DMG (largest .dmg in cache dir)
-        if cands:
-            cands.sort(key=lambda p: p.stat().st_size, reverse=True)
-            os_dmg = cands[0]
-        else:
-            raise SystemExit(
-                "ERROR: No decrypted OS DMG found under .shngroot-cache/26C5035r/.\n"
-                "  Run `python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img` first,\n"
-                "  or pass `--os-dmg /path/to/141-22233-021.dmg` explicitly."
-            )
-    os_dmg = os_dmg.expanduser().resolve()
-    if not os_dmg.exists():
-        raise SystemExit(f"ERROR: OS DMG not found: {os_dmg}")
+    os_dmg = _resolve_os_dmg(args.os_dmg)
 
     base_2g = runtime_dir / "data-ram2g.dbr"
     if args.force and base_2g.exists():
@@ -919,22 +1237,42 @@ def cmd_build_data_seed(args: argparse.Namespace) -> int:
     return 0
 
 
-def _codesign_cdhash(path: Path) -> str:
-    res = subprocess.run(
-        ["codesign", "--display", "--verbose=4", str(path)],
-        capture_output=True, text=True, check=True,
-    )
-    m = re.search(r"^CDHash=([a-f0-9]{40})$", res.stderr, re.M)
+def _cdhash_from_codesign_output(text: str, what: object) -> str:
+    m = re.search(r"^CDHash=([a-f0-9]{40})$", text, re.M)
     if not m:
-        raise RuntimeError(f"Could not extract CDHash from codesign output for {path}")
+        raise RuntimeError(f"Could not extract CDHash from codesign output for {what}")
     return m.group(1)
 
 
+def _codesign_cdhash(path: Path, arch: str | None = None) -> str:
+    cmd = ["codesign", "--display", "--verbose=4"]
+    if arch:
+        cmd.extend(["--arch", arch])
+    cmd.append(str(path))
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return _cdhash_from_codesign_output(res.stderr, path)
+
+
+def _codesign_fat_arm64_cdhashes(path: Path) -> list[str]:
+    """Return unique arm64 + arm64e CDHashes for a universal Mach-O binary."""
+    hashes: list[str] = []
+    for arch in ("arm64", "arm64e"):
+        h = _codesign_cdhash(path, arch=arch)
+        if h not in hashes:
+            hashes.append(h)
+    return hashes
+
+
+_FAT_MAGICS = (
+    b"\xca\xfe\xba\xbe",  # FAT_MAGIC
+    b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+    b"\xca\xfe\xba\xbf",  # FAT_MAGIC_64
+    b"\xbf\xba\xfe\xca",  # FAT_CIGAM_64
+)
 _MACHO_MAGICS = (
     b"\xcf\xfa\xed\xfe",  # MH_MAGIC_64
     b"\xfe\xed\xfa\xcf",  # MH_CIGAM_64
-    b"\xca\xfe\xba\xbe",  # FAT_MAGIC
-    b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+    *_FAT_MAGICS,
 )
 
 
@@ -954,6 +1292,26 @@ def _extract_addon_macho_cdhashes(addon_path: Path, work_dir: Path) -> dict[str,
             tmp_bin.write_bytes(body)
             out[name] = _codesign_cdhash(tmp_bin)
     return out
+
+
+def _extract_addon_fat_arm64_cdhashes(addon_path: Path, work_dir: Path) -> list[str]:
+    """Return arm64 + arm64e slice CDHashes for universal FAT Mach-O binaries in an addon."""
+    hashes: list[str] = []
+    stage = work_dir / "addon-fat-cdhash"
+    stage.mkdir(parents=True, exist_ok=True)
+    for idx, (_, _, body) in enumerate(_addon_records(addon_path)):
+        if len(body) >= 8 and body[:4] in _FAT_MAGICS:
+            try:
+                arches = fat_slice_names(body)
+            except ValueError:
+                continue
+            if {"arm64", "arm64e"}.issubset(arches):
+                tmp_bin = stage / f"fat_{idx}"
+                tmp_bin.write_bytes(body)
+                for h in _codesign_fat_arm64_cdhashes(tmp_bin):
+                    if h not in hashes:
+                        hashes.append(h)
+    return hashes
 
 
 GPU_METADATA = "GPUBundles/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json"
@@ -985,22 +1343,49 @@ def merge_gpu_addon(original: Path, rebuilt: Path, output: Path) -> None:
     validate_gpu_addon(output)
 
 
-def gpu_build_environment(environ: dict[str, str]) -> dict[str, str]:
-    """Check the build account, not the desktop user's interactive shell."""
+def gpu_build_environment(environ: dict[str, str], workspace: Path | None = None) -> dict[str, str]:
+    """Check the build account, prioritizing any self-contained OTA workspace toolchain."""
     env = dict(environ)
+    ws_bins: list[str] = []
+    if workspace is not None:
+        tc = workspace / "toolchain"
+        if (tc / "cargo" / "bin" / "cargo").is_file() and (tc / "rustup").is_dir():
+            env.setdefault("CARGO_HOME", str(tc / "cargo"))
+            env.setdefault("RUSTUP_HOME", str(tc / "rustup"))
+        for sub in (tc / "cargo/bin", tc / "bin", tc / "bison/bin", tc / "glslang/bin", tc / "python/bin"):
+            if sub.is_dir():
+                ws_bins.append(str(sub))
+        for d in sorted(tc.glob("LLVM-*/bin"), reverse=True):
+            ws_bins.append(str(d))
     home = Path(env.get("HOME") or Path.home())
     cargo_home = Path(env.get("CARGO_HOME") or home / ".cargo")
     env["CARGO_HOME"] = str(cargo_home)
     env["RUSTUP_HOME"] = env.get("RUSTUP_HOME") or str(home / ".rustup")
-    env["PATH"] = os.pathsep.join(filter(None, (
-        env.get("PATH"), str(cargo_home / "bin"), "/opt/homebrew/opt/rustup/bin",
-        "/opt/homebrew/opt/bison/bin", "/opt/homebrew/bin", "/usr/local/bin",
-    )))
+    # Place keg-only Homebrew bison ahead of system /usr/bin (stock macOS bison 2.3) while keeping
+    # workspace tools and any explicit non-system user PATH directories first.
+    system_dirs = {"/usr/bin", "/bin", "/usr/sbin", "/sbin"}
+    env_parts = [p for p in (env.get("PATH") or "").split(os.pathsep) if p]
+    user_parts = [p for p in env_parts if p not in system_dirs]
+    sys_parts = [p for p in env_parts if p in system_dirs]
+    keg_bison_dirs = [
+        d for d in ("/opt/homebrew/opt/bison/bin", "/usr/local/opt/bison/bin")
+        if Path(d).is_dir()
+    ]
+    env["PATH"] = os.pathsep.join(dict.fromkeys(filter(None, (
+        *ws_bins,
+        *user_parts,
+        str(cargo_home / "bin"),
+        "/opt/homebrew/opt/rustup/bin",
+        *keg_bison_dirs,
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        *sys_parts,
+    ))))
     tools = ("rustup", "cargo", "rustc", "xcrun", "ninja", "bison", "glslangValidator",
              "glslc", "spirv-val", "llvm-as", "llvm-objcopy")
     missing = [name for name in tools if not shutil.which(name, path=env["PATH"])]
     hint = (f"GPU build account uid={os.geteuid()}, RUSTUP_HOME={env['RUSTUP_HOME']}. "
-            "Install Rust 1.98.0 with rust-src for that account and select full Xcode 27 "
+            "Install Rust 1.98.0 with rust-src for that account and select Command Line Tools or Xcode "
             "with the macOS 27 SDK. See docs/BUILD_FROM_SOURCE.md.")
     if missing:
         raise RuntimeError(f"Missing GPU tools: {', '.join(missing)}. {hint}")
@@ -1014,12 +1399,64 @@ def gpu_build_environment(environ: dict[str, str]) -> dict[str, str]:
     sdk = probe("xcrun", "--sdk", "macosx", "--show-sdk-version")
     if not sdk.split(".")[0].isdigit() or int(sdk.split(".")[0]) < 27:
         raise RuntimeError(f"Unsupported macOS SDK {sdk}. {hint}")
-    probe("xcrun", "--find", "xcodebuild")
+    bison_ver_out = probe("bison", "--version")
+    bison_m = re.search(r"\b(\d+)\.(\d+)", bison_ver_out)
+    if not bison_m or (int(bison_m.group(1)), int(bison_m.group(2))) < (3, 7):
+        raise RuntimeError(f"Bison >= 3.7 required (found: {bison_ver_out.splitlines()[0] if bison_ver_out else 'unknown'}). {hint}")
     probe("rustup", "which", "--toolchain", "1.98.0", "cargo")
     sysroot = Path(probe("rustc", "+1.98.0", "--print", "sysroot"))
     if not (sysroot / "lib/rustlib/src/rust/library/core/src/lib.rs").is_file():
         raise RuntimeError(f"Missing rust-src. {hint}")
     return env
+
+
+def _git_safe_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    try:
+        import ota_toolchain as otc
+        otc.propagate_system_proxy(env)
+    except Exception:
+        pass
+    try:
+        count = max(0, int(env.get("GIT_CONFIG_COUNT", "0") or "0"))
+    except ValueError:
+        count = 0
+    existing: dict[str, set[str]] = {}
+    for idx in range(count):
+        k = env.get(f"GIT_CONFIG_KEY_{idx}", "").lower()
+        v = env.get(f"GIT_CONFIG_VALUE_{idx}", "")
+        if k:
+            existing.setdefault(k, set()).add(v)
+    for key, val in (
+        ("safe.directory", "*"),
+        ("http.version", "HTTP/1.1"),
+        ("http.postBuffer", "524288000"),
+    ):
+        if key == "safe.directory":
+            if val in existing.get(key, set()):
+                continue
+        elif key.lower() in existing:
+            continue
+        env[f"GIT_CONFIG_KEY_{count}"] = key
+        env[f"GIT_CONFIG_VALUE_{count}"] = val
+        count += 1
+    env["GIT_CONFIG_COUNT"] = str(count)
+    return env
+
+
+def _prune_broken_git_caches(cache_root: Path, env: dict[str, str]) -> None:
+    """Remove half-initialized git repos (no valid HEAD) left behind by an interrupted fetch."""
+    if not cache_root.is_dir():
+        return
+    for child in cache_root.iterdir():
+        if not child.is_dir() or not (child / ".git").exists():
+            continue
+        chk = subprocess.run(
+            ["git", "-C", str(child), "rev-parse", "--verify", "HEAD"],
+            env=env, capture_output=True, check=False,
+        )
+        if chk.returncode != 0:
+            shutil.rmtree(child, ignore_errors=True)
 
 
 def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path | None = None) -> tuple[Path, Path]:
@@ -1028,10 +1465,15 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
     addon = runtime / "opd2515-gpu-addon.bin"
     trust = runtime / "opd2515-owner-trust-gpu.bundle"
     validate_trust_bundle(trust)
+    git_env = _git_safe_env()
     revision = subprocess.check_output(
-        ["git", "-C", str(unixnu), "rev-parse", "HEAD:drivers/AdrenoMetal"], text=True,
+        ["git", "-C", str(unixnu), "rev-parse", "HEAD:drivers/AdrenoMetal"], text=True, env=git_env,
     ).strip()
-    hashes = set()
+    # The OPDCameras earlier builds trusted (CAMERA_TRUST_RECORD) stay trusted, like in build-gpu-and-trust.
+    try:
+        hashes = set(read_camera_record(runtime / CAMERA_TRUST_RECORD))
+    except CameraRecordError as error:
+        raise CameraRecordError(f"cannot read the trusted OPDCameras: {error}") from None
     if camera:
         hashes.add(_codesign_cdhash(camera))
     if gpu_component(addon) != revision:
@@ -1044,17 +1486,50 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
         if (built.get("component") != revision or built.get("target") != "macos27"
                 or not (plugin / "Shader Cache.app/Contents/MacOS/ShaderCacheRegister").is_file()):
             # UniXNU's Rust bridge builder uses hashlib.file_digest (Python 3.11+).
-            env = gpu_build_environment(dict(os.environ))
+            workspace = unixnu.resolve().parent.parent if unixnu.resolve().parent.name == "work" else None
+            try:
+                env = gpu_build_environment(git_env, workspace=workspace)
+            except RuntimeError as exc:
+                # Only auto-bootstrap into dedicated OTA builder workspaces (never a git repo checkout)
+                # and never waste time bootstrapping when the host macOS SDK itself is unsupported.
+                can_auto_bootstrap = (
+                    workspace is not None
+                    and not (workspace / ".git").exists()
+                    and ((workspace / "toolchain").is_dir() or os.environ.get("OPD_OTA_AUTO_GPU_BOOTSTRAP") == "1")
+                    and os.environ.get("OPD_OTA_NO_AUTO_GPU_BOOTSTRAP") != "1"
+                    and "Unsupported macOS SDK" not in str(exc)
+                )
+                if can_auto_bootstrap:
+                    import ota_toolchain as otc
+                    otc.bootstrap_gpu_toolchain(workspace)
+                    env = gpu_build_environment(_git_safe_env(otc.gpu_toolchain_env(workspace, git_env)), workspace=workspace)
+                else:
+                    raise
             python = sys.executable
             if sys.version_info < (3, 11):
-                candidates = ("python3.12", "python3.13", "python3.14", "python3.11", "python3.15")
-                python = next((path for name in candidates if (path := shutil.which(name, path=env["PATH"]))), None)
+                candidates = ("python3", "python3.12", "python3.13", "python3.14", "python3.11", "python3.15")
+                python = None
+                for name in candidates:
+                    cand = shutil.which(name, path=env["PATH"])
+                    if cand:
+                        ver = subprocess.run([cand, "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"], check=False)
+                        if ver.returncode == 0:
+                            python = cand
+                            break
                 if not python:
                     raise RuntimeError("AdrenoMetal rebuild requires Python 3.11+ (see docs/BUILD_FROM_SOURCE.md)")
             print(f"Building AdrenoMetal {revision} for macos27", flush=True)
-            subprocess.run([python, "-c",
-                            "import runpy; runpy.run_path('scripts/build-boot-runtime.py')['build_plugin']('macos27')"],
-                           cwd=unixnu, env=env, check=True)
+            for attempt in range(1, 3):
+                _prune_broken_git_caches(unixnu / ".cache" / "gpu-reference", env)
+                try:
+                    subprocess.run([python, "-c",
+                                    "import runpy; runpy.run_path('scripts/build-boot-runtime.py')['build_plugin']('macos27')"],
+                                   cwd=unixnu, env=env, check=True)
+                    break
+                except subprocess.CalledProcessError:
+                    if attempt >= 2:
+                        raise
+                    _prune_broken_git_caches(unixnu / ".cache" / "gpu-reference", env)
         built = json.loads(metadata.read_bytes())
         if built.get("component") != revision or built.get("target") != "macos27":
             raise RuntimeError("AdrenoMetal build does not match the UniXNU gitlink")
@@ -1071,8 +1546,9 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
         addon = merged
         if gpu_component(addon) != revision:
             raise RuntimeError("Packed GPU revision mismatch")
-    # Register the actual packed binaries, including preserved boot shims.
+    # Register the actual packed binaries, including preserved boot shims and universal sim dylibs.
     hashes.update(_extract_addon_macho_cdhashes(addon, destination).values())
+    hashes.update(_extract_addon_fat_arm64_cdhashes(addon, destination))
     if hashes:
         combined = destination / trust.name
         subprocess.run([sys.executable, str(unixnu / "scripts/trust-append-module.py"),
@@ -1082,29 +1558,42 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
     return addon, trust
 
 
+def _systemextension_executable(sysex: Path) -> Path | None:
+    """The Mach-O executable of an OPDCamera.systemextension bundle (CFBundleExecutable, else OPDCamera)."""
+    exec_name = "OPDCamera"
+    info_plist = sysex / "Contents/Info.plist"
+    if info_plist.is_file():
+        try:
+            pl = plistlib.loads(info_plist.read_bytes())
+            cf_exec = pl.get("CFBundleExecutable")
+            if isinstance(cf_exec, str) and cf_exec and "/" not in cf_exec and "\\" not in cf_exec and cf_exec not in (".", ".."):
+                exec_name = cf_exec
+        except Exception:
+            pass
+    cand = sysex / "Contents/MacOS" / exec_name
+    return cand if cand.is_file() else None
+
+
 def _find_opd_camera_binary(cam_dir: Path) -> Path | None:
     """Locate the OPDCamera.systemextension Mach-O executable inside an extracted OPDCamera-kit."""
     for sysex in sorted(cam_dir.rglob("OPDCamera.systemextension")):
-        if not sysex.is_dir():
-            continue
-        exec_name = "OPDCamera"
-        info_plist = sysex / "Contents/Info.plist"
-        if info_plist.is_file():
-            try:
-                pl = plistlib.loads(info_plist.read_bytes())
-                cf_exec = pl.get("CFBundleExecutable")
-                if isinstance(cf_exec, str) and cf_exec and "/" not in cf_exec and "\\" not in cf_exec and cf_exec not in (".", ".."):
-                    exec_name = cf_exec
-            except Exception:
-                pass
-        cand = sysex / "Contents/MacOS" / exec_name
-        if cand.is_file():
+        if sysex.is_dir() and (cand := _systemextension_executable(sysex)):
             return cand
     for name in ("OPDCamera", "OPDCameraExtension"):
         for ext_bin in sorted(cam_dir.rglob(name)):
             if ext_bin.is_file() and ext_bin.parent.name == "MacOS":
                 return ext_bin
     return None
+
+
+def opd_camera_executable(path: Path) -> Path | None:
+    """The OPDCamera executable a path names: the file itself, the executable of that .systemextension bundle, or the
+    one inside an extracted OPDCamera-kit."""
+    if path.is_file():
+        return path
+    if path.suffix == ".systemextension":
+        return _systemextension_executable(path)
+    return _find_opd_camera_binary(path) if path.is_dir() else None
 
 
 def _fetch_ipsw_trustcaches(ipsw_spec: str, cache_dir: Path) -> list[Path]:
@@ -1295,6 +1784,25 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
             subprocess.run(music_add_args, check=True)
             with_bt_addon = with_music_addon
 
+        sim_stage: Path | None = None
+        if getattr(args, "sim_dylibs_dir", None) is not None:
+            sim_stage = td_p / "sim-libsystem-stage"
+            try:
+                _stage_verified_sim_libsystem(args.sim_dylibs_dir, sim_stage, check_pins=True)
+            except ValueError as err:
+                raise SystemExit(f"ERROR: Invalid --sim-dylibs-dir: {err}") from None
+            print(f"==> [3c/5] Packing verified universal simulator libsystem dylibs from {args.sim_dylibs_dir}...")
+            with_sim_addon = td_p / "gpu-with-sim-libsystem.bin"
+            subprocess.run(
+                [
+                    sys.executable, str(unixnu_dir / "scripts/addon-add-dir.py"),
+                    str(with_bt_addon), str(with_sim_addon),
+                    "lib/system", str(sim_stage),
+                ],
+                check=True,
+            )
+            with_bt_addon = with_sim_addon
+
         # 4. Add AutoLogin daemon for user:password
         print(f"==> [4/5] Adding AutoLogin addon for user '{args.user.split(':', 1)[0]}'...")
         final_addon_tmp = td_p / "opd2515-gpu-addon.bin"
@@ -1335,8 +1843,14 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
         addon_macho_hashes = _extract_addon_macho_cdhashes(final_addon_tmp, td_p)
         for entry_name, entry_hash in addon_macho_hashes.items():
             cdhashes.append(entry_hash)
+        if sim_stage is not None:
+            for spec in PINNED_SIM_LIBSYSTEM:
+                cdhashes.extend(_codesign_fat_arm64_cdhashes(sim_stage / str(spec["name"])))
 
-        # Optionally include OPDCamera.systemextension CDHash from releases/companion/OPDCamera-kit.tar.zst
+        # OPDCamera.systemextension: the CDHash of releases/companion/OPDCamera-kit.tar.zst, those of --camera-cdhash, and
+        # those earlier builds trusted (CAMERA_TRUST_RECORD).
+        camera_record = runtime_dir / CAMERA_TRUST_RECORD
+        kit_camera: str | None = None
         cam_tar = ROOT / "releases/companion/OPDCamera-kit.tar.zst"
         if cam_tar.is_file() and shutil.which("zstd"):
             cam_dir = td_p / "opdcam"
@@ -1351,12 +1865,29 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
                     raise RuntimeError(f"zstd decompression failed for {cam_tar}")
             cam_bin = _find_opd_camera_binary(cam_dir)
             if cam_bin is not None:
-                cdhashes.append(_codesign_cdhash(cam_bin))
+                kit_camera = _codesign_cdhash(cam_bin)
+                print(f"  OPDCamera {kit_camera} from {cam_tar.name}")
             else:
                 print(
                     f"WARNING: OPDCamera executable not found inside {cam_tar}; skipping camera CDHash",
                     file=sys.stderr,
                 )
+
+        try:
+            camera_hashes = camera_cdhashes(camera_record, kit_camera, args.camera_cdhash, args.forget_camera_cdhash)
+            recorded = set(read_camera_record(camera_record))
+        except ValueError as error:
+            raise SystemExit(f"ERROR: {error}")
+        for value in sorted(recorded & camera_hashes - {kit_camera}):
+            print(f"  OPDCamera {value} kept from {camera_record.name}")
+        for value in sorted({value.lower() for value in args.forget_camera_cdhash}):
+            if value == kit_camera:
+                print(f"  OPDCamera {value} is the camera of {cam_tar.name}; it stays trusted and recorded")
+            elif value in recorded:
+                print(f"  OPDCamera {value} forgotten: no longer trusted or recorded")
+            else:
+                print(f"WARNING: --forget-camera-cdhash {value} is not in {camera_record.name}", file=sys.stderr)
+        cdhashes.extend(camera_hashes)
 
         for extra in args.extra_cdhash:
             cdhashes.append(extra.lower())
@@ -1376,6 +1907,7 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
         os.replace(dst_gpu.with_suffix(".bin.tmp"), dst_gpu)
         shutil.copy2(final_trust_tmp, dst_trust.with_suffix(".bundle.tmp"))
         os.replace(dst_trust.with_suffix(".bundle.tmp"), dst_trust)
+        write_camera_record(camera_record, camera_hashes)
 
         if local_toml.is_file():
             update_local_toml_key(local_toml, "gpu_addon", str(RUNTIME_REL / dst_gpu.name))
@@ -1390,6 +1922,170 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
         import nativemetal
         nativemetal.add(unixnu_dir)
     return 0
+
+
+def trust_bundle_cdhashes(bundle: Path) -> set[str]:
+    """Every CDHash of a trust bundle, all modules, as lowercase hex."""
+    meta = validate_trust_bundle(bundle)
+    data = bundle.read_bytes()
+    hashes: set[str] = set()
+    for i in range(meta["module_count"]):
+        start = struct.unpack_from("<I", data, 4 + 4 * i)[0]
+        for e in range(meta["entries_per_module"][i]):
+            at = start + 24 + 24 * e
+            hashes.add(data[at:at + 20].hex())
+    return hashes
+
+
+# Next to opd2515-owner-trust-gpu.bundle: the OPDCamera CDHashes build-gpu-and-trust has put into the owner module, one per
+# line. Each build keeps them, because the camera installed on the tablet is whatever build was installed there, not
+# necessarily the one in releases/companion/OPDCamera-kit.tar.zst, and AMFI refuses to start an OPDCamera (restricted
+# entitlements) whose CDHash the trust cache does not hold. The kit's camera is recorded too: after the kit moves on, a
+# tablet that has not reinstalled OPDCamera still runs it. --forget-camera-cdhash removes one.
+CAMERA_TRUST_RECORD = "opd2515-owner-trust-gpu.camera"
+# OPDCamera-kit's install.sh puts the extension in the Library of the user who runs it.
+TABLET_USERS = "/Users"
+CAMERA_IN_HOME = "Library/OPDCamera/OPDCamera.systemextension/Contents/MacOS/OPDCamera"
+CAMERA_ON_TABLET = f"{TABLET_USERS}/*/{CAMERA_IN_HOME}"
+_CDHASH_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+class CameraRecordError(ValueError):
+    pass
+
+
+def read_camera_record(path: Path) -> list[str]:
+    if not path.is_file():
+        return []
+    hashes = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        value = line.strip().lower()
+        if not value or value.startswith("#"):
+            continue
+        if not _CDHASH_RE.match(value):
+            raise CameraRecordError(f"{path}:{number}: not a 40-hex CDHash: {line!r} (fix or delete that line)")
+        hashes.append(value)
+    return hashes
+
+
+def write_camera_record(path: Path, hashes: set[str]) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("".join(f"{value}\n" for value in sorted(hashes)), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def camera_cdhashes(record: Path, kit_camera: str | None, given: list[str], forget: list[str] = ()) -> set[str]:
+    """The OPDCamera CDHashes a new owner module trusts: those the record keeps and the given ones, less the forgotten
+    ones, plus the kit's (always trusted)."""
+    added = {value.lower() for value in given}
+    forgotten = {value.lower() for value in forget}
+    for value in added | forgotten:
+        if not _CDHASH_RE.match(value):
+            raise ValueError(f"camera CDHash {value}: not 40-hex")
+    hashes = (set(read_camera_record(record)) | added) - forgotten
+    if kit_camera:
+        hashes.add(kit_camera.lower())
+    return hashes
+
+
+# check-camera's exit status: 1 when a camera is not in the trust bundle (scripts/deploy_esp_kernel.sh stops), 3 when a
+# camera's signature could not be read (tablet unreachable over ssh, no OPDCamera installed, codesign failed; deploy warns
+# and goes on), 4 when the check itself could not run (trust bundle missing or invalid, bad --cdhash; deploy stops).
+CHECK_CAMERA_UNREADABLE = 3
+CHECK_CAMERA_ERROR = 4
+SSH_TIMEOUT_S = 60
+
+
+class CameraUnreadable(Exception):
+    pass
+
+
+def _tablet_camera_cdhashes(host: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """The OPDCameras installed in any user's Library on the tablet, over ssh: ([(source, cdhash)], [unreadable])."""
+    script = (f'found=0; for f in {CAMERA_ON_TABLET}; do [ -f "$f" ] || continue; found=1; echo "@@camera $f"; '
+              '/usr/bin/codesign --display --verbose=4 "$f" 2>&1 || echo "@@unreadable"; done; '
+              '[ "$found" = 1 ] || echo "@@none"')
+    try:
+        res = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5",
+             "-o", "ServerAliveCountMax=3", host, f"/bin/sh -c {shlex.quote(script)}"],
+            capture_output=True, text=True, check=False, timeout=SSH_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        raise CameraUnreadable(f"ssh {host} did not finish within {SSH_TIMEOUT_S} s") from None
+    except OSError as error:
+        raise CameraUnreadable(f"cannot run ssh: {error}") from None
+    detail = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else f"exit status {res.returncode}"
+    if res.returncode == 255:
+        raise CameraUnreadable(f"cannot reach {host} over ssh: {detail}")
+    if res.returncode:
+        raise CameraUnreadable(f"listing the OPDCameras on {host} failed: {detail}")
+    if re.search(r"^@@none$", res.stdout, re.M):
+        raise CameraUnreadable(f"no OPDCamera installed on {host} ({CAMERA_ON_TABLET}; "
+                               "other users' Libraries are readable only by root)")
+    parts = re.split(r"^@@camera (.+)$", res.stdout, flags=re.M)
+    cameras: list[tuple[str, str]] = []
+    unreadable: list[str] = []
+    for path, body in zip(parts[1::2], parts[2::2]):
+        lines = [line for line in body.strip().splitlines() if not line.startswith("@@")]
+        try:
+            if re.search(r"^@@unreadable$", body, re.M):
+                raise RuntimeError(lines[-1] if lines else "codesign failed")
+            cameras.append((f"{host}:{path}", _cdhash_from_codesign_output(body, f"{host}:{path}")))
+        except RuntimeError as error:
+            unreadable.append(f"codesign on {host} cannot read {path}: {error}")
+    if not cameras and not unreadable:
+        raise CameraUnreadable(f"unexpected output listing the OPDCameras on {host}: {res.stdout.strip()[:200]!r}")
+    return cameras, unreadable
+
+
+def _local_camera_cdhash(path: Path) -> tuple[str, Path]:
+    binary = opd_camera_executable(path)
+    if binary is None:
+        raise CameraUnreadable(f"no OPDCamera executable in {path}")
+    try:
+        return _codesign_cdhash(binary), binary
+    except subprocess.CalledProcessError as error:
+        raise CameraUnreadable(f"codesign cannot read {binary}: {(error.stderr or '').strip() or error}") from None
+    except (OSError, RuntimeError) as error:
+        raise CameraUnreadable(f"{binary}: {error}") from None
+
+
+def cmd_check_camera(args: argparse.Namespace) -> int:
+    trust = args.trust or args.unixnu.resolve() / RUNTIME_REL / "opd2515-owner-trust-gpu.bundle"
+    unreadable: list[str] = []
+    try:
+        if args.cdhash:
+            if not _CDHASH_RE.match(args.cdhash.lower()):
+                print(f"ERROR: check-camera: --cdhash {args.cdhash}: not a 40-hex CDHash", file=sys.stderr)
+                return CHECK_CAMERA_ERROR
+            cameras = [("--cdhash", args.cdhash.lower())]
+        elif args.binary:
+            cdhash, binary = _local_camera_cdhash(args.binary)
+            cameras = [(str(binary), cdhash)]
+        else:
+            cameras, unreadable = _tablet_camera_cdhashes(args.pad)
+    except CameraUnreadable as error:
+        print(f"ERROR: check-camera: {error}", file=sys.stderr)
+        return CHECK_CAMERA_UNREADABLE
+    try:
+        trusted = trust_bundle_cdhashes(trust)
+    except (OSError, ValueError, struct.error) as error:
+        print(f"ERROR: check-camera: cannot read the trust bundle {trust}: {error}", file=sys.stderr)
+        return CHECK_CAMERA_ERROR
+    missing = [(source, cdhash) for source, cdhash in cameras if cdhash not in trusted]
+    for source, cdhash in cameras:
+        if cdhash in trusted:
+            print(f"PASS: OPDCamera {cdhash} ({source}) is in {trust}")
+    for source, cdhash in missing:
+        print(f"FAIL: OPDCamera {cdhash} ({source}) is not in {trust}; AMFI will refuse to start it (OS_REASON_EXEC).\n"
+              "  Install the OPDCamera of releases/companion/OPDCamera-kit.tar.zst (its install.sh), or rebuild the trust "
+              f"bundle with `build-gpu-and-trust --camera-cdhash {cdhash}`.", file=sys.stderr)
+    for message in unreadable:
+        print(f"ERROR: check-camera: {message}", file=sys.stderr)
+    if missing:
+        return 1
+    return CHECK_CAMERA_UNREADABLE if unreadable else 0
 
 
 def cmd_build_root_policies(args: argparse.Namespace) -> int:
@@ -1455,14 +2151,50 @@ def main() -> int:
     ota.add_argument("--board", required=True, type=Path)
     ota.add_argument("--camera-kit", type=Path)
 
+    p_sim = sub.add_parser(
+        "extract-sim-dylibs",
+        help="Extract & verify Apple-signed universal libsystem dylibs from local OS DMG for iOS Simulator",
+    )
+    p_sim.add_argument(
+        "--os-dmg",
+        type=Path,
+        default=None,
+        help="Decrypted macOS 27.3 OS DMG (default: auto-find in .shngroot-cache/26C5035r/)",
+    )
+    p_sim.add_argument(
+        "--out",
+        type=Path,
+        default=DEFAULT_SIM_LIBSYSTEM_DIR,
+        help=f"Output directory for verified universal dylibs (default: {DEFAULT_SIM_LIBSYSTEM_DIR})",
+    )
+    p_sim.add_argument("--force", action="store_true", help="Re-extract even if verified files already exist")
+
     p_gpu = sub.add_parser("build-gpu-and-trust", help="Assemble opd2515-gpu-addon.bin + opd2515-owner-trust-gpu.bundle")
     p_gpu.add_argument("--ipsw", default=DEFAULT_IPSW_URL, help="Local path or Apple CDN HTTPS URL to 26C5035r IPSW")
     p_gpu.add_argument("--build-plugin", action="store_true", help="Build Turnip + NativeAdrenoMetal plugin first if missing")
     p_gpu.add_argument("--user", default="macos:macos", help="AutoLogin user:password (default: macos:macos)")
     p_gpu.add_argument("--extra-cdhash", action="append", default=[], help="Additional 40-hex CDHash to append to owner trust module")
+    p_gpu.add_argument("--camera-cdhash", action="append", default=[],
+                       help=f"40-hex CDHash of an installed OPDCamera; trusted by this and later builds ({CAMERA_TRUST_RECORD})")
+    p_gpu.add_argument("--forget-camera-cdhash", action="append", default=[],
+                       help=f"40-hex CDHash to remove from {CAMERA_TRUST_RECORD}; this and later builds no longer trust it "
+                            "(the camera of OPDCamera-kit.tar.zst stays trusted)")
     p_gpu.add_argument("--force", action="store_true", help="Rebuild Turnip even if dylib exists")
     p_gpu.add_argument("--with-nativemetal", action="store_true",
                        help="Also put the optional NativeMetal driver beside the default one (see scripts/nativemetal.py)")
+    p_gpu.add_argument(
+        "--sim-dylibs-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of verified universal libsystem_{kernel,platform,pthread}.dylib (from `extract-sim-dylibs`) to pack into lib/system/ for iOS Simulator",
+    )
+
+    p_cam = sub.add_parser("check-camera", help="Read-only: is an OPDCamera build's CDHash in the owner trust bundle?")
+    p_cam.add_argument("--trust", type=Path, help="Trust bundle (default: runtime/opd2515-owner-trust-gpu.bundle)")
+    cam_source = p_cam.add_mutually_exclusive_group(required=True)
+    cam_source.add_argument("--pad", metavar="SSH_HOST", help=f"Read every {CAMERA_ON_TABLET} on the tablet over ssh")
+    cam_source.add_argument("--binary", type=Path, help="OPDCamera executable, OPDCamera.systemextension, or an extracted kit")
+    cam_source.add_argument("--cdhash", help="40-hex CDHash")
 
     p_rp = sub.add_parser("build-root-policies", help="Generate & verify local RSA-3072 VerifiedRoot policies (verified-root-26C5035r)")
     p_rp.add_argument("--force", action="store_true", help="Regenerate owner RSA-3072 key and policies even if valid")
@@ -1480,7 +2212,11 @@ def main() -> int:
                 extension = work / "OPDCamera.systemextension"
                 subprocess.run(["codesign", "--verify", "--strict", str(extension)], check=True)
                 camera = extension / "Contents/MacOS/OPDCamera"
-            addon, trust = prepare_ota_gpu(args.unixnu.resolve(), args.board.resolve(), work, camera)
+            try:
+                addon, trust = prepare_ota_gpu(args.unixnu.resolve(), args.board.resolve(), work, camera)
+            except CameraRecordError as error:
+                print(f"ERROR: ota-gpu: {error}", file=sys.stderr)
+                return 1
             shutil.copyfile(addon, args.stage / "gpu.bin")
             shutil.copyfile(trust, args.stage / "trust.bundle")
         return 0
@@ -1490,10 +2226,14 @@ def main() -> int:
         return cmd_import_from_esp(args)
     if args.cmd == "build-data-seed":
         return cmd_build_data_seed(args)
+    if args.cmd == "extract-sim-dylibs":
+        return cmd_extract_sim_dylibs(args)
     if args.cmd == "build-gpu-and-trust":
         return cmd_build_gpu_and_trust(args)
     if args.cmd == "build-root-policies":
         return cmd_build_root_policies(args)
+    if args.cmd == "check-camera":
+        return cmd_check_camera(args)
     return 2
 
 

@@ -8,7 +8,7 @@
 
 | 子系统 | 关键地址 / 资源 | 状态与硬红线 |
 |---|---|---|
-| **SoC / 内存窗口** | SM8845P（`soc_id=727`，8-core Oryon），高位 RAM `0x9_8000_0000..0xB_0000_0000` | 低位保留区 `0xD4800000`（8 MiB UEFI UFS/DXE）与 `0xFC800000`（43 MiB `cont_splash_region`）必须留在 `owned_memory_outside_reserved` 中，**禁止**被 VM 回收 |
+| **SoC / 内存窗口** | SM8845P（`soc_id=727`，8-core Oryon），高位 RAM `0x9_8000_0000..0xB_0000_0000` | 低位保留区 `0xD4800000`（8 MiB UEFI UFS/DXE）与 `0xFC800000`（43 MiB `cont_splash_region`）必须留在 `owned_memory_outside_reserved` 中，**禁止**被 VM 回收；新版 GBL（6.3.x）会把虚拟机管理程序等固件内存也报成空闲，所以这个清单要包含原厂设备树里 4 GiB 以下全部启用的固定保留区，以及 `/memory` 之外的空档（`trust_ui_vm`、`oem_vm` 是可复用内存，不在内；`tests/test_firmware_memory.py`） |
 | **APPS SMMU** | `apps-smmu@15000000` | **严禁向 `S2CR[0]` 写入 `0x10000`（`TYPE=BYPASS`）**，高通 SMMU 会将其转为 FAULT 导致 SoC 立即复位 |
 | **UFS 4.0 存储** | `CB0` + 高位 DDR 私有 `ownlist` + GIC SPI `265` | **严禁触碰 UEFI 遗留 `0xd48d9000` UTRL 区域**；UTRD 必须置 `DW0 bit 24 (UTP_REQ_DESC_INT_CMD)` 才会触发 `IS.UTRCS` 中断；写盘操作须遵循双系统分区护栏 |
 | **DPU13 显示** | `CB3`（`1680×2520 @ 120 Hz`，BOE XN254 OLED） | 零拷贝直出 + `vsync-fixed=1` + OLED DCS `0x28/0x10` ↔ `0x11/0x29` 息屏唤醒；修改或卸载外屏/DPU 路径必须先停帧 + AXI drain 再清 CB3 PTE |
@@ -29,9 +29,10 @@
 
 ### 1. USB-C 串口复位与体检命令
 ```bash
-python3 scripts/usb_console.py --send 'reboot status'   # 纯只读检查 SPMI v8 sdam@7144/7148 与 PSCI
-python3 scripts/usb_console.py --send 'reboot gbl'      # 写 sdam@7148=0x7a (0x3d) -> 0 按键直进 GBL Fastboot
-python3 scripts/usb_console.py --send 'reboot android'  # 写 sdam@7148=0x7c (0x3e) -> 0 按键单次切回原厂 Android
+python3 scripts/usb_console.py --send 'reboot status'   # 纯只读检查 SPMI v8 sdam@7144/7148、efisp 尾槽与 BDS 能力
+python3 scripts/usb_console.py --send 'reboot gbl'      # 写 sdam@7148=0x7a (0x3d) -> 0 按键直进 GBL Fastboot（需新版 BDS）
+python3 scripts/usb_console.py --send 'reboot android'  # 通用 0 按键切回原厂 Android（安全更新 efisp 尾槽 + 0x3e 兜底，全版本 BDS 通用）
+python3 scripts/usb_console.py --send 'reboot android oneshot' # 仅写 0x3e 一次性切回原厂 Android（保留 BDS 默认项，需新版 BDS）
 python3 scripts/usb_console.py --send 'reboot'          # 干净软断开 USB + PSCI 正常重启至 BDS 默认项
 python3 scripts/usb_console.py --send 'sys snap'        # 原子系统健康快照（SMMU / 电池 / 温度 / uptime）
 python3 scripts/usb_console.py --send 'sys health'      # 全系统 SMMU 错误总账（验收要求 smmu_err=0）
@@ -41,10 +42,12 @@ python3 scripts/usb_console.py --send 'sys id'          # 打印运行中内核 
 ### 2. macOS SSH 内核热控 `sysctl`（无需 `sudo`）
 ```bash
 sysctl kern.opd2515.build_info                 # 查询运行中内核版本号 / git SHA / 构建时间
+sysctl kern.opd2515.switch_status              # 只读查询 efisp 尾槽、LUN0 EF00 冲突与 BDS.efi 能力位
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
-sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回原厂 Android (0x3e，保留 BDS 默认项)
-sysctl -w kern.opd2515_reboot_gbl=3            # 普通 PSCI 复位至 BDS 默认项
+sysctl -w kern.opd2515_reboot_gbl=2            # 通用 0 按键切回原厂 Android (efisp 尾槽校验更新 + 0x3e，全版本 BDS 通用)
+sysctl -w kern.opd2515_reboot_gbl=3            # 普通 PSCI 复位至当前 BDS 默认项
+sysctl -w kern.opd2515_reboot_gbl=4            # 仅 0x3e 一次性切回原厂 Android（保留 BDS 默认项，需新版 BDS）
 ```
 
 ---

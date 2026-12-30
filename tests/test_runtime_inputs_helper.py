@@ -7,6 +7,7 @@ from __future__ import annotations
 import errno
 import importlib.util
 import io
+import os
 import plistlib
 import shutil
 import struct
@@ -289,6 +290,355 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                     self.assertEqual(path.read_bytes(), data, str(path))
                 self.assertEqual(set(runtime.iterdir()), set(previous) - {toml})
 
+    def test_trust_bundle_cdhashes_reads_every_module(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "trust.bundle"
+            make_synthetic_trust_bundle(bundle, [[b"\x01" * 20, b"\x02" * 20], [b"\xaa" * 20]])
+            self.assertEqual(self.mod.trust_bundle_cdhashes(bundle), {"01" * 20, "02" * 20, "aa" * 20})
+
+    def test_camera_cdhashes_keep_the_cameras_earlier_builds_trusted(self) -> None:
+        """A rebuilt owner module trusts the kit's OPDCamera and every OPDCamera an earlier build trusted: the tablet runs
+        whichever build was installed there, and AMFI refuses to start one whose CDHash is missing (OS_REASON_EXEC)."""
+        mod = self.mod
+        installed, kit, given = "88" * 20, "e7" * 20, "Ab" * 20
+        with tempfile.TemporaryDirectory() as td:
+            record = Path(td) / mod.CAMERA_TRUST_RECORD
+            self.assertEqual(mod.read_camera_record(record), [])
+            self.assertEqual(mod.camera_cdhashes(record, installed, []), {installed})
+            mod.write_camera_record(record, {installed})
+            self.assertEqual(mod.camera_cdhashes(record, kit, []), {installed, kit})
+            self.assertEqual(mod.camera_cdhashes(record, None, [given]), {installed, given.lower()})
+            mod.write_camera_record(record, {installed, kit})
+            self.assertEqual(mod.read_camera_record(record), sorted([installed, kit]))
+            record.write_text(f"# kept by build-gpu-and-trust\n\n{installed.upper()}\n")
+            self.assertEqual(mod.read_camera_record(record), [installed])
+            with self.assertRaises(ValueError):
+                mod.camera_cdhashes(record, None, ["xyz"])
+            # --forget-camera-cdhash: a forgotten camera is neither trusted nor recorded, except the kit's own.
+            mod.write_camera_record(record, {installed, kit, given.lower()})
+            self.assertEqual(mod.camera_cdhashes(record, None, [], [given]), {installed, kit})
+            self.assertEqual(mod.camera_cdhashes(record, kit, [], [kit.upper(), installed]), {kit, given.lower()})
+            with self.assertRaises(ValueError):
+                mod.camera_cdhashes(record, None, [], ["xyz"])
+            record.write_text(installed + "\nnot a hash\n")
+            with self.assertRaisesRegex(mod.CameraRecordError, r":2: not a 40-hex CDHash: 'not a hash' \(fix or delete"):
+                mod.read_camera_record(record)
+
+    def tablet_listing(self, *cameras: tuple[str, str | None]) -> str:
+        """Output of the remote listing _tablet_camera_cdhashes runs: per camera its path, then codesign's output."""
+        out = ""
+        for path, cdhash in cameras:
+            out += f"@@camera {path}\n"
+            out += (f"Identifier=org.unixnu.opd-camera\nCDHash={cdhash}\n" if cdhash
+                    else f"{path}: code object is not signed at all\n@@unreadable\n")
+        return out or "@@none\n"
+
+    def test_check_camera_reports_a_camera_missing_from_the_trust_bundle(self) -> None:
+        mod = self.mod
+        own = "/var/tablet/macos/" + mod.CAMERA_IN_HOME
+        other = "/var/tablet/guest/" + mod.CAMERA_IN_HOME
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "trust.bundle"
+            make_synthetic_trust_bundle(bundle, [[b"\x01" * 20], [b"\x88" * 20]])
+            args = SimpleNamespace(unixnu=Path(td), trust=bundle, cdhash="88" * 20, binary=None, pad=None)
+            with patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(mod.cmd_check_camera(args), 0)
+            args.cdhash = "E7" * 20
+            with patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(mod.cmd_check_camera(args), 1)
+            self.assertIn("e7" * 20, err.getvalue())
+            self.assertIn("--camera-cdhash", err.getvalue())
+
+            calls: list[tuple[list[str], dict]] = []
+            listing = self.tablet_listing((own, "01" * 20))
+
+            def tablet(cmd, **kwargs):
+                calls.append((cmd, kwargs))
+                return subprocess.CompletedProcess(cmd, 0, listing, "")
+
+            args.cdhash, args.pad = None, "root@pad"
+            with patch.object(mod.subprocess, "run", side_effect=tablet), patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(mod.cmd_check_camera(args), 0)
+            self.assertIn("PASS", out.getvalue())
+            cmd, kwargs = calls[0]
+            self.assertEqual(cmd[0], "ssh")
+            self.assertIn("root@pad", cmd)
+            self.assertIn("ServerAliveInterval=5", cmd)
+            self.assertIn("ServerAliveCountMax=3", cmd)
+            self.assertEqual(kwargs["timeout"], mod.SSH_TIMEOUT_S)
+            self.assertTrue(cmd[-1].startswith("/bin/sh -c "))
+            self.assertIn(f"{mod.TABLET_USERS}/*/{mod.CAMERA_IN_HOME}", cmd[-1])
+
+            # Every user's camera is checked: one of two missing from the trust bundle is a FAIL naming that one.
+            listing = self.tablet_listing((own, "01" * 20), (other, "e7" * 20))
+            with patch.object(mod.subprocess, "run", side_effect=tablet), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out, patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(mod.cmd_check_camera(args), 1)
+            self.assertIn(own, out.getvalue())
+            self.assertIn(f"FAIL: OPDCamera {'e7' * 20} (root@pad:{other})", err.getvalue())
+
+            # A readable camera that is trusted and another that cannot be read: status 3, one ERROR line for it.
+            listing = self.tablet_listing((own, "01" * 20), (other, None))
+            with patch.object(mod.subprocess, "run", side_effect=tablet), \
+                    patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(mod.cmd_check_camera(args), mod.CHECK_CAMERA_UNREADABLE)
+            self.assertEqual(err.getvalue().strip().splitlines(),
+                             [f"ERROR: check-camera: codesign on root@pad cannot read {other}: "
+                              f"{other}: code object is not signed at all"])
+
+    def test_check_camera_internal_errors_have_their_own_status(self) -> None:
+        """A missing or invalid trust bundle or a malformed --cdhash is CHECK_CAMERA_ERROR (4), not a FAIL (1): the camera
+        was never compared."""
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "bad.bundle"
+            bad.write_bytes(b"\x00" * 4)
+            for trust, cdhash in ((Path(td) / "missing.bundle", "88" * 20), (bad, "88" * 20), (bad, "xyz")):
+                args = SimpleNamespace(unixnu=Path(td), trust=trust, cdhash=cdhash, binary=None, pad=None)
+                with patch("sys.stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(mod.cmd_check_camera(args), mod.CHECK_CAMERA_ERROR)
+                self.assertTrue(err.getvalue().startswith("ERROR: check-camera: "), err.getvalue())
+                self.assertEqual(len(err.getvalue().strip().splitlines()), 1, err.getvalue())
+
+    def test_check_camera_binary_uses_the_bundle_it_is_given(self) -> None:
+        """--binary <dir>/OPDCamera.systemextension reads that bundle, not another OPDCamera elsewhere under <dir>."""
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for bundle in (root / "A-older/OPDCamera.systemextension", root / "OPDCamera.systemextension"):
+                (bundle / "Contents/MacOS").mkdir(parents=True)
+                (bundle / "Contents/MacOS/OPDCamera").write_bytes(b"\xcf\xfa\xed\xfe")
+            given = root / "OPDCamera.systemextension"
+            trust = root / "trust.bundle"
+            make_synthetic_trust_bundle(trust, [[b"\x01" * 20], [b"\x88" * 20]])
+            read: list[Path] = []
+
+            def cdhash(path: Path) -> str:
+                read.append(path)
+                return "88" * 20 if path.parent.parent.parent == given else "e7" * 20
+
+            args = SimpleNamespace(unixnu=root, trust=trust, cdhash=None, binary=given, pad=None)
+            with patch.object(mod, "_codesign_cdhash", side_effect=cdhash), patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(mod.cmd_check_camera(args), 0)
+            self.assertEqual(read, [given / "Contents/MacOS/OPDCamera"])
+            self.assertEqual(mod.opd_camera_executable(given / "Contents/MacOS/OPDCamera"), given / "Contents/MacOS/OPDCamera")
+            self.assertEqual(mod.opd_camera_executable(root), root / "A-older/OPDCamera.systemextension/Contents/MacOS/OPDCamera")
+            self.assertIsNone(mod.opd_camera_executable(root / "missing.systemextension"))
+
+    def test_check_camera_reports_an_unreadable_camera_in_one_line(self) -> None:
+        """ssh that cannot reach the tablet or hangs, no OPDCamera installed, or a codesign failure: one ERROR line and
+        exit status 3 (CHECK_CAMERA_UNREADABLE), no traceback."""
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            trust = Path(td) / "trust.bundle"
+            make_synthetic_trust_bundle(trust, [[b"\x01" * 20]])
+            args = SimpleNamespace(unixnu=Path(td), trust=trust, cdhash=None, binary=None, pad="pad")
+            camera = "/var/tablet/macos/" + mod.CAMERA_IN_HOME
+            for returncode, stdout, stderr, expected in (
+                (255, "", "ssh: connect to host pad port 22: Operation timed out\n", "cannot reach pad over ssh: ssh: connect"),
+                (0, self.tablet_listing(), "", "no OPDCamera installed on pad"),
+                (0, self.tablet_listing((camera, None)), "", f"codesign on pad cannot read {camera}"),
+                (1, "", "sh: syntax error\n", "listing the OPDCameras on pad failed: sh: syntax error"),
+            ):
+                result = subprocess.CompletedProcess(["ssh"], returncode, stdout, stderr)
+                with patch.object(mod.subprocess, "run", return_value=result), \
+                        patch("sys.stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(mod.cmd_check_camera(args), mod.CHECK_CAMERA_UNREADABLE)
+                self.assertEqual(len(err.getvalue().strip().splitlines()), 1, err.getvalue())
+                self.assertIn(expected, err.getvalue())
+                self.assertTrue(err.getvalue().startswith("ERROR: check-camera: "))
+            for failure, expected in ((FileNotFoundError("ssh"), "cannot run ssh"),
+                                      (subprocess.TimeoutExpired(["ssh"], mod.SSH_TIMEOUT_S), "did not finish within 60 s")):
+                with patch.object(mod.subprocess, "run", side_effect=failure), \
+                        patch("sys.stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(mod.cmd_check_camera(args), mod.CHECK_CAMERA_UNREADABLE)
+                self.assertIn(expected, err.getvalue())
+
+            binary = Path(td) / "OPDCamera"
+            binary.write_bytes(b"unsigned")
+            args.pad, args.binary = None, binary
+            failure = subprocess.CalledProcessError(1, ["codesign"], "", f"{binary}: code object is not signed at all\n")
+            with patch.object(mod.subprocess, "run", side_effect=failure), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(mod.cmd_check_camera(args), mod.CHECK_CAMERA_UNREADABLE)
+            self.assertIn("not signed at all", err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
+
+    def test_build_gpu_and_trust_trusts_and_records_the_cameras(self) -> None:
+        """build-gpu-and-trust puts the kit's OPDCamera, the recorded ones and --camera-cdhash into the owner module, leaves
+        out --forget-camera-cdhash, and writes the same set back to the record. Every tool it runs is faked."""
+        mod = self.mod
+        recorded, forgotten, given, kit, bluetool = "88" * 20, "aa" * 20, "Cd" * 20, "e7" * 20, "b1" * 20
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unixnu = root / "UniXNU"
+            runtime = unixnu / mod.RUNTIME_REL
+            runtime.mkdir(parents=True)
+            plugin = unixnu / "build/adreno-metal-plugin-macos27"
+            (plugin / "NativeAdrenoMetal.bundle/Contents/MacOS").mkdir(parents=True)
+            (plugin / "NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal").write_bytes(b"\xcf\xfa\xed\xfe")
+            (plugin / "trust.json").write_text('{"cdhash": "%s", "turnip_cdhash": "%s"}' % ("c1" * 20, "c2" * 20))
+            kit_tar = root / "repo/releases/companion/OPDCamera-kit.tar.zst"
+            kit_tar.parent.mkdir(parents=True)
+            kit_tar.write_bytes(b"kit")
+            mod.write_camera_record(runtime / mod.CAMERA_TRUST_RECORD, {recorded, forgotten})
+            appended: list[str] = []
+
+            def run(cmd, **_kwargs):
+                tool = Path(str(cmd[1])).name if len(cmd) > 1 else ""
+                if cmd[0] == "tar":
+                    camera = Path(cmd[-1]) / "OPDCamera.systemextension/Contents/MacOS/OPDCamera"
+                    camera.parent.mkdir(parents=True)
+                    camera.write_bytes(b"\xcf\xfa\xed\xfe")
+                elif tool == "make-gpu-addon.py":
+                    Path(cmd[-1]).write_bytes(b"addon")
+                elif tool in ("addon-add-dir.py", "make-macos-autologin-addon.py"):
+                    Path(cmd[3]).write_bytes(b"addon")
+                elif tool == "bundle-ipsw-trust.py":
+                    make_synthetic_trust_bundle(Path(cmd[2]), [[b"\x01" * 20]])
+                elif tool == "trust-append-module.py":
+                    appended.extend(cmd[4:])
+                    make_synthetic_trust_bundle(Path(cmd[3]), [[b"\x01" * 20], [bytes.fromhex(h) for h in cmd[4:]]])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            class Zstd:
+                stdout = None
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_exc):
+                    return False
+
+                def wait(self):
+                    return 0
+
+            args = SimpleNamespace(unixnu=unixnu, build_plugin=False, force=False, user="macos:macos", ipsw="unused.ipsw",
+                                   extra_cdhash=[], camera_cdhash=[given], forget_camera_cdhash=[forgotten],
+                                   with_nativemetal=False)
+            with patch.object(mod, "ROOT", root / "repo"), \
+                    patch.object(mod.subprocess, "run", side_effect=run), \
+                    patch.object(mod.subprocess, "check_output", return_value="/sdk\n"), \
+                    patch.object(mod.subprocess, "Popen", return_value=Zstd()), \
+                    patch.object(mod.shutil, "which", return_value="/fake/zstd"), \
+                    patch.object(mod, "_codesign_cdhash", side_effect=lambda p: kit if p.name == "OPDCamera" else bluetool), \
+                    patch.object(mod, "_fetch_ipsw_trustcaches", return_value=[]), \
+                    patch.object(mod, "_extract_addon_macho_cdhashes", return_value={}), \
+                    patch.object(mod, "validate_gpu_addon", return_value={"bytes": 5, "entry_count": 1}), \
+                    patch.object(mod, "ensure_root_policies", return_value={"trusted_key_sha256": "0" * 64}), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(mod.cmd_build_gpu_and_trust(args), 0)
+            cameras = {recorded, given.lower(), kit}
+            self.assertEqual(mod.read_camera_record(runtime / mod.CAMERA_TRUST_RECORD), sorted(cameras))
+            trusted = mod.trust_bundle_cdhashes(runtime / "opd2515-owner-trust-gpu.bundle")
+            self.assertLessEqual(cameras | {bluetool}, trusted)
+            self.assertNotIn(forgotten, trusted)
+            self.assertEqual(appended, sorted(set(appended)))
+            self.assertIn(f"OPDCamera {recorded} kept from", out.getvalue())
+            self.assertIn(f"OPDCamera {forgotten} forgotten", out.getvalue())
+
+    def test_ota_gpu_trusts_the_recorded_cameras(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime = root / "UniXNU" / mod.RUNTIME_REL
+            runtime.mkdir(parents=True)
+            make_synthetic_trust_bundle(runtime / "opd2515-owner-trust-gpu.bundle", [[b"\x01" * 20]])
+            make_synthetic_addon(runtime / "opd2515-gpu-addon.bin", [("sbin/BlueTool", 0o755, b"BT")])
+            (runtime / mod.CAMERA_TRUST_RECORD).write_text("88" * 20 + "\n")
+            appended: list[list[str]] = []
+
+            def append(cmd, **_kwargs):
+                appended.append(cmd[4:])
+                shutil.copyfile(cmd[2], cmd[3])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(mod.subprocess, "check_output", return_value="x\n"), \
+                    patch.object(mod, "gpu_component", return_value="x"), \
+                    patch.object(mod, "_extract_addon_macho_cdhashes", return_value={}), \
+                    patch.object(mod, "_codesign_cdhash", return_value="e7" * 20), \
+                    patch.object(mod.subprocess, "run", side_effect=append):
+                mod.prepare_ota_gpu(root / "UniXNU", root / "board", root, root / "OPDCamera")
+            self.assertEqual(appended, [sorted(["88" * 20, "e7" * 20])])
+
+            # A malformed record stops ota-gpu with one ERROR line naming the record, not a traceback.
+            (runtime / mod.CAMERA_TRUST_RECORD).write_text("88" * 20 + "\nnot a hash\n")
+            argv = ["prepare_runtime_inputs.py", "--unixnu", str(root / "UniXNU"), "ota-gpu",
+                    "--stage", str(root / "stage"), "--board", str(root / "board")]
+            with patch.object(sys, "argv", argv), patch.object(mod.subprocess, "check_output", return_value="x\n"), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(mod.main(), 1)
+            self.assertRegex(err.getvalue(), r"^ERROR: ota-gpu: cannot read the trusted OPDCameras: \S+"
+                                             + mod.CAMERA_TRUST_RECORD + r":2: not a 40-hex CDHash")
+            self.assertEqual(len(err.getvalue().strip().splitlines()), 1, err.getvalue())
+
+    def test_deploy_stops_when_the_tablet_camera_is_not_in_the_trust_cache(self) -> None:
+        """deploy_esp_kernel.sh runs check-camera on the trust cache it deploys before it writes: FAIL stops it, an
+        unreadable camera or no tablet to ask only warns."""
+        deploy = REPO_ROOT / "scripts/deploy_esp_kernel.sh"
+        if sys.platform != "darwin" or not shutil.which("shasum"):
+            self.skipTest("deploy_esp_kernel.sh needs macOS stat and shasum")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "scripts").mkdir()
+            shutil.copy2(deploy, root / "scripts/deploy_esp_kernel.sh")
+            (root / "scripts/prepare_runtime_inputs.py").write_text(
+                "import os, sys\n"
+                "open(os.environ['CHECK_LOG'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "sys.exit(int(os.environ['CHECK_RC']))\n")
+            out = root / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos"
+            for rel in ("payload/payload.img", "package/Build/Out/AARCH64-DEBUG/UniXNU.efi",
+                        "tree/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi"):
+                (out / rel).parent.mkdir(parents=True, exist_ok=True)
+                (out / rel).write_bytes(b"x")
+            (out / "payload/payload.json").write_text('{"kernel_args": "-v"}')
+            (root / "board/opd2515/configs").mkdir(parents=True)
+            (root / "board/opd2515/configs/unixnu.toml.template").write_text("args = \"@KERNEL_ARGS@\"\n")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "mcopy").write_text('#!/bin/sh\nprintf "%s" "$3" > "$4"\n')
+            (bin_dir / "mcopy").chmod(0o755)
+            log = root / "check.log"
+
+            def run(rc: int, *extra: str) -> subprocess.CompletedProcess:
+                esp = root / f"esp-{rc}-{len(extra)}"
+                env = {k: v for k, v in os.environ.items() if k != "OPD_PAD_HOST"}
+                env.update(PATH=f"{bin_dir}:{env['PATH']}", CHECK_LOG=str(log), CHECK_RC=str(rc))
+                log.write_text("")
+                res = subprocess.run(["bash", str(root / "scripts/deploy_esp_kernel.sh"), "--target", str(esp),
+                                      "--apply", *extra], capture_output=True, text=True, env=env)
+                res.esp = esp  # type: ignore[attr-defined]
+                return res
+
+            res = run(1, "--pad", "pad")
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertIn("--camera-cdhash", res.stderr)
+            self.assertFalse(res.esp.exists())  # type: ignore[attr-defined]
+            self.assertRegex(log.read_text(), r"check-camera --trust \S+/kernel\.macho\.trustcache --pad pad")
+
+            res = run(0, "--pad", "pad")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((res.esp / "EFI/UniXNU/Payloads/kernel-next.macho.trustcache").is_file())  # type: ignore[attr-defined]
+
+            res = run(3, "--pad", "pad")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("WARNING: the OPDCamera (--pad pad) was not checked", res.stderr)
+            self.assertTrue((res.esp / "EFI/UniXNU/Payloads/kernel-next.macho").is_file())  # type: ignore[attr-defined]
+
+            res = run(4, "--pad", "pad")
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertIn("check-camera could not check the OPDCamera (--pad pad) against this trust cache (exit status 4",
+                          res.stderr)
+            self.assertNotIn("would have no camera", res.stderr)
+            self.assertFalse(res.esp.exists())  # type: ignore[attr-defined]
+
+            on_tablet = subprocess.run(["sysctl", "-n", "kern.opd2515.esp_rw_lease"], capture_output=True).returncode == 0
+            if not on_tablet:
+                res = run(1)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("WARNING: no tablet OPDCamera to check", res.stderr)
+                self.assertEqual(log.read_text(), "")
+
     def test_find_opd_camera_binary_matches_kit_layout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cam_dir = Path(td)
@@ -513,6 +863,396 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                     "bin/unixnu-session-restorer": "2f352da1869794e2efdf81ebc9ae0473a807ef77",
                 },
             )
+
+    @staticmethod
+    def _make_fat_macho(slices: list[tuple[int, int, bytes]], is_64: bool = False) -> bytes:
+        magic = b"\xca\xfe\xba\xbf" if is_64 else b"\xca\xfe\xba\xbe"
+        entry_sz = 32 if is_64 else 20
+        cursor = 8 + len(slices) * entry_sz
+        hdr = bytearray(magic + struct.pack(">I", len(slices)))
+        payload = bytearray()
+        for cputype, cpusubtype, body in slices:
+            if is_64:
+                hdr += struct.pack(">IIQQII", cputype, cpusubtype, cursor, len(body), 12, 0)
+            else:
+                hdr += struct.pack(">IIIII", cputype, cpusubtype, cursor, len(body), 12)
+            payload += body
+            cursor += len(body)
+        return bytes(hdr + payload)
+
+    def test_parse_macho_fat_slices_and_reject_malformed(self) -> None:
+        fat32 = self._make_fat_macho([
+            (0x01000007, 3, b"X86_"),
+            (0x0100000C, 0, b"A64_"),
+            (0x0100000C, 2, b"A64E"),
+            (0x0100000C, 0x80000002, b"A64X"),
+        ])
+        self.assertEqual(self.mod.fat_slice_names(fat32), {"x86_64", "arm64", "arm64e"})
+
+        fat64 = self._make_fat_macho([(0x0100000C, 0, b"A64_"), (0x0100000C, 2, b"A64E")], is_64=True)
+        self.assertEqual(self.mod.fat_slice_names(fat64), {"arm64", "arm64e"})
+
+        # Thin arm64e Mach-O must be rejected
+        with self.assertRaises(ValueError):
+            self.mod.parse_macho_fat_slices(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+        # Zero slices, truncated header, and out-of-bounds slice must be rejected
+        with self.assertRaises(ValueError):
+            self.mod.parse_macho_fat_slices(b"\xca\xfe\xba\xbe" + struct.pack(">I", 0))
+        with self.assertRaises(ValueError):
+            self.mod.parse_macho_fat_slices(b"\xca\xfe\xba\xbe" + struct.pack(">I", 2) + b"\x00" * 10)
+        oob = b"\xca\xfe\xba\xbe" + struct.pack(">I", 1) + struct.pack(">IIIII", 0x0100000C, 0, 28, 999, 12) + b"ABCD"
+        with self.assertRaises(ValueError):
+            self.mod.parse_macho_fat_slices(oob)
+
+    def test_validate_sim_libsystem_dir_pins_and_negative_cases(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            d = td_p / "sim"
+            d.mkdir()
+            pins = []
+            for idx, name in enumerate(("libsystem_kernel.dylib", "libsystem_platform.dylib", "libsystem_pthread.dylib")):
+                blob = self._make_fat_macho([
+                    (0x0100000C, 0, f"arm64-{idx}".encode()),
+                    (0x0100000C, 2, f"arm64e-{idx}".encode()),
+                ])
+                (d / name).write_bytes(blob)
+                pins.append({"name": name, "size": len(blob), "sha256": hashlib.sha256(blob).hexdigest()})
+
+            with patch.object(self.mod, "PINNED_SIM_LIBSYSTEM", tuple(pins)):
+                meta = self.mod.validate_sim_libsystem_dir(d, check_pins=True)
+                self.assertEqual(set(meta["files"].keys()), {p["name"] for p in pins})
+
+                # 1-byte mutation fails pin check
+                k = d / "libsystem_kernel.dylib"
+                orig = k.read_bytes()
+                k.write_bytes(orig[:-1] + bytes([orig[-1] ^ 0x01]))
+                with self.assertRaisesRegex(ValueError, "pin mismatch"):
+                    self.mod.validate_sim_libsystem_dir(d, check_pins=True)
+
+                # Thin arm64e-only dylib fails even with check_pins=False
+                k.write_bytes(self._make_fat_macho([(0x0100000C, 2, b"only-arm64e")]))
+                with self.assertRaisesRegex(ValueError, "missing required universal slices"):
+                    self.mod.validate_sim_libsystem_dir(d, check_pins=False)
+
+                # Symlinked dylib is rejected
+                k.unlink()
+                target = td_p / "outside.dylib"
+                target.write_bytes(orig)
+                k.symlink_to(target)
+                with self.assertRaisesRegex(ValueError, "symlinked"):
+                    self.mod.validate_sim_libsystem_dir(d, check_pins=True)
+
+                # Symlinked directory is rejected
+                link_dir = td_p / "sim-link"
+                link_dir.symlink_to(d)
+                with self.assertRaisesRegex(ValueError, "not a real directory"):
+                    self.mod.validate_sim_libsystem_dir(link_dir, check_pins=True)
+
+    def test_extract_sim_libsystem_from_os_dmg_atomic_and_rollback(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_dmg = td_p / "os.dmg"
+            fake_dmg.write_bytes(b"DMG")
+            out_dir = td_p / "out"
+
+            blobs: dict[str, bytes] = {}
+            pins = []
+            for idx, name in enumerate(("libsystem_kernel.dylib", "libsystem_platform.dylib", "libsystem_pthread.dylib")):
+                b = self._make_fat_macho([
+                    (0x0100000C, 0, f"k-arm64-{idx}".encode()),
+                    (0x0100000C, 2, f"k-arm64e-{idx}".encode()),
+                ])
+                blobs[name] = b
+                pins.append({"name": name, "size": len(b), "sha256": hashlib.sha256(b).hexdigest()})
+
+            detach_calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                if cmd[:2] == ["hdiutil", "attach"]:
+                    mnt = Path(cmd[cmd.index("-mountpoint") + 1])
+                    sys_dir = mnt / "usr/lib/system"
+                    sys_dir.mkdir(parents=True, exist_ok=True)
+                    for n, data in blobs.items():
+                        (sys_dir / n).write_bytes(data)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[:2] == ["hdiutil", "detach"]:
+                    detach_calls.append(cmd)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with patch.object(self.mod, "PINNED_SIM_LIBSYSTEM", tuple(pins)), \
+                 patch.object(subprocess, "run", side_effect=fake_run):
+                meta = self.mod.extract_sim_libsystem_from_os_dmg(fake_dmg, out_dir, check_pins=True)
+                self.assertEqual(len(meta["files"]), 3)
+                self.assertEqual(len(detach_calls), 1)
+                for n, data in blobs.items():
+                    self.assertEqual((out_dir / n).read_bytes(), data)
+                    self.assertEqual((out_dir / n).stat().st_mode & 0o777, 0o755)
+
+            # Corrupt one source blob -> extraction fails, detaches cleanly, and does NOT clobber out_dir
+            detach_calls.clear()
+            bad_blobs = dict(blobs)
+            bad_blobs["libsystem_pthread.dylib"] = self._make_fat_macho([(0x0100000C, 2, b"thin-only")])
+            blobs.update(bad_blobs)
+            with patch.object(self.mod, "PINNED_SIM_LIBSYSTEM", tuple(pins)), \
+                 patch.object(subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(ValueError):
+                    self.mod.extract_sim_libsystem_from_os_dmg(fake_dmg, out_dir, check_pins=True)
+                self.assertEqual(len(detach_calls), 1)
+                self.assertEqual(list(out_dir.glob(".*.tmp.*")), [])
+                # Existing valid file in out_dir remains untouched
+                self.assertEqual(
+                    hashlib.sha256((out_dir / "libsystem_pthread.dylib").read_bytes()).hexdigest(),
+                    pins[2]["sha256"],
+                )
+
+    def test_merge_gpu_addon_preserves_sim_libsystem_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original, rebuilt, result = (root / x for x in ("old", "built", "new"))
+            metadata = "GPUBundles/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json"
+            sim_entries = [
+                ("lib/system/libsystem_kernel.dylib", 0o755, b"K"),
+                ("lib/system/libsystem_platform.dylib", 0o755, b"P"),
+                ("lib/system/libsystem_pthread.dylib", 0o755, b"T"),
+            ]
+            make_synthetic_addon(original, [(metadata, 0o644, b'{"component":"old"}'), *sim_entries])
+            make_synthetic_addon(rebuilt, [(metadata, 0o644, b'{"component":"new"}')])
+            self.assertTrue(self.mod.validate_gpu_addon(original)["has_sim_libsystem"])
+            self.assertFalse(self.mod.validate_gpu_addon(rebuilt)["has_sim_libsystem"])
+            self.mod.merge_gpu_addon(original, rebuilt, result)
+            meta = self.mod.validate_gpu_addon(result)
+            self.assertTrue(meta["has_sim_libsystem"])
+            for name, _, _ in sim_entries:
+                self.assertIn(name, meta["entries"])
+
+    def test_codesign_fat_arm64_cdhashes_extracts_both_slices(self) -> None:
+        seen_arches: list[str] = []
+
+        def fake_cdhash(path: Path, arch: str | None = None) -> str:
+            seen_arches.append(arch or "")
+            return {
+                "arm64": "cc7d81eec51ed5cbc149054d2d6abbde8110a8ee",
+                "arm64e": "b00f23055134d34594fb7b04d4a00a1fd2a7298c",
+            }[arch]
+
+        with patch.object(self.mod, "_codesign_cdhash", side_effect=fake_cdhash):
+            got = self.mod._codesign_fat_arm64_cdhashes(Path("/tmp/fake.dylib"))
+        self.assertEqual(seen_arches, ["arm64", "arm64e"])
+        self.assertEqual(
+            got,
+            [
+                "cc7d81eec51ed5cbc149054d2d6abbde8110a8ee",
+                "b00f23055134d34594fb7b04d4a00a1fd2a7298c",
+            ],
+        )
+
+    def test_pinned_sim_libsystem_constants_well_formed(self) -> None:
+        self.assertEqual(len(self.mod.PINNED_SIM_LIBSYSTEM), 3)
+        for spec in self.mod.PINNED_SIM_LIBSYSTEM:
+            self.assertTrue(str(spec["name"]).startswith("libsystem_"))
+            self.assertGreater(int(spec["size"]), 100_000)
+            self.assertRegex(str(spec["sha256"]), r"^[0-9a-f]{64}$")
+
+    def test_cmd_extract_sim_dylibs_rejects_symlink_file_and_surfaces_hdiutil_stderr(self) -> None:
+        import hashlib
+
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            link_dir = root / "link"
+            link_dir.symlink_to(real_dir)
+            plain_file = root / "not-a-dir"
+            plain_file.write_bytes(b"file")
+            fake_dmg = root / "os.dmg"
+            fake_dmg.write_bytes(b"DMG")
+
+            # 1. Symlink --out MUST be rejected before any DMG mount (even when target is a valid dir)
+            with self.assertRaises(SystemExit) as cm:
+                mod.cmd_extract_sim_dylibs(SimpleNamespace(out=link_dir, os_dmg=fake_dmg, force=False))
+            self.assertIn("symlinked", str(cm.exception))
+
+            # 2. Existing non-directory file --out MUST be rejected upfront without mounting DMG
+            with self.assertRaises(SystemExit) as cm:
+                mod.cmd_extract_sim_dylibs(SimpleNamespace(out=plain_file, os_dmg=fake_dmg, force=False))
+            self.assertIn("not a directory", str(cm.exception))
+
+            # 3. hdiutil CalledProcessError stderr MUST be surfaced in SystemExit message
+            def fail_hdiutil(cmd, **_kwargs):
+                raise subprocess.CalledProcessError(1, cmd, output="", stderr="hdiutil: attach failed - image not recognized\n")
+
+            with patch.object(mod.subprocess, "run", side_effect=fail_hdiutil):
+                with self.assertRaises(SystemExit) as cm:
+                    mod.cmd_extract_sim_dylibs(SimpleNamespace(out=root / "fresh", os_dmg=fake_dmg, force=False))
+            self.assertIn("image not recognized", str(cm.exception))
+
+            # 4. Reuse when already valid (zero hdiutil calls), re-extract when --force=True
+            pins = []
+            blobs = {}
+            for idx, name in enumerate(("libsystem_kernel.dylib", "libsystem_platform.dylib", "libsystem_pthread.dylib")):
+                b = self._make_fat_macho([(0x0100000C, 0, f"r64-{idx}".encode()), (0x0100000C, 2, f"r64e-{idx}".encode())])
+                blobs[name] = b
+                (real_dir / name).write_bytes(b)
+                pins.append({"name": name, "size": len(b), "sha256": hashlib.sha256(b).hexdigest()})
+
+            hdiutil_calls: list[list[str]] = []
+
+            def ok_hdiutil(cmd, **_kwargs):
+                hdiutil_calls.append(cmd)
+                if cmd[:2] == ["hdiutil", "attach"]:
+                    mnt = Path(cmd[cmd.index("-mountpoint") + 1])
+                    sys_dir = mnt / "usr/lib/system"
+                    sys_dir.mkdir(parents=True, exist_ok=True)
+                    for n, data in blobs.items():
+                        (sys_dir / n).write_bytes(data)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch.object(mod, "PINNED_SIM_LIBSYSTEM", tuple(pins)), \
+                 patch.object(mod.subprocess, "run", side_effect=ok_hdiutil), \
+                 patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(mod.cmd_extract_sim_dylibs(SimpleNamespace(out=real_dir, os_dmg=fake_dmg, force=False)), 0)
+                self.assertEqual(hdiutil_calls, [])
+                self.assertIn("REUSE:", out.getvalue())
+                self.assertEqual(mod.cmd_extract_sim_dylibs(SimpleNamespace(out=real_dir, os_dmg=fake_dmg, force=True)), 0)
+                self.assertEqual(len(hdiutil_calls), 2)
+
+    def test_cmd_build_gpu_and_trust_sim_dylibs_stages_only_pinned_and_rejects_symlink(self) -> None:
+        import hashlib
+        import json
+
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unixnu = root / "UniXNU"
+            plugin = unixnu / "build/adreno-metal-plugin-macos27"
+            (plugin / "NativeAdrenoMetal.bundle/Contents/MacOS").mkdir(parents=True)
+            (plugin / "NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal").write_bytes(b"\xcf\xfa\xed\xfe")
+            (plugin / "trust.json").write_text(json.dumps({"cdhash": "11" * 20, "turnip_cdhash": "22" * 20}))
+            (unixnu / mod.RUNTIME_REL).mkdir(parents=True)
+            (root / "repo/board/opd2515/configs").mkdir(parents=True)
+            (root / "repo/board/opd2515/configs/NativeAdrenoMetal.primelist").write_text("")
+            (root / "repo/board/opd2515/configs/opd2515-boot-shims.bin").write_bytes(b"shims")
+            (root / "repo/board/opd2515/tools").mkdir(parents=True)
+            (root / "repo/board/opd2515/tools/bluetool_shim.c").write_text("int main(void){return 0;}\n")
+
+            sim_dir = root / "sim-src"
+            sim_dir.mkdir()
+            pins = []
+            for idx, name in enumerate(("libsystem_kernel.dylib", "libsystem_platform.dylib", "libsystem_pthread.dylib")):
+                b = self._make_fat_macho([(0x0100000C, 0, f"s64-{idx}".encode()), (0x0100000C, 2, f"s64e-{idx}".encode())])
+                (sim_dir / name).write_bytes(b)
+                pins.append({"name": name, "size": len(b), "sha256": hashlib.sha256(b).hexdigest()})
+            # Extra clutter that MUST NOT be packed into lib/system/
+            (sim_dir / ".DS_Store").write_bytes(b"finder-junk")
+            (sim_dir / "extra_unpinned.dylib").write_bytes(b"\xcf\xfa\xed\xfeUNPINNED")
+            sim_link = root / "sim-link"
+            sim_link.symlink_to(sim_dir)
+
+            staged_snapshots: list[set[str]] = []
+            appended: list[str] = []
+
+            def run(cmd, **_kwargs):
+                tool = Path(cmd[1]).name if len(cmd) > 1 and str(cmd[1]).endswith(".py") else Path(cmd[0]).name
+                if tool == "make-gpu-addon.py":
+                    Path(cmd[-1]).write_bytes(b"base")
+                elif tool == "addon-add-dir.py":
+                    if "lib/system" in cmd:
+                        src_arg = Path(cmd[cmd.index("lib/system") + 1])
+                        staged_snapshots.append({p.name for p in src_arg.iterdir()})
+                    Path(cmd[3]).write_bytes(b"addon")
+                elif tool == "make-macos-autologin-addon.py":
+                    Path(cmd[3]).write_bytes(b"addon")
+                elif tool == "bundle-ipsw-trust.py":
+                    make_synthetic_trust_bundle(Path(cmd[2]), [[b"\x01" * 20]])
+                elif tool == "trust-append-module.py":
+                    appended.extend(cmd[4:])
+                    make_synthetic_trust_bundle(Path(cmd[3]), [[b"\x01" * 20], [bytes.fromhex(h) for h in cmd[4:]]])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            def fake_cdhash(path: Path, arch: str | None = None) -> str:
+                if arch == "arm64":
+                    return f"a{hashlib.sha1(path.name.encode()).hexdigest()[:39]}"
+                if arch == "arm64e":
+                    return f"b{hashlib.sha1(path.name.encode()).hexdigest()[:39]}"
+                return "33" * 20
+
+            common_patches = (
+                patch.object(mod, "ROOT", root / "repo"),
+                patch.object(mod, "PINNED_SIM_LIBSYSTEM", tuple(pins)),
+                patch.object(mod.subprocess, "run", side_effect=run),
+                patch.object(mod.subprocess, "check_output", return_value="/sdk\n"),
+                patch.object(mod, "_codesign_cdhash", side_effect=fake_cdhash),
+                patch.object(mod, "_fetch_ipsw_trustcaches", return_value=[]),
+                patch.object(mod, "_extract_addon_macho_cdhashes", return_value={}),
+                patch.object(mod, "validate_gpu_addon", return_value={"bytes": 5, "entry_count": 4}),
+                patch.object(mod, "ensure_root_policies", return_value={"trusted_key_sha256": "0" * 64}),
+            )
+
+            # 1. Symlink --sim-dylibs-dir MUST be rejected even though target is valid
+            bad_args = SimpleNamespace(
+                unixnu=unixnu, build_plugin=False, force=False, user="macos:macos", ipsw="unused.ipsw",
+                extra_cdhash=[], camera_cdhash=[], forget_camera_cdhash=[], with_nativemetal=False,
+                sim_dylibs_dir=sim_link,
+            )
+            with common_patches[0], common_patches[1], common_patches[2], common_patches[3], \
+                 common_patches[4], common_patches[5], common_patches[6], common_patches[7], common_patches[8]:
+                with self.assertRaises(SystemExit) as cm:
+                    mod.cmd_build_gpu_and_trust(bad_args)
+            self.assertIn("not a real directory", str(cm.exception))
+
+            # 2. Real dir with .DS_Store + extra_unpinned.dylib packs ONLY the 3 pinned files and trusts both slices
+            good_args = SimpleNamespace(
+                unixnu=unixnu, build_plugin=False, force=False, user="macos:macos", ipsw="unused.ipsw",
+                extra_cdhash=[], camera_cdhash=[], forget_camera_cdhash=[], with_nativemetal=False,
+                sim_dylibs_dir=sim_dir,
+            )
+            with common_patches[0], common_patches[1], common_patches[2], common_patches[3], \
+                 common_patches[4], common_patches[5], common_patches[6], common_patches[7], common_patches[8], \
+                 patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(mod.cmd_build_gpu_and_trust(good_args), 0)
+
+            self.assertEqual(
+                staged_snapshots,
+                [{"libsystem_kernel.dylib", "libsystem_platform.dylib", "libsystem_pthread.dylib"}],
+            )
+            for spec in pins:
+                name = str(spec["name"])
+                self.assertIn(f"a{hashlib.sha1(name.encode()).hexdigest()[:39]}", appended)
+                self.assertIn(f"b{hashlib.sha1(name.encode()).hexdigest()[:39]}", appended)
+
+    def test_extract_addon_fat_arm64_cdhashes_covers_preserved_universal_dylibs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            addon = td_p / "gpu.bin"
+            fat32 = self._make_fat_macho([(0x0100000C, 0, b"A64"), (0x0100000C, 2, b"A64E")])
+            fat64 = self._make_fat_macho([(0x0100000C, 0, b"B64"), (0x0100000C, 2, b"B64E")], is_64=True)
+            thin = b"\xcf\xfa\xed\xfeTHIN"
+            make_synthetic_addon(
+                addon,
+                [
+                    ("lib/system/libsystem_kernel.dylib", 0o755, fat32),
+                    ("lib/system/libsystem_platform.dylib", 0o755, fat64),
+                    ("sbin/BlueTool", 0o755, thin),
+                ],
+            )
+            calls: list[tuple[bytes, str | None]] = []
+
+            def fake_cd(p: Path, arch: str | None = None) -> str:
+                body = p.read_bytes()
+                calls.append((body[:4], arch))
+                tag = "1" if body == fat32 else "2"
+                return (f"{tag}a" if arch == "arm64" else f"{tag}e") * 20
+
+            with patch.object(self.mod, "_codesign_cdhash", side_effect=fake_cd):
+                got = self.mod._extract_addon_fat_arm64_cdhashes(addon, td_p)
+            self.assertEqual(got, ["1a" * 20, "1e" * 20, "2a" * 20, "2e" * 20])
+            self.assertEqual(len(calls), 4)
 
 
 if __name__ == "__main__":

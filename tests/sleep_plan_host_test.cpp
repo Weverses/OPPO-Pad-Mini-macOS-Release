@@ -153,6 +153,11 @@ static void testWhoWakesIt() {
     EXPECT_EQ(wakeOf(true, false, Reason::kTimerLongest).active, false);   // it used to stay awake in the dark
     EXPECT_EQ(wakeOf(true, false, Reason::kTimerLongest).screen, false);
     EXPECT_EQ(wakeOf(true, false, Reason::kAgain).active, false);
+    // The touch controller's line fell. It may have started again by itself: nothing is lit before it has been asked for the event.
+    EXPECT_EQ(wakeOf(true, false, Reason::kTouch).active, false);
+    EXPECT_EQ(wakeOf(true, false, Reason::kTouch).screen, false);
+    EXPECT_EQ(wakeOf(true, true, Reason::kTouch).active, true);   // asked for meanwhile, and it was a double tap
+    EXPECT_EQ(wakeOf(true, true, Reason::kTouch).screen, true);
     EXPECT_EQ(wakeOf(true, false, Reason::kTimerTest).active, true);
     EXPECT_EQ(wakeOf(true, false, Reason::kTimerTest).screen, false);
     EXPECT_EQ(wakeOf(false, false, Reason::kNone).active, false);
@@ -179,7 +184,52 @@ void testVotesOnlyWithEverythingAtRest() {
     EXPECT_EQ(votesMayGo(true, 3u, true, -1, false), false);   // or did not come to rest
 }
 
+// PSCI's SET_SUSPEND_MODE as Gunyah's public source has it (psci_osi.c, psci_switch_suspend_mode): the mode that is on already is granted without a
+// look; 0 (the firmware decides) is refused (-3, DENIED) unless every other core is off, 1 (the system) while another one is neither off nor awake.
+struct Firmware {
+    uint32_t mode = 0u, asked = 0u, coresUp = 0u, leaving = 0u;   // coresUp: awake; leaving: halfway, one is gone at each pause
+    int32_t set(uint32_t to) {
+        ++asked;
+        if (to == mode) return 0;
+        if (leaving != 0u || (to == 0u && coresUp != 0u)) return -3;
+        mode = to;
+        return 0;
+    }
+};
+void deepSleep(Firmware &fw, SuspendMode &m) {
+    m.begin();
+    EXPECT_EQ(m.ours(), false);
+    EXPECT_EQ(m.rc(), 1);
+    m.enter([&](uint32_t to) { return fw.set(to); }, [&] { if (fw.leaving != 0u) --fw.leaving; });
+}
+
+void testEverySleepAsksForItsMode() {
+    Firmware fw;
+    SuspendMode m;
+    fw.leaving = 3u;
+    deepSleep(fw, m);
+    EXPECT_EQ(m.ours(), true);
+    EXPECT_EQ(fw.mode, 1);               // and nothing here gives it back
+    // The second sleep starts with the mode on. A core that is still up must be noticed all the same: no votes, no deep state.
+    fw.coresUp = 1u;
+    fw.asked = 0u;
+    deepSleep(fw, m);
+    EXPECT_EQ(m.ours(), false);
+    EXPECT_EQ(m.rc(), -3);
+    EXPECT_EQ(fw.asked, 200);            // an end to the asking
+    EXPECT_EQ(votesMayGo(m.ours(), 3u, true, 0, false), false);
+    EXPECT_EQ(fw.mode, 1);
+    fw.coresUp = 0u;
+    fw.leaving = 2u;
+    deepSleep(fw, m);
+    EXPECT_EQ(m.ours(), true);
+    EXPECT_EQ(fw.mode, 1);
+    m.begin();                           // a sleep that is cut short does not ask
+    EXPECT_EQ(m.ours(), false);
+}
+
 int main() {
+    testEverySleepAsksForItsMode();
     testVotesOnlyWithEverythingAtRest();
     testHowLong();
     testPlanIsLookedAtAgain();

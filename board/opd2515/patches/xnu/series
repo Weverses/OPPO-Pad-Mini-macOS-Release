@@ -48,6 +48,10 @@
 0050-opd2515-platform-sleep.patch
 0051-opd2515-usbcon-frames-stopped.patch
 0052-opd2515-sleep-late-clients.patch
+# Speculative loads past stores for user threads (kern.opd_user_ssbs)
+0053-opd2515-user-ssbs.patch
+# macOS 27's libdispatch asks the kernel in a way that macOS 26's does not know
+0054-opd2515-kqueue-owner-probe.patch
 0060-opd2515-busy-threads-to-prime.patch
 0061-opd2515-prime-ui-guard.patch
 0070-opd2515-ufs-send-and-wait-apart.patch
@@ -64,6 +68,11 @@
 0081-opd2515-ufs-coherent-after-sleep.patch
 0082-upstream-owner-compat-inject.patch
 0083-opd2515-ufs-write-ddr-guard.patch
+0084-opd2515-strip-dev-assertions.patch
+0085-opd2515-efisp-tail-switch.patch
+0086-opd2515-ufs-ah8-serialized.patch
+0087-opd2515-cs-lazy-fetch-skip-pagein-throttle.patch
+0088-opd2515-timebase-user-fixup-page-tail.patch
 0099-opd2515-gpu-wait-idle.patch
 0100-opd2515-gpu-run-cookie.patch
 0101-opd2515-ane-client-profile.patch

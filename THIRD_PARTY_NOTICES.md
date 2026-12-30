@@ -19,7 +19,7 @@ The following upstream components and derived works are licensed under
   (`https://github.com/UniXNU/UniXNU`, `https://github.com/UniXNU/UniXNU-sheng`)
   - `Copyright (c) 2026, UniXNU contributors. All rights reserved.`
   - Used in: `releases/efi/UniXNU.efi`, `board/opd2515/package/qcom/*`,
-    `board/opd2515/package/qcom_iris/kernel/{VtHost.cpp,VtKeep.h,VtParavirt.cpp,VtPieces.h,VtRoom.h,VtWire.h}`,
+    `board/opd2515/package/qcom_iris/kernel/{VtHidden.h,VtHost.cpp,VtKeep.h,VtParavirt.cpp,VtPieces.h,VtRoom.h,VtWire.h}`,
     build/prelink pipeline, and board helpers.
 - **NativeMetal** ([UniXNU](https://github.com/UniXNU/NativeMetal), [A829 fork and per-file notices](https://github.com/Weverses/NativeMetal-A829/blob/e7742eadb36e5265527a0b6e1645ee2b67c8d452/A829.md#source-and-licence))
   - `Copyright (c) 2026, UniXNU contributors. All rights reserved.`
@@ -46,7 +46,7 @@ The following upstream components and derived works are licensed under
 - **onepluspad-2pro-macos** (`https://github.com/yzddmr6/onepluspad-2pro-macos`)
   - `Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.`
   - `drivers/soc/power/PowerSource.cpp` there is adapted from UniXNU-xiaomipad8pro `Sm8750Battery.cpp`: `Copyright (c) 2026 Leo Zhang.`
-  - Portions adapted in: `board/opd2515/package/Opd2515Battery.cpp` (battery pack and bank objects).
+  - Portions adapted in: `board/opd2515/package/Opd2515Battery.cpp` (battery pack and bank objects), `board/opd2515/patches/xnu/0054-opd2515-kqueue-owner-probe.patch` (`APSL-2.0`), `board/opd2515/package/Opd2515MicSource.h`.
 - **TianoCore EDK2** (`https://github.com/tianocore/edk2`)
   - `Copyright (c) 2019, TianoCore and contributors. All rights reserved.`
   - Used to build `releases/efi/UniXNU.efi` and `releases/efi/DarwinBoot.efi`.
@@ -276,3 +276,4 @@ source (`docs/BUILD_FROM_SOURCE.md`) or builds optional companion tools:
 - **Mesa / Freedreno Turnip** (inside `AdrenoMetal` builds) — `MIT`.
 - **gbl_root_canoe** (`https://github.com/SuperTurtleDev/gbl_root_canoe`, fork `https://github.com/GuangYiDing/gbl_root_canoe`) — `GPL-3.0-only` (full text in [`LICENSES/GPL-3.0-only.txt`](LICENSES/GPL-3.0-only.txt)).
 - **librime** (`BSD-3-Clause`) & **rime-ice** (`GPL-3.0-only`) — used only when a user locally builds the optional `tools/tablet/OPDInputMethod/` Chinese IME.
+- **Alibaba MNN 2.9.2** (`https://github.com/alibaba/MNN`, `Apache-2.0`) — statically linked into the optional local 2D Face Unlock helper (`opd-face-worker`, built from `tools/tablet/OPDFace/` and bundled in `releases/companion/OPDUnlock-kit.tar.zst`). Face recognition / liveness model weights (`.mnn` / `.onnx`) are **not** redistributed in this repository.
