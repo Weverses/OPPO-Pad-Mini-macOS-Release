@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""The base ADT is untouched. Only a private RAM image reserves both PAS ranges."""
+"""The base ADT is untouched. Both current and legacy ADTs protect both PAS ranges for CDSP."""
 import struct
 import sys
 import tempfile
@@ -22,16 +22,26 @@ class CdspMemoryTest(unittest.TestCase):
         kept = [tuple(int(v, 0) for v in item.split(":"))
                 for item in payload["adt"]["owned_memory_outside_reserved"]]
         extra = [(0x9D700000, 0x01900000), (0x9F000000, 0x80000)]
+        combined = (0x9D000000, 0x02080000)
+        self.assertEqual(kept.count(combined), 1)
+        legacy = [r for r in kept if r != combined] + [(0x9D000000, 0x700000)]
         for base, size in extra:
-            self.assertFalse(any(a < base + size and a + b > base for a, b in kept))
+            self.assertFalse(any(a < base + size and a + b > base for a, b in legacy))
 
         def prop(ranges):
             return struct.pack("<32sI", b"darwinboot-memory-outside-kept", len(ranges) * 16) + b"".join(
                 struct.pack("<QQ", *r) for r in ranges)
 
-        original = prop(kept)
+        current = prop(kept) + b"tail"
+        split = kept.copy()
+        i = split.index(combined)
+        split[i:i + 1] = [(0x9D000000, 0x700000), *extra]
+        self.assertEqual(reserve(current), prop(split) + b"tail")
+        with self.assertRaises(ValueError):
+            reserve(prop(kept + extra))
+        original = prop(legacy)
         opted = reserve(original + b"tail")
-        self.assertEqual(opted, prop(kept + extra) + b"tail")
+        self.assertEqual(opted, prop(legacy + extra) + b"tail")
         for unsafe in [original[:-1], original * 2, opted, prop([(0x9D6FF000, 0x2000)])]:
             with self.assertRaises(ValueError):
                 reserve(unsafe)

@@ -157,7 +157,7 @@ bash scripts/boot_and_probe.sh out/opd2515-npu-nm.img out/cdsp.log \
   --probe cdsp_survey --summary-out out/cdsp-summary.md
 ```
 
-`--npu` 仅修改打包时的 RAM 副本，同时写入两段 CDSP 保留区和 `opd-npu=1`，再读回核对。默认构建不预留这 25.5 MiB，也不启用 CDSP 命令。只给普通镜像补启动参数没有保留内存，驱动会拒绝启动。
+默认设备树已合并保留 CVP、CDSP 和 DTB 共 32.5 MiB，默认不启用 CDSP 命令。`--npu` 仅在 RAM 副本中将该范围拆为驱动逐项核对的三段，保持总覆盖范围不变，并添加 `opd-npu=1` 后读回核对。旧版设备树仅保留 CVP，打包时另加 CDSP 和 DTB 两段。
 
 已有内核和原始 payload 时，可用本地签名的 A829 插件打包测试镜像，不重新编译内核。将插件与构建生成的 `plugin-build.txt` 或 `build.txt` 放在同一目录：
 

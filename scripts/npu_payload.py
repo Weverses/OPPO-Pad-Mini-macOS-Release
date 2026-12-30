@@ -23,11 +23,24 @@ def reserve(adt: bytes) -> bytes:
     end = start + size
     if at % 4 or not size or size % 16 or end > len(adt):
         raise ValueError("Malformed outside-kept table")
-    for base, length in struct.iter_unpack("<QQ", adt[start:end]):
+    # Upstream reserves CVP, CDSP and its DTB together. Accept only that
+    # complete map; a partial or duplicate reservation is still an error.
+    ranges = list(struct.iter_unpack("<QQ", adt[start:end]))
+    combined = (0x9D000000, 0x02080000)
+    for base, length in ranges:
+        if (base, length) == combined and ranges.count(combined) == 1:
+            continue
         if any(base < a + n and base + length > a for a, n in REGIONS):
             raise ValueError("CDSP reservation overlaps an existing range")
-    extra = b"".join(struct.pack("<QQ", *r) for r in REGIONS)
-    return adt[:at] + struct.pack("<I", size + len(extra)) + adt[start:end] + extra + adt[end:]
+    # The driver checks exact pairs, so split the combined range without
+    # changing its coverage. Legacy ADTs only have the CVP prefix.
+    if combined in ranges:
+        i = ranges.index(combined)
+        ranges[i:i + 1] = [(combined[0], REGIONS[0][0] - combined[0]), *REGIONS]
+    else:
+        ranges.extend(REGIONS)
+    table = b"".join(struct.pack("<QQ", *r) for r in ranges)
+    return adt[:at] + struct.pack("<I", len(table)) + table + adt[end:]
 
 
 def route(config: str, *, ane: bool = False) -> str:
