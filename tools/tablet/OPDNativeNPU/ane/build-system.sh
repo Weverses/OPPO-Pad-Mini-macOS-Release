@@ -12,9 +12,9 @@ id=$(plutil -extract build_id raw "$image.meta.json")
 ane_build_id_valid "$id" && [[ $(plutil -extract expected_boot raw "$image.meta.json") == ramdisk ]] ||
     { echo "Expected an OPD2515 RAM build ID" >&2; exit 1; }
 export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
-for part in aned count io-check cards device-check; do bash "$src/build-$part.sh" "$out"; done
+for part in aned count ready io-check cards device-check; do bash "$src/build-$part.sh" "$out"; done
 bash "$src/build-live-text.sh" "$out" --probe-only
 plutil -lint "$src/org.opd2515.ane-provider.plist"
-cp "$src/service-profile.sh" "$src/org.opd2515.ane-provider.plist" "$src/native-session.sh" "$src/native-receipt.awk" "$src/README.md" "$out/"
+cp "$src/install-daily.sh" "$src/daily-provider.sh" "$src/await-npu.sh" "$src/service-profile.sh" "$src/org.opd2515.ane-provider.plist" "$src/native-session.sh" "$src/native-receipt.awk" "$src/README.md" "$out/"
 printf '%s\n' "$id" > "$out/build-id"
 echo "OPD system ANE kit: $out (RAM $id)"
